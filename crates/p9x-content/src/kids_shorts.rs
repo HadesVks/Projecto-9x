@@ -626,7 +626,8 @@ impl KidsShortsBridge {
                 "Canal YouTube Kids Shorts inválido.".into(),
             ));
         }
-        let raw = self.read_oauth_raw();
+        let mut guard = self.inner.lock().unwrap();
+        let raw = self.read_oauth_for_edit()?;
         let ch_entry = raw.get(&cid).and_then(|v| v.as_object());
         let app_cfg = raw.get("_google_app").and_then(|v| v.as_object());
         let client_id = ch_entry
@@ -662,22 +663,20 @@ impl KidsShortsBridge {
         let code_challenge = URL_SAFE_NO_PAD.encode(challenge_hash);
         let state = uuid::Uuid::new_v4().simple().to_string();
 
-        {
-            let mut g = self.inner.lock().unwrap();
-            g.pending_oauth
-                .retain(|_, v| v.created_at.elapsed() < Duration::from_secs(15 * 60));
-            g.pending_oauth.insert(
-                state.clone(),
-                PendingOAuthFlow {
-                    channel_id: cid.clone(),
-                    code_verifier,
-                    redirect_uri: clean_redir.clone(),
-                    client_id: client_id.clone(),
-                    client_secret,
-                    created_at: Instant::now(),
-                },
-            );
-        }
+        guard.pending_oauth
+            .retain(|_, v| v.created_at.elapsed() < Duration::from_secs(15 * 60));
+        guard.pending_oauth.insert(
+            state.clone(),
+            PendingOAuthFlow {
+                channel_id: cid.clone(),
+                code_verifier,
+                redirect_uri: clean_redir.clone(),
+                client_id: client_id.clone(),
+                client_secret,
+                created_at: Instant::now(),
+            },
+        );
+        drop(guard);
 
         let scope = "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl https://www.googleapis.com/auth/youtube.readonly";
         let auth_url = url::Url::parse_with_params(
@@ -752,11 +751,11 @@ impl KidsShortsBridge {
             }
         }
 
-        let flow = {
+        let (flow, previous) = {
             let mut g = self.inner.lock().unwrap();
             g.pending_oauth
                 .retain(|_, v| v.created_at.elapsed() < Duration::from_secs(15 * 60));
-            if !parsed_state.is_empty() {
+            let flow = if !parsed_state.is_empty() {
                 let requested = channel_id.map(|id| id.trim().to_ascii_lowercase());
                 if !g.pending_oauth.get(&parsed_state).is_some_and(|flow|
                     requested.as_ref().is_none_or(|id| *id == flow.channel_id))
@@ -780,10 +779,11 @@ impl KidsShortsBridge {
                 return Err(P9xError::BadRequest(
                     "La sesión OAuth expiró o no coincide.".into(),
                 ));
-            }
+            };
+            let previous = self.read_oauth_for_edit()?.remove(&flow.channel_id);
+            (flow, previous)
         };
 
-        let previous = self.read_oauth_for_edit()?.remove(&flow.channel_id);
         let resp = self
             .http
             .post("https://oauth2.googleapis.com/token")
@@ -903,7 +903,9 @@ impl KidsShortsBridge {
                     *field = value.to_owned();
                 }
             }
-            if patch.clear || before != (entry.client_id.clone(), entry.client_secret.clone(), entry.refresh_token.clone()) {
+            let credentials_changed = before.0 != entry.client_id
+                || before.1 != entry.client_secret || before.2 != entry.refresh_token;
+            if patch.clear || credentials_changed {
                 entry.access_token.clear();
                 entry.oauth_expired = false;
                 entry.last_oauth_error.clear();
@@ -920,7 +922,7 @@ impl KidsShortsBridge {
             }
             raw.insert(cid.clone(), serde_json::to_value(entry)?);
             self.write_oauth_raw(&raw)?;
-            if patch.clear {
+            if patch.clear || credentials_changed {
                 guard.pending_oauth.retain(|_, flow| flow.channel_id != cid);
             }
         }
