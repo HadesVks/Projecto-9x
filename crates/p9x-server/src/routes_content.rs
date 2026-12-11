@@ -1,7 +1,10 @@
 use crate::state::{ApiResult, AppState};
 use axum::extract::{Path, Query, State};
+use axum::http::{StatusCode, header};
+use axum::response::Html;
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
+use p9x_content::kids_shorts::ChannelOAuthPatch;
 use p9x_core::{GrowthFunnel, GrowthTarget, P9xError, short_id};
 use std::collections::HashMap;
 
@@ -361,8 +364,31 @@ async fn growth_delete_clip(
 
 // ── Kids Shorts, Remotion & YouTube OAuth ────────────────────────────────────
 
-async fn youtube_oauth_callback(Query(q): Query<HashMap<String, String>>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "query": q }))
+async fn youtube_oauth_callback(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> (StatusCode, [(header::HeaderName, &'static str); 2], Html<&'static str>) {
+    let connected = if let (None, Some(code), Some(flow)) = (q.get("error"), q.get("code"), q.get("state"))
+        && !flow.is_empty() && !code.is_empty()
+    {
+        state.kids_shorts.complete_youtube_oauth(code, Some(flow), None).await.is_ok()
+    } else {
+        false
+    };
+    let (status, page) = if connected {
+        (StatusCode::OK, "<!doctype html><meta charset=utf-8><title>YouTube conectado</title><p>Canal conectado. Vuelve al panel y actualiza el estado.</p>")
+    } else {
+        (StatusCode::BAD_REQUEST, "<!doctype html><meta charset=utf-8><title>Conexión YouTube</title><p>No se pudo completar la conexión. Inicia una nueva autorización desde el panel.</p>")
+    };
+    (status, [(header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "no-referrer")], Html(page))
+}
+
+fn kids_oauth_result(state: &AppState, result: serde_json::Value) -> Json<serde_json::Value> {
+    let mut snapshot = state.kids_shorts.get_state_snapshot();
+    snapshot["ok"] = serde_json::json!(true);
+    snapshot["success"] = serde_json::json!(true);
+    snapshot["result"] = result;
+    Json(snapshot)
 }
 
 async fn remotion_state(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -436,14 +462,17 @@ async fn kids_oauth_app(
     let summary = state
         .kids_shorts
         .save_google_app_credentials(raw_json, cid, csec, clear)?;
-    Ok(Json(serde_json::to_value(summary).unwrap_or_default()))
+    Ok(kids_oauth_result(&state, summary))
 }
 
 async fn kids_oauth_start(
     State(state): State<AppState>,
     Path(channel_id): Path<String>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let flow = state.kids_shorts.start_youtube_oauth(&channel_id, None)?;
+    let flow = state.kids_shorts.start_youtube_oauth(
+        &channel_id, body.as_ref().and_then(|body| body.get("redirectUri")).and_then(|v| v.as_str()),
+    )?;
     Ok(Json(serde_json::to_value(flow).unwrap_or_default()))
 }
 
@@ -452,32 +481,38 @@ async fn kids_oauth_exchange(
     Path(channel_id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let code = body.get("code").and_then(|v| v.as_str()).unwrap_or("");
+    let code = body.get("codeOrUrl").or_else(|| body.get("code")).and_then(|v| v.as_str()).unwrap_or("");
     let st = body.get("state").and_then(|v| v.as_str());
     let res = state
         .kids_shorts
         .complete_youtube_oauth(code, st, Some(&channel_id))
         .await?;
-    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+    Ok(kids_oauth_result(&state, res))
 }
 
-async fn kids_oauth_verify(Path(channel_id): Path<String>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "channelId": channel_id }))
+async fn kids_oauth_verify(
+    State(state): State<AppState>,
+    Path(channel_id): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let result = state.kids_shorts.verify_channel_oauth(&channel_id).await?;
+    Ok(kids_oauth_result(&state, result))
 }
 
 async fn kids_oauth_reset_quota(
     State(state): State<AppState>,
     Path(channel_id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    state.kids_shorts.reset_quota_breaker(&channel_id)?;
-    Ok(Json(serde_json::json!({ "ok": true, "channelId": channel_id })))
+    let result = state.kids_shorts.reset_quota_breaker(&channel_id)?;
+    Ok(kids_oauth_result(&state, result))
 }
 
 async fn kids_oauth_put_channel(
+    State(state): State<AppState>,
     Path(channel_id): Path<String>,
-    Json(body): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "channelId": channel_id, "updated": body }))
+    Json(body): Json<ChannelOAuthPatch>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let channels = state.kids_shorts.update_channel_oauth(&channel_id, body)?;
+    Ok(kids_oauth_result(&state, serde_json::json!({ "channels": channels })))
 }
 
 async fn kids_analytics(State(state): State<AppState>) -> Json<serde_json::Value> {

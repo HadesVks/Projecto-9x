@@ -9,7 +9,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{Local, Timelike, Utc};
 use p9x_core::{
     AppPaths, EventBus, P9xError, P9xResult, atomic_write_json, local_date_key, mask_secret,
-    parse_cookies_input, short_id,
+    parse_cookies_input,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -206,6 +206,17 @@ pub struct GoogleAppEntry {
     pub client_secret: String,
     #[serde(default = "default_client_type")]
     pub client_type: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelOAuthPatch {
+    pub channel_name: Option<String>,
+    pub client_id: Option<String>,
+    pub client_secret: Option<String>,
+    pub refresh_token: Option<String>,
+    #[serde(default)]
+    pub clear: bool,
 }
 
 fn default_client_type() -> String {
@@ -450,10 +461,12 @@ impl KidsShortsBridge {
         client_secret: Option<&str>,
         clear: bool,
     ) -> P9xResult<serde_json::Value> {
-        let mut raw = self.read_oauth_raw();
+        let guard = self.inner.lock().unwrap();
+        let mut raw = self.read_oauth_for_edit()?;
         if clear {
             raw.remove("_google_app");
             self.write_oauth_raw(&raw)?;
+            drop(guard);
             self.push_log("info", "Credenciales de Google App limpiadas.");
             self.emit_state();
             return Ok(self.get_google_app_summary());
@@ -519,6 +532,7 @@ impl KidsShortsBridge {
             }),
         );
         self.write_oauth_raw(&raw)?;
+        drop(guard);
         self.push_log("info", "App de Google YouTube configurada.");
         self.emit_state();
         Ok(self.get_google_app_summary())
@@ -617,15 +631,15 @@ impl KidsShortsBridge {
         let app_cfg = raw.get("_google_app").and_then(|v| v.as_object());
         let client_id = ch_entry
             .and_then(|c| c.get("client_id"))
-            .or_else(|| app_cfg.and_then(|a| a.get("client_id")))
-            .and_then(|v| v.as_str())
+            .and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty())
+            .or_else(|| app_cfg.and_then(|a| a.get("client_id")).and_then(|v| v.as_str()))
             .unwrap_or("")
             .trim()
             .to_string();
         let client_secret = ch_entry
             .and_then(|c| c.get("client_secret"))
-            .or_else(|| app_cfg.and_then(|a| a.get("client_secret")))
-            .and_then(|v| v.as_str())
+            .and_then(|v| v.as_str()).filter(|v| !v.trim().is_empty())
+            .or_else(|| app_cfg.and_then(|a| a.get("client_secret")).and_then(|v| v.as_str()))
             .unwrap_or("")
             .trim()
             .to_string();
@@ -646,7 +660,7 @@ impl KidsShortsBridge {
         let code_verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
         let challenge_hash = Sha256::digest(code_verifier.as_bytes());
         let code_challenge = URL_SAFE_NO_PAD.encode(challenge_hash);
-        let state = short_id("yt");
+        let state = uuid::Uuid::new_v4().simple().to_string();
 
         {
             let mut g = self.inner.lock().unwrap();
@@ -742,8 +756,14 @@ impl KidsShortsBridge {
             let mut g = self.inner.lock().unwrap();
             g.pending_oauth
                 .retain(|_, v| v.created_at.elapsed() < Duration::from_secs(15 * 60));
-            if let Some(f) = g.pending_oauth.remove(&parsed_state) {
-                f
+            if !parsed_state.is_empty() {
+                let requested = channel_id.map(|id| id.trim().to_ascii_lowercase());
+                if !g.pending_oauth.get(&parsed_state).is_some_and(|flow|
+                    requested.as_ref().is_none_or(|id| *id == flow.channel_id))
+                {
+                    return Err(P9xError::BadRequest("La sesión OAuth expiró o no coincide.".into()));
+                }
+                g.pending_oauth.remove(&parsed_state).expect("validated OAuth state")
             } else if let Some(req_ch) = channel_id.map(|s| s.trim().to_lowercase()) {
                 let key = g
                     .pending_oauth
@@ -763,6 +783,7 @@ impl KidsShortsBridge {
             }
         };
 
+        let previous = self.read_oauth_for_edit()?.remove(&flow.channel_id);
         let resp = self
             .http
             .post("https://oauth2.googleapis.com/token")
@@ -795,7 +816,12 @@ impl KidsShortsBridge {
             )));
         }
 
-        let mut raw = self.read_oauth_raw();
+        {
+        let _guard = self.inner.lock().unwrap();
+        let mut raw = self.read_oauth_for_edit()?;
+        if raw.get(&flow.channel_id) != previous.as_ref() {
+            return Err(P9xError::Conflict("Las credenciales cambiaron durante la conexión.".into()));
+        }
         let prev_refresh = raw
             .get(&flow.channel_id)
             .and_then(|v| v.get("refresh_token"))
@@ -809,10 +835,11 @@ impl KidsShortsBridge {
             .filter(|s| !s.is_empty())
             .unwrap_or(prev_refresh);
 
-        raw.insert(
-            flow.channel_id.clone(),
+        let current = raw.entry(flow.channel_id.clone()).or_insert_with(|| serde_json::json!({
+            "channel_name": flow.channel_id,
+        })).as_object_mut().ok_or_else(|| P9xError::BadRequest("Registro OAuth inválido.".into()))?;
+        current.extend(
             serde_json::json!({
-                "channel_name": flow.channel_id,
                 "client_id": flow.client_id,
                 "client_secret": flow.client_secret,
                 "refresh_token": refresh_token,
@@ -820,10 +847,15 @@ impl KidsShortsBridge {
                 "oauth_expired": false,
                 "last_oauth_error": "",
                 "token_refreshed_at": Utc::now().to_rfc3339(),
-                "verified_at": Utc::now().to_rfc3339(),
-            }),
+                "verified_at": "",
+                "youtube_channel_id": "",
+                "youtube_title": "",
+                "youtube_handle": "",
+                "subscriber_count": null,
+            }).as_object().expect("OAuth fields").clone(),
         );
         self.write_oauth_raw(&raw)?;
+        }
         self.push_log(
             "ok",
             &format!("Canal YouTube '{}' conectado vía OAuth2.", flow.channel_id),
@@ -832,17 +864,181 @@ impl KidsShortsBridge {
         Ok(serde_json::json!({ "ok": true, "channelId": flow.channel_id }))
     }
 
+    pub fn update_channel_oauth(
+        &self,
+        channel_id: &str,
+        patch: ChannelOAuthPatch,
+    ) -> P9xResult<Vec<serde_json::Value>> {
+        let cid = channel_id.trim().to_ascii_lowercase();
+        if !is_valid_channel(&cid) {
+            return Err(P9xError::BadRequest("Canal YouTube inválido.".into()));
+        }
+        {
+            let mut guard = self.inner.lock().unwrap();
+            let mut raw = self.read_oauth_for_edit()?;
+            let app = raw.get("_google_app").cloned().unwrap_or_default();
+            let mut entry: YouTubeChannelOAuth = raw.remove(&cid)
+                .map(serde_json::from_value).transpose()?.unwrap_or_default();
+            if let Some(name) = patch.channel_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                entry.channel_name = name.chars().take(80).collect();
+            }
+            if entry.channel_name.is_empty() {
+                entry.channel_name.clone_from(&cid);
+            }
+            let before = (entry.client_id.clone(), entry.client_secret.clone(), entry.refresh_token.clone());
+            for (key, field, value) in [
+                ("client_id", &mut entry.client_id, patch.client_id),
+                ("client_secret", &mut entry.client_secret, patch.client_secret),
+                ("refresh_token", &mut entry.refresh_token, patch.refresh_token),
+            ] {
+                if patch.clear {
+                    field.clear();
+                } else if let Some(value) = value.as_deref().map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.contains("****"))
+                {
+                    *field = value.to_owned();
+                } else if key != "refresh_token" && field.is_empty()
+                    && let Some(value) = app.get(key).and_then(serde_json::Value::as_str)
+                {
+                    *field = value.to_owned();
+                }
+            }
+            if patch.clear || before != (entry.client_id.clone(), entry.client_secret.clone(), entry.refresh_token.clone()) {
+                entry.access_token.clear();
+                entry.oauth_expired = false;
+                entry.last_oauth_error.clear();
+                entry.verified_at.clear();
+                entry.token_refreshed_at.clear();
+                entry.youtube_channel_id.clear();
+                entry.youtube_title.clear();
+                entry.youtube_handle.clear();
+                entry.subscriber_count = None;
+            }
+            if patch.clear {
+                entry.quota_blocked_until.clear();
+                entry.last_quota_error.clear();
+            }
+            raw.insert(cid.clone(), serde_json::to_value(entry)?);
+            self.write_oauth_raw(&raw)?;
+            if patch.clear {
+                guard.pending_oauth.retain(|_, flow| flow.channel_id != cid);
+            }
+        }
+        self.emit_state();
+        Ok(self.get_oauth_summary())
+    }
+
+    fn read_oauth_for_edit(&self) -> P9xResult<serde_json::Map<String, serde_json::Value>> {
+        match std::fs::read_to_string(&self.oauth_file) {
+            Ok(raw) => Ok(serde_json::from_str(&raw)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Default::default()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub async fn verify_channel_oauth(&self, channel_id: &str) -> P9xResult<serde_json::Value> {
+        self.verify_channel_oauth_at(
+            channel_id,
+            "https://oauth2.googleapis.com/token",
+            "https://www.googleapis.com/youtube/v3/channels",
+        ).await
+    }
+
+    async fn verify_channel_oauth_at(
+        &self,
+        channel_id: &str,
+        token_url: &str,
+        channels_url: &str,
+    ) -> P9xResult<serde_json::Value> {
+        let cid = channel_id.trim().to_ascii_lowercase();
+        if !is_valid_channel(&cid) {
+            return Err(P9xError::BadRequest("Canal YouTube inválido.".into()));
+        }
+        let record = self.read_oauth_for_edit()?.remove(&cid)
+            .ok_or_else(|| P9xError::BadRequest("Canal sin credenciales OAuth configuradas.".into()))?;
+        let entry: YouTubeChannelOAuth = serde_json::from_value(record.clone())?;
+        if entry.client_id.is_empty() || entry.client_secret.is_empty() || entry.refresh_token.is_empty() {
+            return Err(P9xError::BadRequest("Canal sin credenciales OAuth configuradas.".into()));
+        }
+
+        let response = self.http.post(token_url)
+            .form(&[
+                ("client_id", entry.client_id.as_str()),
+                ("client_secret", entry.client_secret.as_str()),
+                ("refresh_token", entry.refresh_token.as_str()),
+                ("grant_type", "refresh_token"),
+            ])
+            .timeout(Duration::from_secs(20)).send().await?;
+        let status = response.status();
+        let token: serde_json::Value = response.json().await.unwrap_or_default();
+        let expired = token["error"].as_str() == Some("invalid_grant");
+        let mut meta = serde_json::Value::Null;
+        let mut fields = serde_json::json!({
+            "oauth_expired": true,
+            "last_oauth_error": "Google rechazó el token de renovación. Reconecta el canal.",
+            "access_token": "",
+        });
+        if !expired {
+            let access_token = token["access_token"].as_str().filter(|s| !s.is_empty())
+                .filter(|_| status.is_success())
+                .ok_or_else(|| P9xError::BadRequest(format!("Google no renovó el token (HTTP {status}).")))?;
+            let response = self.http.get(channels_url)
+                .query(&[("part", "snippet,statistics"), ("mine", "true")])
+                .bearer_auth(access_token)
+                .timeout(Duration::from_secs(20)).send().await?;
+            if !response.status().is_success() {
+                return Err(P9xError::BadRequest(format!("YouTube no verificó el canal (HTTP {}).", response.status())));
+            }
+            let channels: serde_json::Value = response.json().await?;
+            let channel = &channels["items"][0];
+            let id = channel["id"].as_str().filter(|s| !s.is_empty())
+                .ok_or_else(|| P9xError::BadRequest("Google no devolvió un canal de YouTube.".into()))?;
+            let subscribers = channel["statistics"]["subscriberCount"].as_str().and_then(|s| s.parse::<u64>().ok());
+            meta = serde_json::json!({
+                "id": id, "title": channel["snippet"]["title"],
+                "handle": channel["snippet"]["customUrl"], "subscribers": subscribers,
+            });
+            let now = Utc::now().to_rfc3339();
+            fields = serde_json::json!({
+                "access_token": access_token, "oauth_expired": false, "last_oauth_error": "",
+                "token_refreshed_at": now, "verified_at": now, "youtube_channel_id": id,
+                "youtube_title": meta["title"].as_str().unwrap_or_default(),
+                "youtube_handle": meta["handle"].as_str().unwrap_or_default(),
+                "subscriber_count": subscribers,
+            });
+            if let Some(new_refresh) = token["refresh_token"].as_str().filter(|s| !s.is_empty()) {
+                fields["refresh_token"] = serde_json::json!(new_refresh);
+            }
+        }
+        {
+            let _guard = self.inner.lock().unwrap();
+            let mut raw = self.read_oauth_for_edit()?;
+            let current = raw.get_mut(&cid).filter(|value| **value == record)
+                .and_then(serde_json::Value::as_object_mut)
+                .ok_or_else(|| P9xError::BadRequest("Las credenciales cambiaron durante la verificación.".into()))?;
+            current.extend(fields.as_object().expect("OAuth fields").clone());
+            self.write_oauth_raw(&raw)?;
+        }
+        self.emit_state();
+        if expired {
+            return Err(P9xError::BadRequest("Google rechazó el token de renovación. Reconecta el canal.".into()));
+        }
+        Ok(serde_json::json!({ "ok": true, "channelId": cid, "meta": meta }))
+    }
+
     pub fn reset_quota_breaker(&self, channel_id: &str) -> P9xResult<serde_json::Value> {
         let cid = channel_id.trim().to_lowercase();
         if !is_valid_channel(&cid) {
             return Err(P9xError::BadRequest("Canal inválido.".into()));
         }
-        let mut raw = self.read_oauth_raw();
+        let guard = self.inner.lock().unwrap();
+        let mut raw = self.read_oauth_for_edit()?;
         if let Some(obj) = raw.get_mut(&cid).and_then(|v| v.as_object_mut()) {
             obj.remove("quota_blocked_until");
             obj.insert("last_quota_error".into(), serde_json::Value::String(String::new()));
             self.write_oauth_raw(&raw)?;
         }
+        drop(guard);
         self.push_log(
             "info",
             &format!("Circuit Breaker de cuota reiniciado para '{cid}'."),
@@ -978,7 +1174,12 @@ impl KidsShortsBridge {
                 };
                 serde_json::json!({
                     "id": ch.id,
-                    "channelName": ch.name,
+                    "channelName": entry.and_then(|e| e.get("channel_name")).and_then(|v| v.as_str()).filter(|name| !name.is_empty()).unwrap_or(ch.name),
+                    "youtubeChannelId": entry.and_then(|e| e.get("youtube_channel_id")),
+                    "youtubeTitle": entry.and_then(|e| e.get("youtube_title")),
+                    "youtubeHandle": entry.and_then(|e| e.get("youtube_handle")),
+                    "subscriberCount": entry.and_then(|e| e.get("subscriber_count")),
+                    "verifiedAt": entry.and_then(|e| e.get("verified_at")),
                     "niche": ch.niche,
                     "voice": ch.voice,
                     "accent": ch.accent,
@@ -1047,6 +1248,105 @@ impl KidsShortsBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oauth_patch_preserves_legacy_fields_and_rejects_mismatched_state() {
+        let root = std::env::temp_dir().join(format!("p9x_oauth_{}", uuid::Uuid::new_v4()));
+        let mut paths = AppPaths::new(&root);
+        paths.kids_shorts_base_dir = root.join("kids");
+        let bridge = KidsShortsBridge::new(&paths, EventBus::default(), None);
+        let original = serde_json::json!({
+            "_google_app": { "client_id": "test-id", "client_secret": "test-secret" },
+            "hades": { "legacy_setting": true },
+        });
+        bridge.write_oauth_raw(original.as_object().unwrap()).unwrap();
+        let channels = bridge.update_channel_oauth("hades", ChannelOAuthPatch {
+            channel_name: Some("Prueba".into()), refresh_token: Some("test-refresh".into()),
+            ..Default::default()
+        }).unwrap();
+        let summary = channels.iter().find(|channel| channel["id"] == "hades").unwrap();
+        assert_eq!(summary["channelName"], "Prueba");
+        assert_eq!(summary["connected"], true);
+        assert!(!summary.to_string().contains("test-refresh"));
+        bridge.update_channel_oauth("hades", ChannelOAuthPatch {
+            refresh_token: Some("****".into()), ..Default::default()
+        }).unwrap();
+        assert_eq!(bridge.read_oauth_raw()["hades"]["refresh_token"], "test-refresh");
+        let oauth = bridge.start_youtube_oauth("hades", Some("http://127.0.0.1:9091/oauth/youtube/callback")).unwrap();
+        let state = oauth["state"].as_str().unwrap();
+        assert!(bridge.complete_youtube_oauth("test-code", Some(state), Some("angel")).await.is_err());
+        assert!(bridge.complete_youtube_oauth("test-code", Some("mismatch"), Some("hades")).await.is_err());
+        assert!(bridge.inner.lock().unwrap().pending_oauth.contains_key(state));
+        bridge.update_channel_oauth("hades", ChannelOAuthPatch { clear: true, ..Default::default() }).unwrap();
+        assert!(!bridge.inner.lock().unwrap().pending_oauth.contains_key(state));
+        assert!(bridge.verify_channel_oauth("hades").await.is_err());
+        let raw = bridge.read_oauth_raw();
+        assert_eq!(raw["hades"]["legacy_setting"], true);
+        assert_eq!(raw["hades"]["refresh_token"], "");
+        assert_eq!(raw["_google_app"], original["_google_app"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn oauth_verification_refreshes_and_records_channel_metadata() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = std::env::temp_dir().join(format!("p9x_oauth_{}", uuid::Uuid::new_v4()));
+        let mut paths = AppPaths::new(&root);
+        paths.kids_shorts_base_dir = root.join("kids");
+        let bridge = KidsShortsBridge::new(&paths, EventBus::default(), None);
+        bridge.update_channel_oauth("hades", ChannelOAuthPatch {
+            client_id: Some("mock-id".into()), client_secret: Some("mock-secret".into()),
+            refresh_token: Some("mock-refresh".into()), ..Default::default()
+        }).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let mock = tokio::spawn(async move {
+            let cases = [
+                ("POST /token ", 200, r#"{"access_token":"mock-access"}"#),
+                ("GET /channels?", 200, r#"{"items":[{"id":"mock-channel","snippet":{"title":"Canal de prueba"},"statistics":{"subscriberCount":"12"}}]}"#),
+                ("POST /token ", 400, r#"{"error":"invalid_grant"}"#),
+            ];
+            for (prefix, status, body) in cases {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                loop {
+                    raw.push(socket.read_u8().await.unwrap());
+                    if raw.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let headers = String::from_utf8(raw).unwrap();
+                assert!(headers.starts_with(prefix));
+                if let Some(size) = headers.lines().find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                }) {
+                    let mut body = vec![0; size];
+                    socket.read_exact(&mut body).await.unwrap();
+                    assert!(String::from_utf8(body).unwrap().contains("grant_type=refresh_token"));
+                } else {
+                    assert!(headers.to_ascii_lowercase().contains("authorization: bearer mock-access"));
+                    assert!(headers.contains("mine=true"));
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let token = format!("{base}/token");
+        let channels = format!("{base}/channels");
+        let verified = bridge.verify_channel_oauth_at("hades", &token, &channels).await.unwrap();
+        assert_eq!(verified["meta"]["subscribers"], 12);
+        assert_eq!(bridge.read_oauth_raw()["hades"]["youtube_channel_id"], "mock-channel");
+        assert!(bridge.verify_channel_oauth_at("hades", &token, &channels).await.is_err());
+        let record = bridge.read_oauth_raw();
+        assert_eq!(record["hades"]["oauth_expired"], true);
+        assert_eq!(record["hades"]["access_token"], "");
+        mock.await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn test_kids_shorts_settings_oauth_and_cookies() {
