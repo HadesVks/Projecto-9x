@@ -198,12 +198,16 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let code = StatusCode::from_u16(self.0.status_code())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let message = match &self.0 {
+            P9xError::Http(_) => "No se pudo completar la comunicación con el servicio externo.".to_owned(),
+            error => error.to_string(),
+        };
         (
             code,
             Json(serde_json::json!({
                 "ok": false,
                 "success": false,
-                "error": self.0.to_string(),
+                "error": message,
             })),
         )
             .into_response()

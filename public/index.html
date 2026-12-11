@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=20261211-panel">
+  <link rel="stylesheet" href="style.css?v=20261211-operaciones">
 </head>
 <body>
   <div id="statusNotice" class="panel-notice" role="status"></div>
@@ -55,7 +55,7 @@
         <div class="logo-badge" aria-hidden="true">9X</div>
         <div class="brand-text">
           <h1>Projecto 9x <span class="brand-v3-pill">v3.0</span></h1>
-          <p>Monetizador Multi-Plataforma • TikTok · YouTube · Facebook</p>
+          <p>Emisión y publicación</p>
         </div>
       </div>
 
@@ -63,7 +63,7 @@
         <button type="button" id="activeStreamsPill" class="sys-pill" aria-label="Ver todos los directos">Directos</button>
         <button type="button" id="vpnPill" class="sys-pill sys-pill-btn" title="Ver estado y ajustes de la VPN">VPN: ...</button>
         <button type="button" id="sysDetailsToggleBtn" class="sys-pill sys-pill-btn" aria-expanded="false" aria-controls="sysTechTray" title="Ver detalles técnicos del servidor">Servidor ▾</button>
-        <button type="button" id="pinBtn" class="sys-pill sys-pill-btn">PIN</button>
+        <button type="button" id="pinBtn" class="sys-pill sys-pill-btn" aria-label="Seguridad del panel">Seguridad</button>
       </div>
     </header>
 
@@ -113,13 +113,52 @@
 
     <!-- HOME HUB: 3-Platform Multi-Platform Monetizer Landing -->
     <section id="view-hub" class="hub-view" aria-label="Elige tu plataforma">
-      <div class="hub-hero-head hub-hero-simple">
+      <header class="workspace-intro">
         <div>
-          <h2>¿Con qué plataforma quieres trabajar hoy?</h2>
-          <p class="hint">Elige una plataforma para gestionar tus cuentas, emisiones y contenido.</p>
+          <h2>Panel de operaciones</h2>
+          <p>Elige una tarea. La plataforma se selecciona al configurar la emisión o la publicación.</p>
         </div>
+        <span class="workspace-revision" aria-label="Versión del panel">Panel · dic. 2026</span>
+      </header>
+      <div class="operations-grid">
+        <section class="operations-card operations-onair" aria-labelledby="ops-direct">
+          <div class="operations-icon" aria-hidden="true"><svg class="ico"><use href="#ico-radio"/></svg></div>
+          <h3 id="ops-direct">Directos</h3>
+          <p>Inicia, supervisa o detén las emisiones desde un solo lugar.</p>
+          <button type="button" class="btn btn-primary" data-open-platform="system" data-open-tab="streams">Ver todos los directos</button>
+          <div class="operations-links">
+            <button type="button" data-open-platform="tiktok" data-open-tab="streams">TikTok Live</button>
+            <button type="button" data-open-platform="youtube" data-open-tab="streams">YouTube Live</button>
+            <button type="button" data-open-platform="facebook" data-open-tab="streams">Facebook Live</button>
+            <button type="button" data-open-platform="tiktok" data-open-tab="roblox">Roblox</button>
+          </div>
+        </section>
+        <section class="operations-card" aria-labelledby="ops-publish">
+          <div class="operations-icon" aria-hidden="true"><svg class="ico"><use href="#ico-video"/></svg></div>
+          <h3 id="ops-publish">Publicación</h3>
+          <p>Gestiona los canales, la biblioteca y la programación de vídeos.</p>
+          <div class="operations-links">
+            <button type="button" data-open-platform="youtube" data-open-tab="kids-shorts">YouTube Shorts</button>
+            <button type="button" data-open-platform="facebook" data-open-tab="facebook-reels">Facebook Reels</button>
+            <button type="button" data-open-platform="tiktok" data-open-tab="growth-clips">Biblioteca de clips</button>
+            <button type="button" data-open-platform="tiktok" data-open-tab="growth-series">Series y momentos</button>
+          </div>
+        </section>
+        <section class="operations-card" aria-labelledby="ops-settings">
+          <div class="operations-icon" aria-hidden="true"><svg class="ico"><use href="#ico-sliders"/></svg></div>
+          <h3 id="ops-settings">Cuentas y ajustes</h3>
+          <p>Centraliza las credenciales, la red, la programación de directos y las herramientas del estudio.</p>
+          <div class="operations-links">
+            <button type="button" data-open-platform="system" data-open-tab="accounts">Cuentas</button>
+            <button type="button" data-open-platform="system" data-open-tab="vpn">VPN y red</button>
+            <button type="button" data-open-platform="system" data-open-tab="analytics">Horarios y analítica</button>
+            <button type="button" data-open-platform="tiktok" data-open-tab="alerts-core">Alertas</button>
+            <button type="button" data-open-platform="voice" data-open-tab="voice-studio">Estudio de voz</button>
+          </div>
+        </section>
       </div>
-
+      <details class="platform-overview">
+        <summary>Ver estado por plataforma</summary>
       <!-- 3 Hero Platform Cards (Main focus immediately at top) -->
       <div class="platform-hub-grid">
         <!-- TIKTOK CARD -->
@@ -308,6 +347,7 @@
           </div>
         </details>
       </div>
+      </details>
     </section>
 
     <!-- Studio Shell: Sidebar Rail + Active Workspace -->
@@ -1164,7 +1204,7 @@
 
         <!-- TAB 3: ACCOUNTS -->
         <section id="tab-accounts" class="tab-panel" tabindex="-1">
-          <section id="fbOfficialWizardCard" data-rust-unavailable class="card oauth-wizard-card" style="display:none;margin-bottom:16px;">
+          <section id="fbOfficialWizardCard" class="card oauth-wizard-card" style="display:none;margin-bottom:16px;">
             <div class="card-header">
               <div>
                 <h2>Conectar Página de Facebook en 1 Clic (Token Permanente — Nunca Expira)</h2>
@@ -3412,7 +3452,7 @@
         </section>
         <!-- TAB 10: KIDS SHORTS ENGINE (YOUTUBE) -->
         <section id="tab-kids-shorts" class="tab-panel" tabindex="-1">
-          <p class="rust-availability">Puedes consultar la biblioteca, gestionar la conexión de Google y usar el estudio Remotion. La producción clásica, la programación y la publicación automática están pendientes.</p>
+          <p class="rust-availability publishing-offline-shorts">La biblioteca y los canales están disponibles. Este servidor todavía tiene desconectado el motor de publicación de Shorts.</p>
           <div class="ks-kpi-grid">
             <div class="vpn-kpi vpn-kpi-accent">
               <span class="vpn-kpi-lbl">Shorts Producidos</span>
@@ -3430,7 +3470,7 @@
               <span id="ksKpiVideosSub" class="vpn-kpi-sub">Sin pendientes</span>
             </div>
             <div class="vpn-kpi">
-              <span class="vpn-kpi-lbl">Canales &amp; Anti-Bot</span>
+              <span class="vpn-kpi-lbl">Canales conectados</span>
               <strong id="ksKpiOAuth" class="vpn-kpi-val">--/3</strong>
               <span id="ksKpiOAuthSub" class="vpn-kpi-sub">OAuth2 + Historial largo</span>
             </div>
@@ -3439,7 +3479,7 @@
           <nav id="ksSubNav" class="ks-subnav" aria-label="Secciones de YouTube Shorts">
             <button type="button" class="ks-subtab active" data-ks-view="overview">Resumen</button>
             <button type="button" class="ks-subtab" data-ks-view="remotion">Remotion AI Studio</button>
-            <button type="button" class="ks-subtab" data-ks-view="schedule">Horarios &amp; Anti-Bot <span id="ksSubBadgeSlots" class="ks-subbadge">9</span></button>
+            <button type="button" class="ks-subtab" data-ks-view="schedule">Programación <span id="ksSubBadgeSlots" class="ks-subbadge">9</span></button>
             <button type="button" class="ks-subtab" data-ks-view="videos">Videos <span id="ksVideosCount" class="ks-subbadge">0</span></button>
             <button type="button" class="ks-subtab" data-ks-view="channels">Canales de YouTube</button>
             <button type="button" class="ks-subtab" data-ks-view="radar">Radar Personajes</button>
@@ -3544,10 +3584,10 @@
           <div class="ks-subpanel active" data-ks-panel="overview">
             <div class="dashboard-grid">
               <section class="streams-column" style="gap:16px;">
-                <section class="card" data-rust-unavailable>
+                <section class="card">
                   <div class="card-header">
                     <div>
-                      <h2>Crear un Short Ahora</h2>
+                      <h2>Crear un Short ahora</h2>
                       <small class="hint">Motor V5 con rotación justa LRU, variación A/V orgánica y cero duplicados</small>
                     </div>
                     <span id="ksEngineStatusTag" class="tag tag-accent">Creación automática activa</span>
@@ -3819,7 +3859,7 @@
 
         <!-- TAB 11: FACEBOOK REELS AUTOMATOR -->
         <section id="tab-facebook-reels" class="tab-panel" tabindex="-1">
-          <p class="rust-availability">Puedes consultar las campañas guardadas. La conexión de páginas desde el panel y la publicación de Reels siguen pendientes. Para emitir, usa Directos con una clave RTMP.</p>
+          <p class="rust-availability publishing-offline-reels">Las campañas guardadas se conservan. Este servidor todavía tiene desconectado el motor de publicación de Reels.</p>
           <div class="ks-kpi-grid">
             <div class="vpn-kpi vpn-kpi-accent">
               <span class="vpn-kpi-lbl">Páginas Conectadas</span>
@@ -3923,18 +3963,19 @@
 
                   <div class="form-row options-row" style="margin-bottom:10px;">
                     <label class="checkbox-container">
-                      <input type="checkbox" id="fbCampEnabled" checked />
-                      <span><strong>Activar piloto automático</strong></span>
+                      <input type="checkbox" id="fbCampEnabled" />
+                      <span><strong>Ejecutar según el horario</strong></span>
                     </label>
                     <label class="checkbox-container">
-                      <input type="checkbox" id="fbCampAutoPublish" checked />
-                      <span>Publicar directo en la Página</span>
+                      <input type="checkbox" id="fbCampAutoPublish" />
+                      <span>Publicar automáticamente en la página</span>
                     </label>
                   </div>
 
-                  <button type="button" id="fbSaveCampBtn" class="btn btn-primary" style="width:100%;">
-                    Guardar Campaña Facebook Reels
-                  </button>
+                  <div class="inline-actions-row">
+                    <button type="button" id="fbSaveCampBtn" class="btn btn-primary">Crear campaña</button>
+                    <button type="button" id="fbCancelCampEditBtn" class="btn btn-secondary" hidden>Cancelar edición</button>
+                  </div>
                 </form>
               </section>
 
@@ -4235,13 +4276,13 @@
   <script defer src="growth_ui.js?v=20261205v2"></script>
   <script defer src="pro_ui.js?v=20261119v6"></script>
   <script defer src="roblox_ui.js?v=20261208v4"></script>
-  <script defer src="kids_shorts_ui.js?v=20261211-panel"></script>
-  <script defer src="facebook_ui.js?v=20261119v6"></script>
+  <script defer src="kids_shorts_ui.js?v=20261211-operaciones"></script>
+  <script defer src="facebook_ui.js?v=20261211-operaciones"></script>
   <script defer src="safety_ui.js?v=20261205v1"></script>
   <script defer src="warmup_ui.js?v=20261206v1"></script>
   <script defer src="voice_studio_ui.js?v=20261205v1"></script>
   <script defer src="vtuber_ui.js?v=20261206v1"></script>
-  <script defer src="hub_ui.js?v=20261211-panel"></script>
-  <script defer src="app.js?v=20261211-panel"></script>
+  <script defer src="hub_ui.js?v=20261211-operaciones"></script>
+  <script defer src="app.js?v=20261211-operaciones"></script>
 </body>
 </html>

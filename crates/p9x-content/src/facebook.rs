@@ -6,6 +6,7 @@
 //! - `FacebookReelsStudio`: Meta App config, discovered page cache, campaign CRUD, follower sync,
 //!   autopilot scheduler tick, and SSE `facebook_state` emission.
 
+use crate::growth::{ClipRenderRequest, GrowthStudio};
 use chrono::{Local, Timelike, Utc};
 use p9x_core::{
     Account, AccountStore, EventBus, P9xError, P9xResult, atomic_write_json, local_date_key,
@@ -102,6 +103,7 @@ pub struct FacebookPublishResult {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FacebookCampaign {
+    #[serde(default)]
     pub id: String,
     pub account_id: String,
     #[serde(default)]
@@ -1381,6 +1383,133 @@ impl FacebookReelsStudio {
     }
 
     /// Find the next due campaign eligible to run right now (called by background scheduler).
+    pub fn patch_campaign(&self, id: &str, patch: serde_json::Value) -> P9xResult<FacebookCampaign> {
+        let campaign = self.inner.lock().unwrap().data.campaigns.iter()
+            .find(|item| item.id == id).cloned()
+            .ok_or_else(|| P9xError::NotFound("Campaña no encontrada.".into()))?;
+        let mut value = serde_json::to_value(campaign)?;
+        let object = patch.as_object()
+            .ok_or_else(|| P9xError::BadRequest("Cambios de campaña inválidos.".into()))?;
+        for key in ["name", "accountId", "niche", "topicQuery", "goalFollowers", "enabled", "autoPublish",
+                    "videosPerDay", "intervalMin", "activeStartHour", "activeEndHour", "clipDurationSec", "quality"] {
+            if let Some(field) = object.get(key) {
+                value[key] = field.clone();
+            }
+        }
+        self.upsert_campaign(serde_json::from_value(value)?, Some(id))
+    }
+
+    pub fn start_campaign(
+        self: &Arc<Self>,
+        id: &str,
+        growth: Arc<GrowthStudio>,
+        root: PathBuf,
+    ) -> P9xResult<()> {
+        let campaign = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.busy {
+                return Err(P9xError::Conflict("Ya hay una campaña de Reels en curso.".into()));
+            }
+            let campaign = inner.data.campaigns.iter_mut().find(|item| item.id == id)
+                .ok_or_else(|| P9xError::NotFound("Campaña no encontrada.".into()))?;
+            if campaign.auto_publish {
+                let ready = self.store.get_account_raw(&campaign.account_id)
+                    .filter(|account| account.platform == "facebook")
+                    .is_some_and(|account| !extra_str(&account.extra, "fbPageId").is_empty()
+                        && !extra_str(&account.extra, "fbAccessToken").is_empty());
+                if !ready {
+                    return Err(P9xError::BadRequest("Conecta una página de Facebook para publicar automáticamente.".into()));
+                }
+            }
+            let now = Utc::now();
+            campaign.status = "running".into();
+            campaign.last_error.clear();
+            campaign.last_run_at = Some(now.to_rfc3339());
+            campaign.next_run_at = Some((now + chrono::Duration::minutes(i64::from(campaign.interval_min.max(30)))).to_rfc3339());
+            let snapshot = campaign.clone();
+            inner.busy = true;
+            self.save_state_locked(&inner.data);
+            snapshot
+        };
+        self.emit_state();
+        let studio = self.clone();
+        tokio::spawn(async move {
+            let result = studio.render_campaign_clip(&campaign, &growth, &root).await;
+            {
+                let mut inner = studio.inner.lock().unwrap();
+                if let Some(current) = inner.data.campaigns.iter_mut().find(|item| item.id == campaign.id) {
+                    match &result {
+                        Ok(published) => {
+                            let today = local_date_key();
+                            if current.uploads_today_date != today {
+                                current.uploads_today_date = today;
+                                current.uploads_today = 0;
+                            }
+                            current.uploads_today += 1;
+                            current.total_published += u64::from(*published);
+                            current.status = if current.enabled { "waiting" } else { "paused" }.into();
+                        }
+                        Err(error) => {
+                            current.status = "error".into();
+                            current.last_error = match error {
+                                P9xError::Http(_) => "No se pudo completar la solicitud a Facebook.".into(),
+                                error => error.to_string(),
+                            };
+                        }
+                    }
+                }
+                inner.busy = false;
+                studio.save_state_locked(&inner.data);
+            }
+            studio.emit_state();
+        });
+        Ok(())
+    }
+
+    async fn render_campaign_clip(
+        &self,
+        campaign: &FacebookCampaign,
+        growth: &GrowthStudio,
+        root: &Path,
+    ) -> P9xResult<bool> {
+        let query = if campaign.topic_query.trim().is_empty() {
+            format!("{} shorts", campaign.niche)
+        } else {
+            campaign.topic_query.clone()
+        };
+        let venv = root.join("venv/bin/yt-dlp");
+        let program = if venv.is_file() { venv.as_os_str() } else { std::ffi::OsStr::new("yt-dlp") };
+        let mut search = tokio::process::Command::new(program);
+        search.args(["--ignore-config", "--flat-playlist", "--dump-single-json", "--", &format!("ytsearch12:{query}")])
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(Duration::from_secs(45), search.output())
+            .await.map_err(|_| P9xError::BadRequest("La búsqueda de vídeos agotó el tiempo de espera.".into()))??;
+        if !output.status.success() {
+            return Err(P9xError::BadRequest("No se pudo buscar un vídeo para la campaña.".into()));
+        }
+        let videos: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+        let old = growth.list_clips();
+        let (source_id, title) = videos["entries"].as_array().into_iter().flatten()
+            .filter_map(|video| Some((video["id"].as_str()?, video["title"].as_str().unwrap_or(&query))))
+            .find(|(id, _)| id.len() == 11 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+                && !old.iter().any(|clip| clip.source_url == format!("https://www.youtube.com/watch?v={id}")))
+            .ok_or_else(|| P9xError::BadRequest("No se encontró un vídeo nuevo para la campaña.".into()))?;
+        let request: ClipRenderRequest = serde_json::from_value(serde_json::json!({
+            "sourceUrl": format!("https://www.youtube.com/watch?v={source_id}"),
+            "sourceTitle": title,
+            "niche": campaign.niche,
+            "durationSec": campaign.clip_duration_sec,
+            "quality": campaign.quality,
+            "hookText": title,
+            "caption": title,
+        }))?;
+        let clip = growth.render_clip_sync(request).await?;
+        if campaign.auto_publish {
+            self.upload_clip_file(&clip.id, &clip.filename, &campaign.account_id, &clip.caption).await?;
+        }
+        Ok(campaign.auto_publish)
+    }
+
     pub fn find_due_campaign_id(&self) -> Option<String> {
         let g = self.inner.lock().unwrap();
         if g.busy {
@@ -1455,6 +1584,7 @@ impl FacebookReelsStudio {
 
         serde_json::json!({
             "busy": g.busy,
+            "publishingAvailable": true,
             "metaApp": self.get_app_summary(),
             "accounts": fb_accounts,
             "campaigns": g.data.campaigns,

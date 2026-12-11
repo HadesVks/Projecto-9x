@@ -5983,11 +5983,8 @@ a:focus-visible {
   .cdrama-part-preview-btn, .gt-btn[data-act="run-now"], .gt-btn[data-act="audit-fyp"],
   .gt-btn[data-act="toggle-cooldown"], .gt-btn[data-act="sync-followers"],
   .gt-btn[data-act="dry-run"], .gt-btn[data-act="verify"],
-  .gc-btn[data-act^="upload"], #ksProduceNowBtn, #ksUploadPendingBtn,
-  .ks-vid-upload-btn, .ks-vid-upload-ch, #ksSubNav [data-ks-view="radar"],
-  #ksSubNav [data-ks-view="schedule"], #fbSaveMetaAppBtn, #fbExchangePagesBtn,
-  .fb-connect-discovered-btn, #fbSaveCampBtn, .fb-upload-clip-btn,
-  .fb-camp-run, .fb-camp-edit, .fb-camp-toggle,
+  .gc-btn[data-act^="upload"],
+  #ksSubNav [data-ks-view="radar"],
   [data-rust-unavailable], #btnResetTraffic, #btnVpnCheckIp, #schedTickBtn
 ) { display: none !important; }
 .panel-notice {
@@ -6040,3 +6037,61 @@ body:has(.panel-notice-error.is-visible) #statusNotice { opacity: 0; }
   min-height: 44px;
   white-space: normal;
 }
+
+.workspace-intro {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 1rem;
+  margin: 1.75rem 0 1.5rem;
+}
+.workspace-intro h2 { font-size: clamp(1.7rem, 3vw, 2.5rem); line-height: 1.14; letter-spacing: -.035em; }
+.workspace-intro p, .operations-card p { max-width: 48ch; color: #a9b8c7; line-height: 1.55; }
+.workspace-revision { color: #a9b8c7; font-size: .85rem; }
+.operations-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr));
+  gap: 1rem;
+}
+.operations-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: .7rem;
+  padding: clamp(1rem, 2.2vw, 1.6rem);
+  border: 1px solid #2d3a47;
+  border-radius: 12px;
+  background: #121b24;
+}
+.operations-card h3 { font-size: 1.3rem; margin: 0; }
+.operations-card p { margin: 0 0 .25rem; }
+.operations-icon {
+  display: grid;
+  place-items: center;
+  inline-size: 2.4rem;
+  block-size: 2.4rem;
+  border-radius: 8px;
+  background: #20333d;
+  color: #8ed8da;
+}
+.operations-onair { border-color: #47757a; }
+.operations-card .btn-primary { min-height: 44px; }
+.operations-links { display: grid; width: 100%; row-gap: .1rem; }
+.operations-links button {
+  border: 0;
+  border-top: 1px solid #2d3a47;
+  min-height: 44px;
+  background: transparent;
+  color: #f0f5f9;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+.operations-links button:hover { background: #1c2c39; }
+.platform-overview { margin-block: 1.4rem; }
+.platform-overview > summary { min-height: 44px; cursor: pointer; }
+
+[data-shorts-publishing="ready"] .publishing-offline-shorts,
+[data-reels-publishing="ready"] .publishing-offline-reels { display: none; }
+#fbCancelCampEditBtn[hidden] { display: none; }

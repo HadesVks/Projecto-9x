@@ -258,6 +258,25 @@ pub fn spawn_background_tasks(state: AppState) {
         }
     });
 
+    let publishing = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(20));
+        tick.tick().await;
+        loop {
+            tick.tick().await;
+            if let Some(slot) = publishing.kids_shorts.check_due_schedule_slot() {
+                let _ = publishing.kids_shorts.start_production(serde_json::json!({
+                    "account": slot.account, "template": slot.template
+                }));
+            }
+            if let Some(id) = publishing.facebook.find_due_campaign_id() {
+                let _ = publishing.facebook.start_campaign(
+                    &id, publishing.growth.clone(), publishing.paths.root.clone(),
+                );
+            }
+        }
+    });
+
     // 6. Automatic TikTok Warm-Up scheduler
     state.warmup.start_scheduler();
 }

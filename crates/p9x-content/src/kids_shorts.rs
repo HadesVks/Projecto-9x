@@ -137,6 +137,8 @@ pub struct KidsShortsSettings {
     pub min_global_gap_min: u32,
     #[serde(default = "default_kids_schedule")]
     pub schedule: Vec<ScheduleSlot>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
 }
 
 fn default_max_videos() -> usize {
@@ -158,6 +160,7 @@ impl Default for KidsShortsSettings {
             jitter_min: 14,
             min_global_gap_min: 25,
             schedule: default_kids_schedule(),
+            extra: HashMap::new(),
         }
     }
 }
@@ -289,11 +292,14 @@ struct InnerKids {
     pending_oauth: HashMap<String, PendingOAuthFlow>,
     triggered_slots_today: HashSet<String>,
     triggered_slots_date: String,
+    last_scheduled_run: Option<Instant>,
 }
 
 #[derive(Clone)]
 pub struct KidsShortsBridge {
     pub base_dir: PathBuf,
+    worker_path: PathBuf,
+    worker_gate: Arc<tokio::sync::Mutex<()>>,
     pub zendriver_data_dir: PathBuf,
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
@@ -333,6 +339,8 @@ impl KidsShortsBridge {
 
         Self {
             base_dir,
+            worker_path: paths.root.join("kids_shorts_worker.mjs"),
+            worker_gate: Arc::new(tokio::sync::Mutex::new(())),
             zendriver_data_dir: paths.data_dir.clone(),
             config_dir,
             data_dir,
@@ -352,6 +360,7 @@ impl KidsShortsBridge {
                 pending_oauth: HashMap::new(),
                 triggered_slots_today: HashSet::new(),
                 triggered_slots_date: String::new(),
+                last_scheduled_run: None,
             })),
         }
     }
@@ -397,9 +406,7 @@ impl KidsShortsBridge {
             {
                 list.retain(|s| s.time.len() == 5 && is_valid_channel(&s.account));
                 list.sort_by(|a, b| a.time.cmp(&b.time));
-                if !list.is_empty() {
-                    g.settings.schedule = list;
-                }
+                g.settings.schedule = list;
             }
             std::fs::create_dir_all(&self.config_dir)?;
             atomic_write_json(&self.settings_file, &g.settings, None)?;
@@ -1198,10 +1205,101 @@ impl KidsShortsBridge {
             .collect()
     }
 
+    async fn run_publishing_worker(
+        &self,
+        action: &str,
+        payload: serde_json::Value,
+    ) -> P9xResult<serde_json::Value> {
+        use std::process::Stdio;
+        use tokio::io::AsyncWriteExt;
+        let mut child = tokio::process::Command::new("node")
+            .arg(&self.worker_path)
+            .arg(action)
+            .arg(&self.base_dir)
+            .arg(&self.zendriver_data_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(&serde_json::to_vec(&payload)?).await?;
+        }
+        let output = child.wait_with_output().await?;
+        let reply = String::from_utf8_lossy(&output.stdout);
+        let response: serde_json::Value = serde_json::from_str(
+            reply.lines().last().unwrap_or_default(),
+        ).map_err(|_| P9xError::Internal("El motor de Shorts no devolvió un resultado.".into()))?;
+        if !output.status.success() || response["ok"] != true {
+            return Err(P9xError::BadRequest(response["error"].as_str()
+                .unwrap_or("La operación de Shorts falló.").to_owned()));
+        }
+        Ok(response["result"].clone())
+    }
+
+    pub fn publishing_available(&self) -> bool {
+        self.worker_path.is_file() && self.base_dir.join("scripts/ai_viral_director.py").is_file()
+    }
+
+    pub fn start_production(&self, payload: serde_json::Value) -> P9xResult<serde_json::Value> {
+        if !self.publishing_available() {
+            return Err(P9xError::ServiceUnavailable("Motor de Shorts no disponible.".into()));
+        }
+        let account = payload["account"].as_str().unwrap_or("rotate");
+        if !matches!(account, "all" | "rotate") && !is_valid_channel(account) {
+            return Err(P9xError::BadRequest("Canal YouTube inválido.".into()));
+        }
+        let gate = self.worker_gate.clone().try_lock_owned()
+            .map_err(|_| P9xError::Conflict("Ya hay una operación de Shorts en curso.".into()))?;
+        let job = serde_json::json!({
+            "account": account, "queue": [account], "startedAt": Utc::now().to_rfc3339(),
+            "template": payload["template"], "character": payload["character"],
+        });
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.is_producing = true;
+            inner.current_job = Some(job.clone());
+        }
+        let bridge = self.clone();
+        tokio::spawn(async move {
+            let _gate = gate;
+            let result = bridge.run_publishing_worker("produce", payload).await;
+            let output = match result {
+                Ok(value) => value,
+                Err(error) => serde_json::json!({ "status": "error", "error": error.to_string() }),
+            };
+            {
+                let mut inner = bridge.inner.lock().unwrap();
+                inner.current_job = None;
+                inner.is_producing = false;
+                inner.last_result = Some(output);
+            }
+            bridge.emit_state();
+        });
+        self.emit_state();
+        Ok(job)
+    }
+
+    pub async fn publish_existing(&self, action: &str, payload: serde_json::Value) -> P9xResult<serde_json::Value> {
+        if !self.publishing_available() {
+            return Err(P9xError::ServiceUnavailable("Motor de Shorts no disponible.".into()));
+        }
+        let _gate = self.worker_gate.try_lock()
+            .map_err(|_| P9xError::Conflict("Ya hay una operación de Shorts en curso.".into()))?;
+        let result = self.run_publishing_worker(action, payload).await?;
+        self.emit_state();
+        Ok(result)
+    }
+
     /// Check if any scheduled slot is due right now (called by background scheduler).
     pub fn check_due_schedule_slot(&self) -> Option<ScheduleSlot> {
+        if !self.publishing_available() || self.worker_gate.try_lock().is_err() {
+            return None;
+        }
         let mut g = self.inner.lock().unwrap();
-        if !g.settings.enabled || g.is_producing {
+        if !g.settings.enabled || g.is_producing
+            || g.last_scheduled_run.is_some_and(|last| last.elapsed() < Duration::from_secs(u64::from(g.settings.min_global_gap_min) * 60))
+        {
             return None;
         }
         let today = local_date_key();
@@ -1218,6 +1316,7 @@ impl KidsShortsBridge {
             let key = format!("{}@{}", slot.time, slot.account);
             if slot.time == hhmm && !g.triggered_slots_today.contains(&key) {
                 g.triggered_slots_today.insert(key);
+                g.last_scheduled_run = Some(Instant::now());
                 return Some(slot);
             }
         }
@@ -1229,6 +1328,7 @@ impl KidsShortsBridge {
         let videos = self.list_output_videos();
         serde_json::json!({
             "available": self.base_dir.exists(),
+            "publishingAvailable": self.publishing_available(),
             "isProducing": g.is_producing,
             "currentJob": g.current_job,
             "lastResult": g.last_result,

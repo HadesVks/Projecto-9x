@@ -37,11 +37,7 @@ pub fn build_app(state: AppState) -> Router {
         // Domain routers
         .merge(routes_core::router())
         .merge(routes_interactive::router())
-        .merge(routes_content::router())
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::require_auth,
-        ));
+        .merge(routes_content::router());
 
     let modules = paths.root.join("node_modules");
     api_router
@@ -63,7 +59,7 @@ pub fn build_app(state: AppState) -> Router {
         .nest_service("/alerts-assets/tts", ServeDir::new(&paths.alerts_tts_dir))
         .nest_service("/dance-music", ServeDir::new(&paths.dance_music_dir))
         .nest_service("/dance-gifts", ServeDir::new(&paths.dance_gifts_dir))
-        .nest_service("/clips-assets", ServeDir::new(&paths.clips_out_dir))
+        .nest_service("/clips-assets", ServeDir::new(paths.root.join("growth_clips")))
         .nest_service(
             "/kids-shorts-videos",
             ServeDir::new(paths.kids_shorts_base_dir.join("output")),
@@ -74,6 +70,18 @@ pub fn build_app(state: AppState) -> Router {
         )
         // Frontend SPA/static fallback (`public/`)
         .fallback_service(ServeDir::new(&paths.public_dir))
+        .layer(middleware::from_fn_with_state(state.clone(), auth::require_auth))
+        .layer(middleware::from_fn(|request: axum::extract::Request, next: middleware::Next| async move {
+            let page = request.uri().path() == "/" || request.uri().path().ends_with(".html");
+            let mut response = next.run(request).await;
+            if page {
+                response.headers_mut().insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("no-cache, must-revalidate"),
+                );
+            }
+            response
+        }))
         .layer(DefaultBodyLimit::max(64 * 1024 * 1024)) // 64 MiB for clip/GIF/music uploads
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())

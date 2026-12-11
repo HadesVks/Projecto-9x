@@ -21,7 +21,7 @@
   function setActiveSubView(viewName) {
     const valid = new Set(['overview', 'remotion', 'schedule', 'videos', 'channels', 'radar']);
     const blocked = document.documentElement.dataset.backend === 'rust' &&
-      (viewName === 'schedule' || viewName === 'radar');
+      viewName === 'radar';
     const target = !blocked && valid.has(viewName) ? viewName : 'overview';
     document.querySelectorAll('#ksSubNav .ks-subtab').forEach((btn) => {
       const active = btn.dataset.ksView === target;

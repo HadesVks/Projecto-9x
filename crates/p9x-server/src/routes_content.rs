@@ -427,12 +427,18 @@ async fn kids_settings(
     State(state): State<AppState>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let updated = state.kids_shorts.update_settings(body)?;
-    Ok(Json(serde_json::to_value(updated).unwrap_or_default()))
+    let settings = state.kids_shorts.update_settings(body)?;
+    Ok(kids_oauth_result(&state, serde_json::to_value(settings).unwrap_or_default()))
 }
 
-async fn kids_produce(Json(body): Json<serde_json::Value>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "queued": body }))
+async fn kids_produce(
+    State(state): State<AppState>, Json(body): Json<serde_json::Value>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let job = state.kids_shorts.start_production(body)?;
+    let mut snapshot = state.kids_shorts.get_state_snapshot();
+    snapshot["ok"] = serde_json::json!(true);
+    snapshot["job"] = job;
+    Ok((StatusCode::ACCEPTED, Json(snapshot)))
 }
 
 async fn kids_delete_video(
@@ -443,8 +449,14 @@ async fn kids_delete_video(
     Ok(Json(serde_json::json!({ "ok": true, "deleted": deleted })))
 }
 
-async fn kids_upload_video(Path(filename): Path<String>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "filename": filename }))
+async fn kids_upload_video(
+    State(state): State<AppState>, Path(filename): Path<String>, Json(mut body): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let options = body.as_object_mut()
+        .ok_or_else(|| P9xError::BadRequest("Opciones de publicación inválidas.".into()))?;
+    options.insert("filename".into(), serde_json::json!(filename));
+    let result = state.kids_shorts.publish_existing("upload", body).await?;
+    Ok(kids_oauth_result(&state, result))
 }
 
 async fn kids_oauth_get(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -532,8 +544,11 @@ async fn kids_chars_download() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true }))
 }
 
-async fn kids_upload_pending() -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true }))
+async fn kids_upload_pending(
+    State(state): State<AppState>, Json(body): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let result = state.kids_shorts.publish_existing("pending", body).await?;
+    Ok(kids_oauth_result(&state, result))
 }
 
 async fn kids_zd_save_cookies(
@@ -572,20 +587,47 @@ async fn fb_state(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::to_value(state.facebook.get_state_snapshot()).unwrap_or_default())
 }
 
+fn fb_reply(state: &AppState, key: &str, result: serde_json::Value) -> Json<serde_json::Value> {
+    let mut snapshot = state.facebook.get_state_snapshot();
+    snapshot["ok"] = serde_json::json!(true);
+    snapshot[key] = result;
+    Json(snapshot)
+}
+
 async fn fb_oauth_app(
-    State(state): State<AppState>,
-    Json(body): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
-    let _ = body;
-    Json(serde_json::to_value(state.facebook.get_app_summary()).unwrap_or_default())
+    State(state): State<AppState>, Json(body): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let summary = state.facebook.save_meta_app_config(
+        body["appId"].as_str().unwrap_or_default(),
+        body["appSecret"].as_str().unwrap_or_default(),
+        body["clear"].as_bool().unwrap_or(false),
+    )?;
+    Ok(fb_reply(&state, "metaApp", serde_json::json!(summary)))
 }
 
-async fn fb_exchange_pages(Json(body): Json<serde_json::Value>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "pages": [], "input": body }))
+async fn fb_exchange_pages(
+    State(state): State<AppState>, Json(body): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let mut result = state.facebook.exchange_and_discover_pages(
+        body["appId"].as_str().unwrap_or_default(),
+        body["appSecret"].as_str().unwrap_or_default(),
+        body["token"].as_str().unwrap_or_default(),
+        body["skipExchange"].as_bool().unwrap_or(false),
+    ).await?;
+    result["metaApp"] = serde_json::json!(state.facebook.get_app_summary());
+    Ok(Json(result))
 }
 
-async fn fb_connect_page(Json(body): Json<serde_json::Value>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "connected": body }))
+async fn fb_connect_page(
+    State(state): State<AppState>, Json(body): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let result = state.facebook.connect_discovered_page(
+        body["discoveryToken"].as_str().unwrap_or_default(),
+        body["pageId"].as_str().unwrap_or_default(),
+        body["name"].as_str(),
+        body["streamKey"].as_str(),
+    )?;
+    Ok(fb_reply(&state, "result", result))
 }
 
 async fn fb_inspect_account(
@@ -596,15 +638,18 @@ async fn fb_inspect_account(
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
 
-async fn fb_create_campaign(Json(body): Json<serde_json::Value>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "campaign": body }))
+async fn fb_create_campaign(
+    State(state): State<AppState>, Json(body): Json<p9x_content::facebook::FacebookCampaign>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let campaign = state.facebook.upsert_campaign(body, None)?;
+    Ok(fb_reply(&state, "campaign", serde_json::json!(campaign)))
 }
 
 async fn fb_patch_campaign(
-    Path(id): Path<String>,
-    Json(body): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "id": id, "campaign": body }))
+    State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let campaign = state.facebook.patch_campaign(&id, body)?;
+    Ok(fb_reply(&state, "campaign", serde_json::json!(campaign)))
 }
 
 async fn fb_delete_campaign(
@@ -615,8 +660,11 @@ async fn fb_delete_campaign(
     Ok(Json(serde_json::json!({ "ok": true, "deleted": deleted })))
 }
 
-async fn fb_run_campaign(Path(id): Path<String>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "id": id, "triggered": true }))
+async fn fb_run_campaign(
+    State(state): State<AppState>, Path(id): Path<String>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    state.facebook.start_campaign(&id, state.growth.clone(), state.paths.root.clone())?;
+    Ok((StatusCode::ACCEPTED, fb_reply(&state, "result", serde_json::json!({ "queued": true }))))
 }
 
 async fn fb_sync_followers(
@@ -627,6 +675,14 @@ async fn fb_sync_followers(
     Ok(Json(serde_json::to_value(res).unwrap_or_default()))
 }
 
-async fn fb_upload_clip(Path(id): Path<String>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "id": id }))
+async fn fb_upload_clip(
+    State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let clip = state.growth.list_clips().into_iter().find(|clip| clip.id == id)
+        .ok_or_else(|| P9xError::NotFound("Clip no encontrado.".into()))?;
+    let result = state.facebook.upload_clip_file(
+        &id, &clip.filename, body["accountId"].as_str().unwrap_or_default(),
+        body["description"].as_str().unwrap_or(&clip.caption),
+    ).await?;
+    Ok(fb_reply(&state, "result", serde_json::json!(result)))
 }

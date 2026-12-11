@@ -36,14 +36,17 @@ fn is_public_api_path(path: &str) -> bool {
     )
 }
 
-/// Axum middleware enforcing PIN HMAC-SHA256 cookie auth on `/api/*` routes.
+/// Enforces PIN sessions for API calls and private media served from disk.
 pub async fn require_auth(
     State(state): State<AppState>,
     req: Request,
     next: Next,
 ) -> Response {
     let path = req.uri().path();
-    if !path.starts_with("/api") || is_public_api_path(path) || !state.store.is_pin_enabled() {
+    let private_media = ["/clips-assets", "/kids-shorts-videos", "/remotion-qa-stills"]
+        .iter()
+        .any(|prefix| path.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')));
+    if (!path.starts_with("/api/") && !private_media) || is_public_api_path(path) || !state.store.is_pin_enabled() {
         return next.run(req).await;
     }
 

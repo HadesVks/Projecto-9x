@@ -428,10 +428,7 @@ const unavailableActions = [
   /^POST \/api\/growth\/cdrama\/series(?:\/[^/]+\/preview)?$/,
   /^POST \/api\/growth\/targets\/(?:sync-all-followers|[^/]+\/(?:verify|sync-followers|autopilot\/run-now|check-upload-session|audit-fyp|cooldown))$/,
   /^POST \/api\/growth\/clips\/(?:ai-suggest|render|[^/]+\/upload)$/,
-  /^POST \/api\/kids-shorts\/(?:produce|trending-characters\/sync|characters\/download|upload-pending|videos\/[^/]+\/upload)$/,
-  /^PUT \/api\/facebook\/oauth\/app$/,
-  /^POST \/api\/facebook\/(?:oauth\/(?:exchange-pages|connect-page)|campaigns(?:\/[^/]+\/run)?|clips\/[^/]+\/upload)$/,
-  /^PATCH \/api\/facebook\/campaigns\/[^/]+$/,
+  /^POST \/api\/kids-shorts\/(?:trending-characters\/sync|characters\/download)$/,
   /^POST \/api\/(?:youtube\/clips\/[^/]+\/upload|vpn\/reset-traffic|schedules\/tick|growth\/funnel\/apply-live)$/,
 ];
 
@@ -443,6 +440,14 @@ async function apiJson(url, options = {}) {
   const action = `${options.method || 'GET'} ${String(url).split('?')[0]}`;
   if (isRustPanel() && unavailableActions.some((pattern) => pattern.test(action))) {
     throw new Error('Esta acción aún no está disponible en el servidor.');
+  }
+  if (isRustPanel() && /^POST \/api\/kids-shorts\/(?:produce|upload-pending|videos\/[^/]+\/upload)$/.test(action)
+      && document.documentElement.dataset.shortsPublishing !== 'ready') {
+    throw new Error('El motor de publicación de Shorts no está conectado a este servidor.');
+  }
+  if (isRustPanel() && /^(POST|PATCH|PUT) \/api\/facebook\/(?:oauth\/[^/]+|campaigns(?:\/[^/]+(?:\/run)?)?|clips\/[^/]+\/upload)$/.test(action)
+      && document.documentElement.dataset.reelsPublishing !== 'ready') {
+    throw new Error('El motor de publicación de Reels no está conectado a este servidor.');
   }
   const res = await fetch(url, {
     credentials: 'same-origin',
@@ -5988,6 +5993,9 @@ async function handleDiscoverCardAction(e) {
 async function loadBootstrap() {
   const data = await apiJson('/api/bootstrap');
   document.documentElement.dataset.backend = /-rust$/i.test(data.version || '') ? 'rust' : 'legacy';
+  document.documentElement.dataset.shortsPublishing = data.kidsShorts?.publishingAvailable ? 'ready' : 'offline';
+  document.documentElement.dataset.reelsPublishing = data.facebook?.publishingAvailable ? 'ready' : 'offline';
+
   if (isRustPanel()) {
     for (const select of [dom.modeSelect, dom.monMode, document.getElementById('schedMode')]) {
       const copy = select?.querySelector('option[value="copy"]');

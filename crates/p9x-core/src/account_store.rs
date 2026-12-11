@@ -542,6 +542,11 @@ impl AccountStore {
 
     pub fn to_safe(&self, acc: &Account) -> AccountSafe {
         let cookies_path = self.account_cookies_abs_path(acc);
+        let mut extra = acc.extra.clone();
+        if let Some(token) = extra.remove("fbAccessToken").and_then(|value| value.as_str().map(str::to_owned)) {
+            extra.insert("hasFbToken".into(), serde_json::json!(!token.trim().is_empty()));
+            extra.insert("fbTokenMasked".into(), serde_json::json!(mask_secret(&token)));
+        }
         AccountSafe {
             id: acc.id.clone(),
             name: acc.name.clone(),
@@ -555,7 +560,7 @@ impl AccountStore {
             verified: acc.verified,
             username: acc.username.clone(),
             topic_id: acc.topic_id.clone(),
-            extra: acc.extra.clone(),
+            extra,
         }
     }
 

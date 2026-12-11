@@ -19,6 +19,7 @@
   let fbState = null;
   let lastDiscovery = null;
   let bound = false;
+  let editingCampaignId = null;
 
   function fmtCompact(n) {
     const v = Number(n) || 0;
@@ -101,7 +102,7 @@
             ${c.nextRunAt && c.enabled ? ` · Próximo: ${esc(fmtDateShort(c.nextRunAt))}` : ''}
           </div>
           <div class="inline-actions-row" style="gap:6px;flex-wrap:wrap;">
-            <button type="button" class="btn btn-sm btn-primary fb-camp-run" data-id="${esc(c.id)}" ${fbState?.busy ? 'disabled' : ''}>Crear y Subir 1 Reel Ahora</button>
+            <button type="button" class="btn btn-sm btn-primary fb-camp-run" data-id="${esc(c.id)}" ${fbState?.busy ? 'disabled' : ''}>Ejecutar ahora</button>
             <button type="button" class="btn btn-sm btn-neutral-sm fb-camp-edit" data-id="${esc(c.id)}">Editar</button>
             <button type="button" class="btn btn-sm btn-accent-sm fb-camp-sync" data-id="${esc(c.id)}">Leer Seguidores</button>
             <button type="button" class="btn btn-sm btn-neutral-sm fb-camp-toggle" data-id="${esc(c.id)}" data-enabled="${c.enabled ? '1' : '0'}">${c.enabled ? 'Pausar' : 'Activar'}</button>
@@ -298,15 +299,26 @@
       }
     });
 
-    el('fbSaveCampBtn')?.addEventListener('click', async () => {
+    el('fbCancelCampEditBtn')?.addEventListener('click', () => {
+      editingCampaignId = null;
+      el('fbSaveCampBtn').textContent = 'Crear campaña';
+      el('fbCancelCampEditBtn').hidden = true;
+      el('fbCampAccountSelect').closest('form')?.reset();
+    });
+
+    el('fbSaveCampBtn')?.addEventListener('click', async (event) => {
+      const save = event.currentTarget;
       const accountId = el('fbCampAccountSelect')?.value || '';
       if (!accountId) {
         deps.notify?.('Primero crea una cuenta de Facebook en la sección Cuentas.', true);
         return;
       }
+      save.disabled = true;
       try {
-        const res = await deps.apiJson('/api/facebook/campaigns', {
-          method: 'POST',
+        const editing = editingCampaignId;
+        const endpoint = editing ? `/api/facebook/campaigns/${encodeURIComponent(editing)}` : '/api/facebook/campaigns';
+        const res = await deps.apiJson(endpoint, {
+          method: editing ? 'PATCH' : 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             accountId,
@@ -322,10 +334,15 @@
           })
         });
         fbState = res;
+        editingCampaignId = null;
+        save.textContent = 'Crear campaña';
+        el('fbCancelCampEditBtn').hidden = true;
         renderAll();
         deps.notify?.('Campaña Facebook Reels guardada.');
       } catch (err) {
         deps.notify?.(err.message, true);
+      } finally {
+        save.disabled = false;
       }
     });
 
@@ -334,6 +351,9 @@
       if (editBtn?.dataset.id) {
         const camp = (fbState?.campaigns || []).find((c) => c.id === editBtn.dataset.id);
         if (camp) {
+          editingCampaignId = camp.id;
+          el('fbSaveCampBtn').textContent = 'Guardar cambios';
+          el('fbCancelCampEditBtn').hidden = false;
           if (el('fbCampAccountSelect')) el('fbCampAccountSelect').value = camp.accountId || '';
           if (el('fbCampNiche')) el('fbCampNiche').value = camp.niche || 'entretenimiento';
           if (el('fbCampTopic')) el('fbCampTopic').value = camp.topicQuery || '';
@@ -361,7 +381,7 @@
           const res = await deps.apiJson(`/api/facebook/campaigns/${encodeURIComponent(runBtn.dataset.id)}/run`, { method: 'POST' });
           fbState = res;
           renderAll();
-          deps.notify?.('Reel 9:16 procesado para Facebook.');
+          deps.notify?.('Campaña en ejecución. El resultado aparecerá en esta tarjeta.');
           return;
         }
         if (syncBtn) {
