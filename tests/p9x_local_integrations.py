@@ -101,3 +101,44 @@ streams = json.loads(subprocess.check_output([
 assert any(s["codec_name"] == "h264" and s["height"] in (480, 854) for s in streams), streams
 assert any(s["codec_name"] == "aac" for s in streams), streams
 print("OK: OAuth offline, ingesta Roblox MPEG-TS, y retransmisión RTMP H.264 + AAC.")
+
+# Keep a real-time MPEG-TS publisher connected while the Roblox bridge forwards frames.
+roblox_target = "rtmp://127.0.0.1:19401/live"
+roblox_file = ROOT / "roblox.flv"
+roblox_account = request("/api/accounts", "POST", {
+    "name": "Roblox RTMP de pruebas", "platform": "custom", "authType": "rtmp",
+    "rtmpServer": roblox_target, "streamKey": "sample",
+})["account"]
+with subprocess.Popen(ffmpeg("-listen", "1", "-i", roblox_target + "/sample",
+                           "-t", "3", "-c", "copy", str(roblox_file))) as receiver:
+    with subprocess.Popen(ffmpeg(
+        "-re", "-stream_loop", "-1", "-i", str(source), "-c", "copy",
+        "-f", "mpegts", "tcp://127.0.0.1:19550",
+    )) as publisher:
+        try:
+            wait_until(lambda: request("/api/roblox/ingest")["connected"])
+            request("/api/roblox/go-live", "POST", {
+                "accountId": roblox_account["id"], "layout": "horizontal", "quality": "480p30",
+            })
+            try:
+                assert receiver.wait(timeout=40) == 0
+            except subprocess.TimeoutExpired:
+                raise AssertionError(request("/api/roblox/ingest")) from None
+        finally:
+            try:
+                request("/api/roblox/stop-live", "POST")
+            finally:
+                if receiver.poll() is None:
+                    receiver.terminate()
+                if publisher.poll() is None:
+                    publisher.terminate()
+roblox_streams = json.loads(subprocess.check_output([
+    "ffprobe", "-v", "error", "-count_packets", "-show_entries",
+    "stream=codec_name,width,height,nb_read_packets", "-of", "json", str(roblox_file),
+]))["streams"]
+assert any(
+    s["codec_name"] == "h264" and s["width"] == 854 and s["height"] == 480
+    and int(s.get("nb_read_packets", 0)) > 30 for s in roblox_streams
+), roblox_streams
+assert any(s["codec_name"] == "aac" and int(s.get("nb_read_packets", 0)) > 30 for s in roblox_streams)
+print("OK: Roblox go-live → MPEG-TS → H.264/AAC → RTMP local.")
