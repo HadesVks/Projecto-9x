@@ -33,3 +33,7 @@ __pycache__/
 
 # Cargo build output
 /target/
+
+# Local Remotion render outputs
+/remotion_studio/.bundle_suspense_cache*/
+/remotion_studio/public/audio_master.mp3

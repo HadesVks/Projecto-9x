@@ -30,6 +30,10 @@ Para probar el contrato HTTP, inicia el binario con `P9X_ROOT` apuntando a un di
 
 Para medir las rutas cubiertas, compila con `cargo build --locked -p p9x-server --features hotpath` y amplía la carga con `--cycles 30` en la prueba HTTP. Hotpath genera el perfil cuando se detiene el servidor.
 
+En el mismo entorno aislado, `P9X_ROOT=/ruta/de/pruebas python3 tests/p9x_local_integrations.py` comprueba el contrato OAuth sin acceder a cuentas, la recepción MPEG-TS por TCP y una retransmisión de vídeo sintético a un receptor RTMP local. Requiere FFmpeg y FFprobe.
+
+Para ejecutar el renderizador de overlays, instala las dependencias con `npm ci --prefix remotion_studio` y ejecuta `node remotion_studio/render_suspense_pack.mjs --spec spec.json --out-dir ./overlays --concurrency 1`. El script usa Chromium y genera archivos WebM VP9 con alfa de forma predeterminada. Para una prueba breve, usa `{"seriesTitle":"Prueba","introSec":0.7,"outroSec":0.7}` como contenido de `spec.json`.
+
 ## 🤖 Desarrollado con Inteligencia Artificial
 
 > **Nota de autoría**: Este proyecto ha sido **completamente diseñado, programado y optimizado por Inteligencia Artificial (Antigravity AI Agent)**. Desde el motor concurrente multi-slot (`StreamManager`), el vigilante automático 24/7 (`ChannelMonitor`) y el almacén aislado de cuentas (`AccountStore`), hasta el pipeline VAAPI completo, los overlays dinámicos con pausa en vivo y el proxy SEI firmado por sesión, toda la arquitectura fue construida mediante ingeniería de software asistida por IA.
