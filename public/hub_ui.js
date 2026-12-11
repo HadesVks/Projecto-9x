@@ -10,7 +10,7 @@
     tiktok: {
       id: 'tiktok',
       name: 'TikTok',
-      subtitle: 'Sube videos solos para llegar a 1,000 seguidores, lanza directos o transmite Roblox Dance Live.',
+      subtitle: 'Inicia y detén directos, configura Roblox y gestiona tus cuentas TikTok.',
       accent: '#ff2d55',
       defaultTab: 'platform-home',
       tabs: [
@@ -22,12 +22,12 @@
       ],
       labels: {
         'platform-home': 'Resumen TikTok',
-        'growth-autopilot': 'Piloto 0→1K',
-        warmup: 'Warm-Up / Revivir',
+        'growth-autopilot': 'Campañas de TikTok',
+        warmup: 'Mantenimiento de cuentas',
         'growth-series': 'Novelas y Series',
-        'growth-clips': 'Fábrica de Clips',
+        'growth-clips': 'Vídeos y clips guardados',
         war3d: 'Juegos de Guerra 3D',
-        streams: 'Iniciar Directo',
+        streams: 'Directos',
         roblox: 'Roblox Dance Live',
         monitors: 'Retransmitir 24/7',
         discover: 'Buscar Directos',
@@ -36,20 +36,20 @@
         'alerts-tts': 'Co-Host y Voz en Vivo',
         analytics: 'Ganancias y Horarios',
         accounts: 'Cuentas TikTok',
-        vpn: 'VPN de Protección'
+        vpn: 'Conexión VPN'
       }
     },
     youtube: {
       id: 'youtube',
       name: 'YouTube',
-      subtitle: 'Crea Kids Shorts automáticos con IA, recorta videos verticales o transmite en vivo por YouTube.',
+      subtitle: 'Inicia directos, consulta clips y gestiona tus canales de YouTube Shorts.',
       accent: '#ff0033',
       defaultTab: 'platform-home',
       tabs: ['platform-home', 'kids-shorts', 'growth-clips', 'streams', 'roblox', 'monitors', 'discover', 'accounts', 'analytics'],
       labels: {
         'platform-home': 'Resumen YouTube',
-        'kids-shorts': 'Kids Shorts Automáticos',
-        'growth-clips': 'Recortar Clips 9:16',
+        'kids-shorts': 'YouTube Shorts',
+        'growth-clips': 'Vídeos y clips guardados',
         streams: 'YouTube Live',
         roblox: 'Roblox Dance Live',
         monitors: 'Retransmitir 24/7',
@@ -61,14 +61,14 @@
     facebook: {
       id: 'facebook',
       name: 'Facebook',
-      subtitle: 'Publica Reels automáticos en tus Páginas de Facebook y transmite en vivo con una sola cuenta.',
+      subtitle: 'Inicia directos con una clave RTMP y consulta las campañas guardadas.',
       accent: '#1877f2',
       defaultTab: 'platform-home',
       tabs: ['platform-home', 'facebook-reels', 'growth-clips', 'streams', 'monitors', 'accounts', 'analytics'],
       labels: {
         'platform-home': 'Resumen Facebook',
-        'facebook-reels': 'Reels Automáticos',
-        'growth-clips': 'Recortar Clips 9:16',
+        'facebook-reels': 'Campañas de Reels',
+        'growth-clips': 'Vídeos y clips guardados',
         streams: 'Facebook Live',
         monitors: 'Retransmitir 24/7',
         analytics: 'Horarios 24/7',
@@ -77,14 +77,15 @@
     },
     system: {
       id: 'system',
-      name: 'Ajustes Globales',
+      name: 'Ajustes',
       subtitle: 'Todas tus cuentas, ganancias históricas, horarios 24/7 y VPN del servidor.',
       accent: '#22c55e',
       defaultTab: 'accounts',
-      tabs: ['accounts', 'warmup', 'analytics', 'vpn'],
+      tabs: ['accounts', 'streams', 'warmup', 'analytics', 'vpn'],
       labels: {
-        accounts: 'Todas mis Cuentas',
-        warmup: 'Warm-Up / Revivir',
+        accounts: 'Todas mis cuentas',
+        streams: 'Todos los directos',
+        warmup: 'Mantenimiento de cuentas',
         analytics: 'Ganancias y Horarios',
         vpn: 'VPN y Red'
       }
@@ -109,7 +110,7 @@
       steps: ['Elige o crea tu campaña abajo', 'Escoge cuántos videos al día y el tema', 'Activa "Piloto Automático" y guarda']
     },
     'tiktok:warmup': {
-      title: 'Warm-Up / Revivir Cuentas TikTok',
+      title: 'Mantenimiento de cuentas TikTok',
       summary: 'Simula comportamiento humano orgánico (FYP, likes, favoritos, comentarios y búsquedas) para calentar cuentas nuevas o revivir cuentas con 0 vistas.',
       steps: ['Activa Warm-Up Global y define la ventana horaria', 'Ajusta intensidad (Revive / Normal / Light), sesiones/día y VPN por cuenta', 'Lanza un Dry-Run o sesión manual cuando necesites probar']
     },
@@ -119,7 +120,7 @@
       steps: ['Elige tu cuenta TikTok y modo de guerra 3D', 'Personaliza la ventanita de regalos y el LIVE Goal nativo', 'Revisa la Vista Previa 3D y pulsa Iniciar Transmisión']
     },
     'tiktok:streams': {
-      title: 'Iniciar Directo en TikTok (Retransmisión o Pista 3D)',
+      title: 'Directos en TikTok (Retransmisión o Pista 3D)',
       summary: 'Retransmite otro directo en vertical o abre una Pista 3D interactiva sin necesitar cámara ni OBS.',
       steps: ['Elige tu cuenta TikTok', 'Elige "Retransmitir URL" o "Pista 3D"', 'Pulsa "Iniciar Transmisión"']
     },
@@ -156,10 +157,10 @@
     'tiktok:vpn': {
       title: 'VPN Aislada de Protección para TikTok',
       summary: 'Solo TikTok navega por este túnel privado para proteger tu IP real mientras YouTube corre directo.',
-      steps: ['Revisa que el túnel esté Conectado', 'Activa Watchdog Auto-Failover si cambias de país', 'Pulsa Verificar IP si quieres confirmar salida']
+      steps: ['Revisa que el túnel esté Conectado', 'Activa Watchdog Auto-Failover si cambias de país', 'Consulta el estado del túnel y del interruptor de seguridad']
     },
     'youtube:kids-shorts': {
-      title: 'Kids Shorts Automáticos (Hades · Angel · Itskacks)',
+      title: 'YouTube Shorts (Hades · Angel · Itskacks)',
       summary: 'Crea Shorts animados con IA y voz en español listos para descargar o subir solos todos los días.',
       steps: ['Elige canal/plantilla o pulsa "Generar Short Ahora"', 'Revisa el video terminado a la derecha', 'Súbelo manual o agrega tus claves YouTube para subida automática']
     },
@@ -199,7 +200,7 @@
       steps: ['Copia la clave de transmisión en YouTube Studio', 'Pégala abajo y dale un nombre al canal', 'Pulsa Guardar Cuenta']
     },
     'facebook:facebook-reels': {
-      title: 'Facebook Reels Automáticos + Meta de Seguidores',
+      title: 'Facebook Campañas de Reels + Meta de Seguidores',
       summary: 'Genera Reels verticales virales y publícalos directo en tu Página de Facebook sin hacerlo manual.',
       steps: ['Asegúrate de tener conectada tu Página (ID + Token)', 'Elige tema, Reels por día y meta de seguidores', 'Activa el piloto automático y guarda']
     },
@@ -269,19 +270,13 @@
   }
 
   function animateEntrance(selector) {
-    if (!window.gsap) return;
-    try {
-      const mm = window.gsap.matchMedia();
-      mm.add('(prefers-reduced-motion: no-preference)', () => {
-        const nodes = document.querySelectorAll(selector);
-        if (!nodes.length) return;
-        window.gsap.fromTo(
-          nodes,
-          { opacity: 0, y: 10 },
-          { opacity: 1, y: 0, duration: 0.28, stagger: 0.045, ease: 'power2.out', overwrite: 'auto' }
-        );
-      });
-    } catch {}
+    if (!window.gsap || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    const nodes = document.querySelectorAll(selector);
+    if (nodes.length) {
+      window.gsap.fromTo(nodes, { opacity: 0, y: 10 },
+        { opacity: 1, y: 0, duration: 0.24, stagger: 0.03, ease: 'power2.out',
+          overwrite: 'auto', clearProps: 'opacity,transform' });
+    }
   }
 
   function updateHash(platform, tab, push = true) {
@@ -382,12 +377,14 @@
     });
   }
 
-  function setMobileSidebar(open) {
+  function setMobileSidebar(open, { restoreFocus = false } = {}) {
     const shell = el('studioShell');
     const btn = el('mobileSidebarBtn');
     if (!shell) return;
     shell.classList.toggle('sidebar-open', Boolean(open));
     if (btn) btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    if (open) el('mobileSidebarCloseBtn')?.focus();
+    else if (restoreFocus) btn?.focus();
   }
 
   function buildPlatformMenuData(platformId) {
@@ -436,7 +433,7 @@
           done: false,
           title: 'Activa tu Piloto Automático para subir videos y llegar a 1,000 seguidores',
           desc: 'Configura tema, meta y frecuencia para que la cuenta crezca sola.',
-          btnLabel: 'Abrir Piloto 0→1K',
+          btnLabel: 'Abrir Campañas de TikTok',
           tab: 'growth'
         });
       } else {
@@ -473,7 +470,7 @@
             {
               tab: 'warmup',
               icon: 'activity',
-              title: 'Warm-Up / Revivir Cuentas',
+              title: 'Mantenimiento de cuentas',
               desc: 'Calienta cuentas nuevas y revive cuentas en 0 vistas con navegación orgánica programada.',
               badge: hubState.warmup?.activeSession
                 ? `En curso @${hubState.warmup.activeSession.handle}`
@@ -495,7 +492,7 @@
             {
               tab: 'growth-clips',
               icon: 'scissors',
-              title: 'Fábrica de Clips 9:16',
+              title: 'Vídeos y clips guardados 9:16',
               desc: 'Busca videos virales, recórtalos con gancho y publícalos en 1 clic.',
               badge: `${growthClips.length} clips`,
               badgeClass: ''
@@ -585,7 +582,7 @@
             {
               tab: 'vpn',
               icon: 'shield-check',
-              title: 'VPN de Protección (TikTok)',
+              title: 'Conexión VPN (TikTok)',
               desc: 'Enciende, cambia de país o revisa la IP del túnel privado de TikTok.',
               badge: vpnUp ? 'Conectada' : 'Revisar',
               badgeClass: vpnUp ? 'is-ok' : 'is-warn'
@@ -608,8 +605,8 @@
         {
           done: ksEnabled,
           title: ksEnabled
-            ? `Kids Shorts Automáticos activo (${(ks.settings?.schedule || []).filter((s) => s.enabled !== false).length} horarios diarios)`
-            : 'Kids Shorts Automáticos está pausado',
+            ? `YouTube Shorts activo (${(ks.settings?.schedule || []).filter((s) => s.enabled !== false).length} horarios diarios)`
+            : 'YouTube Shorts está pausado',
           desc: `Llevas ${ksVideos} videos listos para ver o descargar. ${ksOAuthOk > 0 ? `${ksOAuthOk}/3 canales suben solos a YouTube.` : 'Agrega tus claves YouTube dentro de Kids Shorts cuando quieras subida automática.'}`,
           btnLabel: 'Abrir Kids Shorts',
           tab: 'kids-shorts'
@@ -634,7 +631,7 @@
             {
               tab: 'kids-shorts',
               icon: 'clapperboard',
-              title: 'Kids Shorts Automáticos',
+              title: 'YouTube Shorts',
               desc: 'Genera Shorts gaming (Hades, Angel, Itskacks), mira los videos creados, ajusta horas o conecta YouTube.',
               badge: ks.isProducing ? 'Creando...' : `${ksTotal} creados`,
               badgeClass: ksEnabled ? 'is-ok' : ''
@@ -739,7 +736,7 @@
     if (fbReadyReels.length > 0 && fbActiveAp === 0) {
       nextSteps.push({
         done: false,
-        title: 'Paso 2: Crea tu campaña de Reels Automáticos',
+        title: 'Paso 2: Crea tu campaña de Campañas de Reels',
         desc: 'Elige tema, cuántos Reels al día quieres y activa el piloto para subirlos solos.',
         btnLabel: 'Configurar Reels Auto',
         tab: 'facebook-reels'
@@ -756,12 +753,12 @@
 
     const sections = [
       {
-        title: 'Reels Automáticos y Videos',
+        title: 'Campañas de Reels y Videos',
         items: [
           {
             tab: 'facebook-reels',
             icon: 'film',
-            title: 'Reels Automáticos en tu Página',
+            title: 'Campañas de Reels en tu Página',
             desc: 'Crea y publica Reels verticales automáticamente, lee seguidores y revisa el historial.',
             badge: fbActiveAp > 0 ? `${fbActiveAp} activa(s)` : (fbReadyReels.length > 0 ? 'Lista' : 'Falta Token'),
             badgeClass: fbActiveAp > 0 ? 'is-ok' : (fbReadyReels.length === 0 ? 'is-warn' : '')
@@ -827,6 +824,32 @@
     if (!container) return;
     const cfg = PLATFORMS[platformId];
     if (!cfg || platformId === 'system') return;
+
+    if (document.documentElement.dataset.backend === 'rust') {
+      const groups = [
+        ['Emisión', ['streams', 'roblox', 'war3d', 'monitors', 'discover']],
+        ['Contenido', ['kids-shorts', 'growth-clips', 'growth-series', 'growth-autopilot', 'facebook-reels', 'voice-studio']],
+        ['Ajustes', ['accounts', 'analytics', 'vpn', 'warmup', 'alerts-core', 'alerts-rules', 'alerts-tts']]
+      ];
+      container.innerHTML = `
+        <div class="plat-home-hero plat-hero-${esc(platformId)}">
+          <h2>${esc(cfg.name)}</h2>
+          <p class="hint">${esc(cfg.subtitle)}</p>
+        </div>
+        ${groups.map(([title, tabs]) => {
+          const available = tabs.filter((tab) => cfg.tabs.includes(tab));
+          if (!available.length) return '';
+          return `<section class="plat-menu-section">
+            <h3 class="plat-menu-section-title">${esc(title)}</h3>
+            <div class="workspace-links">
+              ${available.map((tab) => `<button type="button" class="btn btn-secondary"
+                data-open-platform="${esc(platformId)}" data-open-tab="${esc(tab)}">${esc(cfg.labels[tab] || tab)}</button>`).join('')}
+            </div>
+          </section>`;
+        }).join('')}
+      `;
+      return;
+    }
 
     const { nextSteps, sections } = buildPlatformMenuData(platformId);
 
@@ -895,6 +918,11 @@
       return;
     }
 
+    if (document.documentElement.dataset.backend === 'rust' &&
+        (tabKey.startsWith('growth-') || ['kids-shorts', 'facebook-reels'].includes(tabKey))) {
+      banner.style.display = 'none';
+      return;
+    }
     const cfg = PLATFORMS[platformId] || PLATFORMS.system;
     const guideAlias = tabKey.startsWith('growth-') ? 'growth'
       : (tabKey.startsWith('alerts-') ? 'alerts' : tabKey);
@@ -948,10 +976,10 @@
 
     setMobileSidebar(false);
 
-    // Mostrar Centro de Mando solo en Ajustes Globales (system) o en el Resumen de TikTok (nunca encima de formularios)
+    // Mostrar Centro de Mando solo en Ajustes (system) o en el Resumen de TikTok (nunca encima de formularios)
     const cc = el('commandCenterStrip');
     if (cc) {
-      cc.style.display = (platformId === 'system' || (platformId === 'tiktok' && tabKey === 'platform-home')) ? '' : 'none';
+      cc.style.display = ((platformId === 'system' && tabKey !== 'streams') || (platformId === 'tiktok' && tabKey === 'platform-home')) ? '' : 'none';
     }
 
     // En Growth tab: cada herramienta tiene su propio botón en el menú lateral; ocultamos la barra de subtabs duplicada
@@ -992,7 +1020,7 @@
       anGrid.classList.toggle('single-col-grid', hideCoins);
     }
 
-    // VPN en cabecera solo aplica a Inicio, TikTok y Ajustes Globales (YouTube/Facebook no usan la VPN TikTok)
+    // VPN en cabecera solo aplica a Inicio, TikTok y Ajustes (YouTube/Facebook no usan la VPN TikTok)
     const vpnPill = el('vpnPill');
     if (vpnPill) {
       const hideVpn = platformId === 'youtube' || platformId === 'facebook';
@@ -1011,7 +1039,10 @@
     bar.dataset.platform = cfg.id;
 
     bar.querySelectorAll('.plat-pill-btn[data-platform]').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.platform === cfg.id);
+      const active = btn.dataset.platform === cfg.id;
+      btn.classList.toggle('active', active);
+      if (active) btn.setAttribute('aria-current', 'true');
+      else btn.removeAttribute('aria-current');
     });
 
     const bcPlat = el('bcPlatformName');
@@ -1129,7 +1160,7 @@
     const accById = new Map(accounts.map((a) => [a.id, a]));
     const countLiveFor = (plat) => activeStreams.filter((s) => {
       const a = accById.get(s.config?.accountId);
-      return (a?.platform || s.account?.platform) === plat;
+      return (s.platform || a?.platform || s.account?.platform) === plat;
     }).length;
 
     const ttLive = countLiveFor('tiktok');
@@ -1164,12 +1195,13 @@
     if (el('hubKpiAutomators')) el('hubKpiAutomators').textContent = String(totalAutomators);
     if (el('hubKpiAccounts')) el('hubKpiAccounts').textContent = String(accounts.length);
 
+    const isRust = document.documentElement.dataset.backend === 'rust';
     if (el('hubTtStatus')) {
-      el('hubTtStatus').textContent = ttLive > 0 ? `${ttLive} En Vivo` : (ttActiveAutopilots > 0 ? 'Piloto Activo' : 'Listo');
+      el('hubTtStatus').textContent = ttLive > 0 ? `${ttLive} En Vivo` : (isRust ? (ttAccs.length ? 'Cuentas disponibles' : 'Sin cuentas') : (ttActiveAutopilots > 0 ? 'Piloto Activo' : 'Listo'));
       el('hubTtStatus').className = `hub-status-pill ${ttLive > 0 ? 'is-live' : (ttActiveAutopilots > 0 ? 'is-ok' : '')}`;
     }
     if (el('hubTtAccounts')) el('hubTtAccounts').textContent = String(ttAccs.length);
-    if (el('hubTtAutopilots')) el('hubTtAutopilots').textContent = `${ttActiveAutopilots} piloto(s)`;
+    if (el('hubTtAutopilots')) el('hubTtAutopilots').textContent = `${isRust ? growthTargets.length + ' campañas guardadas' : ttActiveAutopilots + ' pilotos'}`;
     if (el('hubTtGoal')) {
       el('hubTtGoal').textContent = primaryTarget
         ? `@${primaryTarget.handle}: ${fmtCompact(primaryTarget.currentFollowers)}/${fmtCompact(primaryTarget.goalFollowers)}`
@@ -1179,17 +1211,17 @@
     if (el('hubYtStatus')) {
       el('hubYtStatus').textContent = ytLive > 0
         ? `${ytLive} En Vivo`
-        : (ks.isProducing ? 'Creando video...' : (ksEnabled ? 'Automático' : 'Pausado'));
+        : (isRust ? 'Biblioteca' : (ks.isProducing ? 'Creando video...' : (ksEnabled ? 'Automático' : 'Pausado')));
       el('hubYtStatus').className = `hub-status-pill ${ytLive > 0 ? 'is-live' : (ksEnabled ? 'is-ok' : '')}`;
     }
-    if (el('hubYtShortsTotal')) el('hubYtShortsTotal').textContent = `${ksTotal} (${ksToday} hoy)`;
+    if (el('hubYtShortsTotal')) el('hubYtShortsTotal').textContent = isRust ? String(ks.videos?.length ?? 0) : `${ksTotal} (${ksToday} hoy)`;
     if (el('hubYtAccounts')) el('hubYtAccounts').textContent = `${ytAccs.length} RTMP · 3 Kids`;
-    if (el('hubYtSchedule')) el('hubYtSchedule').textContent = ksEnabled ? `${ksSlots} al día` : 'Manual';
+    if (el('hubYtSchedule')) el('hubYtSchedule').textContent = isRust ? String(ytAccs.length) : (ksEnabled ? `${ksSlots} al día` : 'Manual');
 
     if (el('hubFbStatus')) {
       el('hubFbStatus').textContent = fbLive > 0
         ? `${fbLive} En Vivo`
-        : (fbActiveAp > 0 ? 'Reels Activos' : (fbAccs.length > 0 ? 'Listo' : 'Falta Página'));
+        : (isRust ? (fbAccs.length ? 'Cuentas disponibles' : 'Sin cuentas') : (fbActiveAp > 0 ? 'Reels Activos' : (fbAccs.length > 0 ? 'Listo' : 'Falta Página')));
       el('hubFbStatus').className = `hub-status-pill ${fbLive > 0 ? 'is-live' : (fbActiveAp > 0 ? 'is-ok' : (fbAccs.length === 0 ? 'is-warn' : ''))}`;
     }
     if (el('hubFbPages')) el('hubFbPages').textContent = String(fbAccs.length);
@@ -1318,8 +1350,8 @@
       const isOpen = el('studioShell')?.classList.contains('sidebar-open');
       setMobileSidebar(!isOpen);
     });
-    el('mobileSidebarCloseBtn')?.addEventListener('click', () => setMobileSidebar(false));
-    el('sidebarBackdrop')?.addEventListener('click', () => setMobileSidebar(false));
+    el('mobileSidebarCloseBtn')?.addEventListener('click', () => setMobileSidebar(false, { restoreFocus: true }));
+    el('sidebarBackdrop')?.addEventListener('click', () => setMobileSidebar(false, { restoreFocus: true }));
     document.querySelectorAll('#studioSidebar .tab-btn').forEach((btn) => {
       btn.addEventListener('click', () => setMobileSidebar(false));
     });
@@ -1344,7 +1376,7 @@
 
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && el('studioShell')?.classList.contains('sidebar-open')) {
-        setMobileSidebar(false);
+        setMobileSidebar(false, { restoreFocus: true });
         return;
       }
       if (e.key !== 'Enter' && e.key !== ' ') return;

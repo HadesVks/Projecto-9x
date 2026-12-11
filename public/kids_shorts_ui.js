@@ -20,9 +20,14 @@
 
   function setActiveSubView(viewName) {
     const valid = new Set(['overview', 'remotion', 'schedule', 'videos', 'channels', 'radar']);
-    const target = valid.has(viewName) ? viewName : 'overview';
+    const blocked = document.documentElement.dataset.backend === 'rust' &&
+      (viewName === 'schedule' || viewName === 'radar');
+    const target = !blocked && valid.has(viewName) ? viewName : 'overview';
     document.querySelectorAll('#ksSubNav .ks-subtab').forEach((btn) => {
-      btn.classList.toggle('active', btn.dataset.ksView === target);
+      const active = btn.dataset.ksView === target;
+      btn.classList.toggle('active', active);
+      if (active) btn.setAttribute('aria-current', 'true');
+      else btn.removeAttribute('aria-current');
     });
     document.querySelectorAll('#tab-kids-shorts .ks-subpanel').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.ksPanel === target);

@@ -417,55 +417,49 @@ function formatRelativeTime(iso) {
 }
 
 function notify(message, isError = false) {
-  let bar = document.getElementById('toastBanner');
-  if (!bar) {
-    bar = document.createElement('div');
-    bar.id = 'toastBanner';
-    bar.style.cssText = [
-      'position:fixed',
-      'bottom:20px',
-      'right:20px',
-      'z-index:9999',
-      'max-width:440px',
-      'padding:12px 16px',
-      'border-radius:10px',
-      'font-size:0.88rem',
-      'font-weight:600',
-      'box-shadow:0 8px 24px rgba(0,0,0,0.45)',
-      'transition:opacity 0.25s ease'
-    ].join(';');
-    document.body.appendChild(bar);
-  }
+  const bar = document.getElementById(isError ? 'errorNotice' : 'statusNotice');
   bar.textContent = message;
-  bar.style.background = isError ? 'rgba(255, 51, 102, 0.94)' : 'rgba(0, 210, 118, 0.94)';
-  bar.style.color = isError ? '#ffffff' : '#061018';
-  bar.style.opacity = '1';
-  clearTimeout(bar._timer);
-  bar._timer = setTimeout(() => {
-    bar.style.opacity = '0';
-  }, 4000);
+  bar.classList.add('is-visible');
+  clearTimeout(bar.dismissTimer);
+  bar.dismissTimer = setTimeout(() => bar.classList.remove('is-visible'), isError ? 8500 : 4500);
+}
+
+const unavailableActions = [
+  /^POST \/api\/growth\/cdrama\/series(?:\/[^/]+\/preview)?$/,
+  /^POST \/api\/growth\/targets\/(?:sync-all-followers|[^/]+\/(?:verify|sync-followers|autopilot\/run-now|check-upload-session|audit-fyp|cooldown))$/,
+  /^POST \/api\/growth\/clips\/(?:ai-suggest|render|[^/]+\/upload)$/,
+  /^POST \/api\/kids-shorts\/(?:produce|trending-characters\/sync|characters\/download|upload-pending|videos\/[^/]+\/upload)$/,
+  /^PUT \/api\/facebook\/oauth\/app$/,
+  /^POST \/api\/facebook\/(?:oauth\/(?:exchange-pages|connect-page)|campaigns(?:\/[^/]+\/run)?|clips\/[^/]+\/upload)$/,
+  /^PATCH \/api\/facebook\/campaigns\/[^/]+$/,
+  /^POST \/api\/(?:youtube\/clips\/[^/]+\/upload|vpn\/reset-traffic|schedules\/tick|growth\/funnel\/apply-live)$/,
+];
+
+function isRustPanel() {
+  return document.documentElement.dataset.backend === 'rust';
 }
 
 async function apiJson(url, options = {}) {
+  const action = `${options.method || 'GET'} ${String(url).split('?')[0]}`;
+  if (isRustPanel() && unavailableActions.some((pattern) => pattern.test(action))) {
+    throw new Error('Esta acción aún no está disponible en el servidor.');
+  }
   const res = await fetch(url, {
     credentials: 'same-origin',
     ...options
   });
-  let data = {};
-  try {
-    data = await res.json();
-  } catch {
-    data = {};
-  }
+  const data = await res.json().catch(() => null);
   if (res.status === 401) {
     state.auth.pinEnabled = true;
     state.auth.authenticated = false;
     closeSSE();
     openPinLockModal('Sesión expirada o bloqueada. Ingresa tu PIN.');
-    throw new Error(data.error || 'Autenticación requerida');
+    throw new Error(data?.error || 'Autenticación requerida');
   }
-  if (!res.ok || data.success === false) {
-    const err = new Error(data.error || `Error HTTP ${res.status}`);
+  if (!res.ok || !data || data.ok === false || data.success === false) {
+    const fallback = res.ok ? 'El servidor no devolvió una respuesta válida.'
+      : (res.status === 404 || res.status === 405 ? 'Esta acción no está disponible.' : `Error HTTP ${res.status}`);
+    const err = new Error(data?.error || fallback);
     err.data = data;
     throw err;
   }
@@ -489,7 +483,12 @@ function switchTab(target, opts = {}) {
   const vMap = VIRTUAL_TAB_MAP[normalizedTarget] || null;
   const isWar3d = normalizedTarget === 'war3d';
   const panelTarget = vMap ? vMap.panel : normalizedTarget;
-  dom.tabBtns.forEach((b) => b.classList.toggle('active', b.dataset.tab === normalizedTarget));
+  dom.tabBtns.forEach((button) => {
+    const active = button.dataset.tab === normalizedTarget;
+    button.classList.toggle('active', active);
+    if (active) button.setAttribute('aria-current', 'page');
+    else button.removeAttribute('aria-current');
+  });
   dom.tabPanels.forEach((p) => p.classList.toggle('active', p.id === `tab-${panelTarget}`));
   const streamsPanel = document.getElementById('tab-streams');
   if (streamsPanel) streamsPanel.classList.toggle('is-war3d-studio', isWar3d);
@@ -509,7 +508,7 @@ function switchTab(target, opts = {}) {
   if (panelTarget === 'discover' && state.bootstrapped && !state.discover.radarLoadedOnce && state.radar.length > 0) {
     loadRadarStatus(false);
   }
-  if (panelTarget === 'alerts' && state.bootstrapped && !state.onlineGifSearch.loadedOnce) {
+  if (normalizedTarget === 'alerts-rules' && state.bootstrapped && !state.onlineGifSearch.loadedOnce) {
     handleSearchOnlineGifs('');
   }
   if (panelTarget === 'warmup' && state.bootstrapped) {
@@ -521,9 +520,16 @@ function switchTab(target, opts = {}) {
 }
 
 function initTabs() {
+  dom.activeStreamsPill?.addEventListener('click', () => {
+    if (!state.bootstrapped) return;
+    window.Projecto9xHub?.openPlatform('system', 'streams');
+    dom.streamsContainer.scrollIntoView({ block: 'start' });
+    dom.streamsContainer.focus({ preventScroll: true });
+  });
   dom.tabBtns.forEach((btn) => {
     btn.addEventListener('click', () => {
       switchTab(btn.dataset.tab);
+      document.querySelector('.tab-panel.active')?.focus({ preventScroll: true });
     });
   });
 }
@@ -726,7 +732,7 @@ function renderSystemMetrics(sys) {
     dom.vaapiPill.textContent = 'GPU: Intel VAAPI';
     dom.vaapiPill.classList.add('pill-ok');
   } else {
-    dom.vaapiPill.textContent = 'Encoder: CPU x264';
+    dom.vaapiPill.textContent = sys.vaapiSupported === false ? 'Codificación: CPU' : 'Codificación: automática';
     dom.vaapiPill.classList.remove('pill-ok');
   }
 
@@ -734,7 +740,7 @@ function renderSystemMetrics(sys) {
     ? sys.activeStreams
     : Array.from(state.streams.values()).filter((s) => ['running', 'starting', 'checking', 'reconnecting'].includes(s.status)).length;
 
-  dom.activeStreamsPill.textContent = `${active} en vivo`;
+  dom.activeStreamsPill.textContent = active ? `Directos · ${active} en vivo` : 'Directos';
   dom.activeStreamsPill.classList.toggle('pill-live', active > 0);
 
   if (dom.quotaPill) {
@@ -762,7 +768,10 @@ function renderSystemMetrics(sys) {
   }
 
   const tempStr = sys.tempC !== null && sys.tempC !== undefined ? ` • ${sys.tempC}°C` : '';
-  dom.sysResourcesPill.textContent = `CPU ${sys.cpuApproxPct ?? '--'}% • RAM ${sys.ramUsedGb ?? '--'}/${sys.ramTotalGb ?? '--'} GB${tempStr}`;
+  const cpu = sys.cpuApproxPct ?? sys.cpuPct ?? '--';
+  const mem = sys.ramUsedGb ?? (Number.isFinite(sys.memUsedMb) ? (sys.memUsedMb / 1024).toFixed(1) : '--');
+  const total = sys.ramTotalGb ?? (Number.isFinite(sys.memTotalMb) ? (sys.memTotalMb / 1024).toFixed(1) : '--');
+  dom.sysResourcesPill.textContent = `CPU ${cpu}% • RAM ${mem}/${total} GB${tempStr}`;
 
   if (sys.network) {
     renderNetworkMetrics(sys.network);
@@ -1017,10 +1026,9 @@ function initVpnControls() {
     setVpnFeedback(`${label}...`);
     setVpnButtonsBusy(true);
     try {
-      const data = await vpnApi('/api/vpn/toggle', {
-        method: 'POST',
-        body: JSON.stringify({ action }),
-      });
+      const endpoint = isRustPanel() && action === 'restart' ? '/api/vpn/failover' : '/api/vpn/toggle';
+      const payload = isRustPanel() ? { enable: action !== 'off' } : { action };
+      const data = await vpnApi(endpoint, { method: 'POST', body: JSON.stringify(payload) });
       renderVpnState(data);
       setVpnFeedback(action === 'off' ? 'VPN apagada (Kill Switch activo).' : 'VPN conectada correctamente.');
     } catch (err) {
@@ -2260,7 +2268,7 @@ function renderMonitors(force = false) {
               <select data-mon-field="mode">
                 <option value="vertical_blur" ${m.mode === 'vertical_blur' ? 'selected' : ''}>Vertical Blur</option>
                 <option value="vertical_crop" ${m.mode === 'vertical_crop' ? 'selected' : ''}>Vertical Crop</option>
-                <option value="copy" ${m.mode === 'copy' ? 'selected' : ''}>Copia Horizontal</option>
+                <option value="copy" ${m.mode === 'copy' ? 'selected' : ''}>${isRustPanel() ? 'Vertical sin recorte' : 'Copia horizontal'}</option>
               </select>
             </div>
           </div>
@@ -2979,7 +2987,7 @@ function updateLayoutPreview() {
 
   const ratioCls = isDance
     ? 'ratio-dance'
-    : (mode === 'copy' ? 'ratio-horizontal' : (mode === 'vertical_crop' ? 'ratio-crop' : 'ratio-vertical'));
+    : (mode === 'copy' && !isRustPanel() ? 'ratio-horizontal' : (mode === 'vertical_crop' ? 'ratio-crop' : 'ratio-vertical'));
   dom.layoutPreviewCanvas.className = `layout-preview-canvas ${ratioCls}`;
 
   const dpShortMap = {
@@ -2999,7 +3007,7 @@ function updateLayoutPreview() {
   const labelMap = {
     vertical_blur: 'Vertical 9:16 con fondo blur',
     vertical_crop: 'Vertical 9:16 con recorte centrado',
-    copy: 'Horizontal 16:9 / copia directa',
+    copy: isRustPanel() ? 'Vertical 9:16 sin recorte' : 'Horizontal 16:9 / copia directa',
     dance_party: `Show Interactivo 9:16 (${dpStyle.replace('_', ' ').toUpperCase()})`
   };
   if (dom.layoutPreviewLabel) {
@@ -3047,7 +3055,7 @@ function updateLayoutPreview() {
   }
 
   if (dom.layoutPreviewWarn) {
-    const needsTranscode = mode === 'copy' && (donOn || (alOn && alCfg.burnIn !== false));
+    const needsTranscode = !isRustPanel() && mode === 'copy' && (donOn || (alOn && alCfg.burnIn !== false));
     if (needsTranscode) {
       dom.layoutPreviewWarn.textContent = 'Copia Directa no incrusta overlays sin recodificar: con Banner o Burn-In GIF activos se recodificará el video.';
       dom.layoutPreviewWarn.style.display = 'block';
@@ -3080,6 +3088,34 @@ function statusBadgeInfo(status) {
   }
 }
 
+function storeStreamSnapshot(stream) {
+  if (!stream?.id) return;
+  if (stream.accountId != null) {
+    const account = state.accounts.find((entry) => entry.id === stream.accountId);
+    stream = {
+      ...stream,
+      config: {
+        accountId: stream.accountId,
+        accountName: stream.accountName,
+        accountAuthType: account?.authType,
+        platform: stream.platform,
+        mode: stream.mode,
+        quality: stream.quality,
+        sourceUrl: stream.sourceUrl,
+        tiktokTitle: stream.title,
+        ...stream.config
+      },
+      stats: {
+        ...stream.stats,
+        bitrate: stream.stats?.bitrate ?? stream.stats?.bitrateKbps,
+        uptimeSeconds: stream.stats?.uptimeSeconds ?? stream.stats?.uptimeSec
+      }
+    };
+  }
+  trackDonationCapability(stream);
+  state.streams.set(stream.id, stream);
+}
+
 function trackDonationCapability(s) {
   if (s?.id && (s?.config?.donation?.enabled || s?.hasDrawtextFilter)) {
     state.donationCapableStreams.add(s.id);
@@ -3089,7 +3125,7 @@ function trackDonationCapability(s) {
 function buildStreamCardHtml(s) {
   const badge = statusBadgeInfo(s.status);
   const active = ['running', 'starting', 'checking', 'reconnecting', 'stopping'].includes(s.status);
-  const canRelaunch = ['idle', 'finished', 'error'].includes(s.status);
+  const canRelaunch = ['idle', 'stopped', 'finished', 'error'].includes(s.status);
   const cfg = s.config || {};
   const isDance = cfg.mode === 'dance_party';
   const platName = state.presets[cfg.platform]?.name || cfg.platform || 'custom';
@@ -3128,7 +3164,7 @@ function buildStreamCardHtml(s) {
     .map((l) => {
       const t = l.type || 'info';
       const hideStyle = errFilter && t === 'info' ? ' style="display:none;"' : '';
-      return `<div class="log-entry log-${esc(t)}"${hideStyle}>[${esc(l.time)}] ${esc(l.message)}</div>`;
+      return `<div class="log-entry log-${esc(t)}"${hideStyle}>${l.time ? `[${esc(l.time)}] ` : ''}${esc(l.message)}</div>`;
     })
     .join('');
 
@@ -3140,7 +3176,10 @@ function buildStreamCardHtml(s) {
           <strong>${esc(cfg.accountName || cfg.accountId || 'Stream')}</strong>
           <span class="tag">${esc(platName)} • ${esc(cfg.quality || '1080p30')}</span>
         </div>
-        <span class="badge ${badge.cls}" data-role="badge"><span class="dot"></span>${esc(badge.label)}</span>
+        <div class="stream-card-controls">
+          <span class="badge ${badge.cls}" data-role="badge"><span class="dot"></span>${esc(badge.label)}</span>
+          ${active ? `<button type="button" class="btn btn-sm btn-danger-sm btn-stop-stream" data-id="${esc(s.id)}" ${s.status === 'stopping' ? 'disabled' : ''}>${uiIcon('stop')} ${s.status === 'stopping' ? 'Deteniendo…' : 'Detener directo'}</button>` : ''}
+        </div>
       </div>
 
       <div class="stream-meta">
@@ -3282,14 +3321,14 @@ function buildStreamCardHtml(s) {
       })() : ''}
 
       <div class="stream-actions">
-        ${active
-          ? `<button type="button" class="btn btn-sm btn-danger-sm btn-stop-stream" data-id="${esc(s.id)}">${uiIcon('stop')} Detener</button>`
-          : `
+        ${!active
+          ? `
             ${canRelaunch && cfg.accountId && (isDance || cfg.sourceUrl)
               ? `<button type="button" class="btn btn-sm btn-accent-sm btn-relaunch-stream" data-id="${esc(s.id)}">${uiIcon('refresh')} Relanzar</button>`
               : ''}
             <button type="button" class="btn btn-sm btn-danger-sm btn-remove-stream" data-id="${esc(s.id)}">${uiIcon('trash')} Quitar</button>
           `
+          : ''
         }
         ${cfg.sourceUrl || cfg.accountId || isDance
           ? `<button type="button" class="btn btn-sm btn-neutral-sm btn-clone-stream" data-id="${esc(s.id)}" title="Copiar ajustes al formulario superior">${uiIcon('copy')} Cargar</button>`
@@ -3316,7 +3355,7 @@ function getFilteredStreamsForActivePlatform() {
   const all = Array.from(state.streams.values());
   if (!plat) return all;
   const accMap = new Map(state.accounts.map((a) => [a.id, a]));
-  return all.filter((s) => (accMap.get(s.config?.accountId)?.platform || s.account?.platform) === plat);
+  return all.filter((s) => (s.platform || accMap.get(s.config?.accountId)?.platform || s.account?.platform) === plat);
 }
 
 function updateStopAllButton() {
@@ -3418,7 +3457,16 @@ function updateStreamStatsInPlace(streamId, stats, monetization = null) {
   }
 }
 
+function normalizeStreamLog(value) {
+  if (typeof value === 'string') value = { line: value };
+  const message = value?.message ?? value?.line ?? '';
+  const type = value?.type ?? (/\b(error|failed|falló)\b/i.test(message) ? 'error' : 'info');
+  const time = value?.time ?? (value?.ts ? new Date(value.ts).toLocaleTimeString() : '');
+  return { streamId: value?.streamId ?? value?.id, message, type, time };
+}
+
 function appendStreamLog(entry) {
+  entry = normalizeStreamLog(entry);
   const sid = entry.streamId;
   if (!sid) return;
   let arr = state.logsByStream.get(sid);
@@ -3434,7 +3482,7 @@ function appendStreamLog(entry) {
     const div = document.createElement('div');
     const t = entry.type || 'info';
     div.className = `log-entry log-${t}`;
-    div.textContent = `[${entry.time}] ${entry.message}`;
+    div.textContent = `${entry.time ? `[${entry.time}] ` : ''}${entry.message}`;
     if (state.openLogErrorFilter.has(sid) && t === 'info') {
       div.style.display = 'none';
     }
@@ -3538,7 +3586,7 @@ async function handleLaunchStream() {
 
     if (data.stream) {
       trackDonationCapability(data.stream);
-      state.streams.set(data.stream.id, data.stream);
+      storeStreamSnapshot(data.stream);
       state.openLogs.add(data.stream.id);
       renderStreams();
     }
@@ -3592,7 +3640,7 @@ async function handleRelaunchStream(id, btn) {
 
     if (data.stream) {
       trackDonationCapability(data.stream);
-      state.streams.set(data.stream.id, data.stream);
+      storeStreamSnapshot(data.stream);
       state.openLogs.add(data.stream.id);
       renderStreams();
     }
@@ -3608,12 +3656,16 @@ async function handleStopStream(id, btn) {
   btn.disabled = true;
   btn.textContent = 'Deteniendo...';
   try {
-    await apiJson(`/api/streams/${encodeURIComponent(id)}/stop`, { method: 'POST' });
+    const result = await apiJson(`/api/streams/${encodeURIComponent(id)}/stop`, { method: 'POST' });
+    if (result.stream) {
+      storeStreamSnapshot(result.stream);
+      renderStreams();
+    }
     notify(`Transmisión #${id} detenida.`);
   } catch (err) {
     notify(err.message, true);
     btn.disabled = false;
-    btn.innerHTML = `${uiIcon('stop')} Detener`;
+    btn.innerHTML = `${uiIcon('stop')} Detener directo`;
   }
 }
 
@@ -3730,7 +3782,7 @@ async function handleCopyLogs(id) {
     try {
       const data = await apiJson(`/api/streams/${encodeURIComponent(id)}/logs`);
       if (Array.isArray(data.logs)) {
-        logs = data.logs;
+        logs = data.logs.map(normalizeStreamLog);
         state.logsByStream.set(id, logs);
       }
     } catch {}
@@ -3853,7 +3905,7 @@ async function handleToggleLogs(id) {
     try {
       const data = await apiJson(`/api/streams/${encodeURIComponent(id)}/logs`);
       if (Array.isArray(data.logs)) {
-        state.logsByStream.set(id, data.logs);
+        state.logsByStream.set(id, data.logs.map(normalizeStreamLog));
       }
     } catch {}
   }
@@ -5251,8 +5303,7 @@ function connectSSE() {
         if (!validIds.has(sid)) state.donationCapableStreams.delete(sid);
       }
       for (const s of payload.streams || []) {
-        trackDonationCapability(s);
-        state.streams.set(s.id, s);
+        storeStreamSnapshot(s);
       }
       if (Array.isArray(payload.monitors)) {
         state.monitors = payload.monitors;
@@ -5417,8 +5468,7 @@ function connectSSE() {
   es.addEventListener('stream_status', (ev) => {
     try {
       const s = JSON.parse(ev.data);
-      trackDonationCapability(s);
-      state.streams.set(s.id, s);
+      storeStreamSnapshot(s);
       renderStreams();
       window.Projecto9xRoblox?.applyStreams(Array.from(state.streams.values()));
       window.Projecto9xHub?.refresh();
@@ -5937,6 +5987,18 @@ async function handleDiscoverCardAction(e) {
 // --- Bootstrap ---
 async function loadBootstrap() {
   const data = await apiJson('/api/bootstrap');
+  document.documentElement.dataset.backend = /-rust$/i.test(data.version || '') ? 'rust' : 'legacy';
+  if (isRustPanel()) {
+    for (const select of [dom.modeSelect, dom.monMode, document.getElementById('schedMode')]) {
+      const copy = select?.querySelector('option[value="copy"]');
+      if (copy) copy.textContent = 'Vertical 9:16 sin recorte';
+    }
+    for (const option of document.querySelectorAll('#accAuthType option[value="streamlabs"], #schedMode option[value="roblox_live"]')) {
+      option.disabled = true;
+      option.hidden = true;
+    }
+  }
+
 
   state.presets = data.presets || {};
   state.qualityProfiles = data.qualityProfiles || {};
@@ -5956,8 +6018,7 @@ async function loadBootstrap() {
 
   state.streams.clear();
   for (const s of data.streams || []) {
-    trackDonationCapability(s);
-    state.streams.set(s.id, s);
+    storeStreamSnapshot(s);
   }
 
   populateSelectOptions();
@@ -6112,7 +6173,7 @@ async function loadBootstrap() {
     if (data.robloxState) window.Projecto9xRoblox.applySnapshot(data.robloxState);
     if (data.robloxIngest) window.Projecto9xRoblox.applyIngestStatus(data.robloxIngest);
     if (data.alertsStatus) window.Projecto9xRoblox.applyAlertsStatus(data.alertsStatus);
-    if (data.streams) window.Projecto9xRoblox.applyStreams(data.streams);
+    if (data.streams) window.Projecto9xRoblox.applyStreams(Array.from(state.streams.values()));
   }
   if (window.Projecto9xKidsShorts) {
     window.Projecto9xKidsShorts.init({ apiJson, notify });

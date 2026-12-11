@@ -5965,3 +5965,78 @@ a:focus-visible {
     grid-column: 1 / -1;
   }
 }
+
+/* Current backend availability and shared interaction states */
+.rust-availability { display: none; }
+[data-backend="rust"] .rust-availability {
+  display: block;
+  margin: 0 0 1rem;
+  padding: .8rem 1rem;
+  border: 1px solid #43546c;
+  border-radius: .6rem;
+  background: #152238;
+  color: #e1ecff;
+  line-height: 1.5;
+}
+[data-backend="rust"] :is(
+  #growthSyncAllBtn, #growthClipForm, #cdramaAddSeriesBtn, .cdrama-preview-btn,
+  .cdrama-part-preview-btn, .gt-btn[data-act="run-now"], .gt-btn[data-act="audit-fyp"],
+  .gt-btn[data-act="toggle-cooldown"], .gt-btn[data-act="sync-followers"],
+  .gt-btn[data-act="dry-run"], .gt-btn[data-act="verify"],
+  .gc-btn[data-act^="upload"], #ksProduceNowBtn, #ksUploadPendingBtn,
+  .ks-vid-upload-btn, .ks-vid-upload-ch, #ksSubNav [data-ks-view="radar"],
+  #ksSubNav [data-ks-view="schedule"], #fbSaveMetaAppBtn, #fbExchangePagesBtn,
+  .fb-connect-discovered-btn, #fbSaveCampBtn, .fb-upload-clip-btn,
+  .fb-camp-run, .fb-camp-edit, .fb-camp-toggle,
+  [data-rust-unavailable], #btnResetTraffic, #btnVpnCheckIp, #schedTickBtn
+) { display: none !important; }
+.panel-notice {
+  position: fixed;
+  z-index: 9999;
+  inset: auto 1rem 1rem auto;
+  max-width: min(28rem, calc(100vw - 2rem));
+  padding: .8rem 1rem;
+  border-radius: .65rem;
+  background: #193c32;
+  color: #f2fff9;
+  box-shadow: 0 .5rem 2rem #0008;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .2s ease;
+}
+.panel-notice-error { background: #76243c; }
+.panel-notice.is-visible { opacity: 1; }
+body:has(.panel-notice-error.is-visible) #statusNotice { opacity: 0; }
+:is(button, input, select, textarea, summary, a, [tabindex]):focus-visible {
+  outline: 2px solid #8fd7ff;
+  outline-offset: 3px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .panel-notice { transition: none; }
+  html { scroll-behavior: auto !important; }
+}
+
+.stream-card-controls {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: .5rem;
+}
+#activeStreamsPill, .btn-stop-stream { min-height: 32px; cursor: pointer; }
+#streamsContainer { scroll-margin-top: 6rem; }
+@media (pointer: coarse) {
+  .btn-stop-stream, #activeStreamsPill, #mobileSidebarBtn { min-height: 44px; }
+}
+
+.workspace-links {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr));
+  gap: .75rem;
+}
+.workspace-links .btn {
+  justify-content: flex-start;
+  text-align: left;
+  min-height: 44px;
+  white-space: normal;
+}

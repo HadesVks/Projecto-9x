@@ -7,9 +7,11 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=20261206v1">
+  <link rel="stylesheet" href="style.css?v=20261211-panel">
 </head>
 <body>
+  <div id="statusNotice" class="panel-notice" role="status"></div>
+  <div id="errorNotice" class="panel-notice panel-notice-error" role="alert"></div>
   <!-- Unified Monochrome Stroke Icon Sprite (Lucide) -->
   <svg xmlns="http://www.w3.org/2000/svg" class="svg-sprite" aria-hidden="true">
     <symbol id="ico-radio" viewBox="0 0 24 24"><path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/><path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/><circle cx="12" cy="12" r="2"/><path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/><path d="M19.1 4.9C23 8.8 23 15.2 19.1 19.1"/></symbol>
@@ -58,7 +60,7 @@
       </div>
 
       <div class="system-pills" role="status" aria-label="Estado rápido">
-        <div id="activeStreamsPill" class="sys-pill">0 en vivo</div>
+        <button type="button" id="activeStreamsPill" class="sys-pill" aria-label="Ver todos los directos">Directos</button>
         <button type="button" id="vpnPill" class="sys-pill sys-pill-btn" title="Ver estado y ajustes de la VPN">VPN: ...</button>
         <button type="button" id="sysDetailsToggleBtn" class="sys-pill sys-pill-btn" aria-expanded="false" aria-controls="sysTechTray" title="Ver detalles técnicos del servidor">Servidor ▾</button>
         <button type="button" id="pinBtn" class="sys-pill sys-pill-btn">PIN</button>
@@ -114,7 +116,7 @@
       <div class="hub-hero-head hub-hero-simple">
         <div>
           <h2>¿Con qué plataforma quieres trabajar hoy?</h2>
-          <p class="hint">Toca una plataforma para ver qué te falta configurar, programar videos automáticos o lanzar directos.</p>
+          <p class="hint">Elige una plataforma para gestionar tus cuentas, emisiones y contenido.</p>
         </div>
       </div>
 
@@ -129,7 +131,7 @@
               </div>
               <div>
                 <h3>TikTok</h3>
-                <span class="phc-tagline">Subir videos solos hasta 1K, directos y Roblox Dance Live</span>
+                <span class="phc-tagline">Directos, cuentas y Roblox</span>
               </div>
             </div>
             <span id="hubTtStatus" class="hub-status-pill">Listo</span>
@@ -137,7 +139,7 @@
 
           <div class="phc-metrics phc-metrics-2col">
             <div class="phc-metric">
-              <span>Cuentas y Pilotos</span>
+              <span>Cuentas y campañas</span>
               <strong><span id="hubTtAccounts">0</span> cta(s) · <span id="hubTtAutopilots">0 activo(s)</span></strong>
             </div>
             <div class="phc-metric">
@@ -163,7 +165,7 @@
               </div>
               <div>
                 <h3>YouTube</h3>
-                <span class="phc-tagline">Kids Shorts automáticos, YouTube Live y Roblox Dance Live</span>
+                <span class="phc-tagline">Directos, biblioteca y conexión de canales</span>
               </div>
             </div>
             <span id="hubYtStatus" class="hub-status-pill is-ok">Auto</span>
@@ -171,11 +173,11 @@
 
           <div class="phc-metrics phc-metrics-2col">
             <div class="phc-metric">
-              <span>Kids Shorts Creados</span>
+              <span>Vídeos en la biblioteca</span>
               <strong id="hubYtShortsTotal">0</strong>
             </div>
             <div class="phc-metric">
-              <span>Horario Diario</span>
+              <span>Cuentas para directos</span>
               <strong id="hubYtSchedule">--</strong>
             </div>
           </div>
@@ -198,7 +200,7 @@
               </div>
               <div>
                 <h3>Facebook</h3>
-                <span class="phc-tagline">Reels automáticos en tus Páginas y Facebook Live</span>
+                <span class="phc-tagline">Directos con RTMP y campañas guardadas</span>
               </div>
             </div>
             <span id="hubFbStatus" class="hub-status-pill">Configurar</span>
@@ -210,8 +212,8 @@
               <strong><span id="hubFbPages">0</span> pág. · <span id="hubFbFollowers">0</span> seg.</strong>
             </div>
             <div class="phc-metric">
-              <span>Reels Automáticos</span>
-              <strong id="hubFbReels">0 pub.</strong>
+              <span data-rust-unavailable>Reels automáticos</span>
+              <strong id="hubFbReels" data-rust-unavailable>0 pub.</strong>
             </div>
           </div>
 
@@ -328,10 +330,10 @@
         </div>
 
         <div class="nav-group">
-          <div class="nav-group-label">Contenido y Videos</div>
+          <div class="nav-group-label">Contenido</div>
           <button type="button" class="tab-btn" data-tab="growth-autopilot">
             <svg class="ico" aria-hidden="true"><use href="#ico-trending"/></svg>
-            <span class="tab-label">Piloto 0→1K</span>
+            <span class="tab-label">Campañas de TikTok</span>
             <span id="growthCount" class="nav-badge">0</span>
           </button>
           <button type="button" class="tab-btn" data-tab="warmup">
@@ -345,7 +347,7 @@
           </button>
           <button type="button" class="tab-btn" data-tab="growth-clips">
             <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
-            <span class="tab-label">Fábrica de Clips</span>
+            <span class="tab-label">Buscar vídeos y ver clips</span>
           </button>
           <button type="button" class="tab-btn" data-tab="kids-shorts">
             <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
@@ -364,10 +366,10 @@
         </div>
 
         <div class="nav-group">
-          <div class="nav-group-label">Directos en Vivo</div>
+          <div class="nav-group-label">Directos</div>
           <button type="button" class="tab-btn active" data-tab="streams">
             <svg class="ico" aria-hidden="true"><use href="#ico-radio"/></svg>
-            <span class="tab-label">Iniciar Directo</span>
+            <span class="tab-label">Iniciar directo</span>
           </button>
           <button type="button" class="tab-btn" data-tab="war3d">
             <svg class="ico" aria-hidden="true"><use href="#ico-sparkles"/></svg>
@@ -404,7 +406,7 @@
         </div>
 
         <div class="nav-group">
-          <div class="nav-group-label">Cuentas y Sistema</div>
+          <div class="nav-group-label">Cuentas y sistema</div>
           <button type="button" class="tab-btn" data-tab="accounts">
             <svg class="ico" aria-hidden="true"><use href="#ico-users"/></svg>
             <span class="tab-label">Mis Cuentas</span>
@@ -433,12 +435,12 @@
             <strong id="ccRevenueToday" class="cc-val">$0.00</strong>
             <span id="ccCoinsToday" class="cc-sub">0 monedas • 0 LIVEs</span>
           </button>
-          <button type="button" class="cc-card" data-jump-tab="growth">
+          <button type="button" class="cc-card" data-jump-tab="growth-autopilot">
             <span class="cc-label">Piloto Seguidores</span>
             <strong id="ccGrowthStatus" class="cc-val">0 activos</strong>
             <span id="ccGrowthNext" class="cc-sub">Sin próxima subida</span>
           </button>
-          <button type="button" class="cc-card" data-jump-tab="alerts">
+          <button type="button" class="cc-card" data-jump-tab="alerts-tts">
             <span class="cc-label">Voz TTS / Co-Host</span>
             <strong id="ccTtsStatus" class="cc-val">Pausado</strong>
             <span id="ccTtsEngine" class="cc-sub">Servidor :5002</span>
@@ -469,12 +471,12 @@
         <div id="toolGuideBanner" class="tool-guide-banner" style="display:none;"></div>
 
         <!-- TAB 0: MENÚ GUIADO POR PLATAFORMA -->
-        <section id="tab-platform-home" class="tab-panel">
+        <section id="tab-platform-home" class="tab-panel" tabindex="-1">
           <div id="platformHomeContainer" class="platform-home-container"></div>
         </section>
 
         <!-- TAB 1: STREAMS -->
-        <section id="tab-streams" class="tab-panel active">
+        <section id="tab-streams" class="tab-panel active" tabindex="-1">
           <div class="dashboard-grid">
             <section class="card config-card">
               <div class="card-header">
@@ -992,7 +994,7 @@
                   <span>Detener Todos</span>
                 </button>
               </div>
-              <div id="streamsContainer" class="streams-list">
+              <div id="streamsContainer" class="streams-list" tabindex="-1" aria-label="Lista de directos">
                 <div class="empty-state">
                   No hay transmisiones activas. Selecciona una cuenta a la izquierda para comenzar.
                 </div>
@@ -1002,12 +1004,12 @@
         </section>
 
         <!-- TAB 2: AUTO-RESTREAMER 24/7 -->
-        <section id="tab-monitors" class="tab-panel">
+        <section id="tab-monitors" class="tab-panel" tabindex="-1">
           <div class="dashboard-grid">
             <section class="card">
               <div class="card-header">
                 <h2>Vigilar Canal 24/7</h2>
-                <span class="tag tag-accent">Automático</span>
+
               </div>
 
               <div class="help-callout">
@@ -1065,7 +1067,7 @@
                   <summary>Opciones de codificación, intervalo, alertas y banner</summary>
                   <div class="adv-drawer-body">
                     <div class="form-row">
-                      <div class="form-group col-half">
+                      <div class="form-group col-half" data-rust-unavailable>
                         <label for="monEncoder">Codificador</label>
                         <select id="monEncoder">
                           <option value="auto" selected>Auto (Intel VAAPI)</option>
@@ -1161,8 +1163,8 @@
         </section>
 
         <!-- TAB 3: ACCOUNTS -->
-        <section id="tab-accounts" class="tab-panel">
-          <section id="fbOfficialWizardCard" class="card oauth-wizard-card" style="display:none;margin-bottom:16px;">
+        <section id="tab-accounts" class="tab-panel" tabindex="-1">
+          <section id="fbOfficialWizardCard" data-rust-unavailable class="card oauth-wizard-card" style="display:none;margin-bottom:16px;">
             <div class="card-header">
               <div>
                 <h2>Conectar Página de Facebook en 1 Clic (Token Permanente — Nunca Expira)</h2>
@@ -1264,7 +1266,7 @@
 
                 <div id="accCookiesArea" class="form-group">
                   <label for="accCookiesJson">Cookies de TikTok (.json, Netscape .txt o Cookie header)</label>
-                  <input type="file" id="accCookiesFile" accept=".json,.txt,application/json,text/plain" class="file-input" />
+                  <input type="file" id="accCookiesFile" aria-label="Archivo de cookies de TikTok" accept=".json,.txt,application/json,text/plain" class="file-input" />
                   <textarea
                     id="accCookiesJson"
                     rows="5"
@@ -1414,7 +1416,7 @@
         </section>
 
         <!-- TAB 4: ALERTS -->
-        <section id="tab-alerts" class="tab-panel">
+        <section id="tab-alerts" class="tab-panel" tabindex="-1">
           <div id="alertsSubtabs" class="subtab-bar" data-subtab-scope="tab-alerts" role="tablist" aria-label="Secciones de Alertas y Voz">
             <button type="button" class="subtab-btn active" data-subtab="core" role="tab" aria-selected="true">Chat, Alertas y OBS</button>
             <button type="button" class="subtab-btn" data-subtab="rules" role="tab" aria-selected="false">GIFs y Reglas</button>
@@ -1880,7 +1882,7 @@
         </section>
 
         <!-- TAB 5: DISCOVER YOUTUBE -->
-        <section id="tab-discover" class="tab-panel">
+        <section id="tab-discover" class="tab-panel" tabindex="-1">
           <div class="discover-layout">
             <section class="card discover-search-card">
               <div class="card-header">
@@ -1950,11 +1952,12 @@
         </section>
 
         <!-- TAB 6: GROWTH 0->1K -->
-        <section id="tab-growth" class="tab-panel">
+        <section id="tab-growth" class="tab-panel" tabindex="-1">
+          <p class="rust-availability">Puedes consultar las campañas, series y clips guardados. La generación, publicación y sincronización de seguidores todavía no están disponibles.</p>
           <div id="growthSubtabs" class="subtab-bar" data-subtab-scope="tab-growth" role="tablist" aria-label="Secciones de Videos y Series">
-            <button type="button" class="subtab-btn active" data-subtab="autopilot" role="tab" aria-selected="true">Piloto 0→1K</button>
+            <button type="button" class="subtab-btn active" data-subtab="autopilot" role="tab" aria-selected="true">Campañas de TikTok</button>
             <button type="button" class="subtab-btn" data-subtab="series" role="tab" aria-selected="false">Novelas &amp; Momentos</button>
-            <button type="button" class="subtab-btn" data-subtab="clips" role="tab" aria-selected="false">Fábrica de Clips</button>
+            <button type="button" class="subtab-btn" data-subtab="clips" role="tab" aria-selected="false">Buscar vídeos y ver clips</button>
             <button type="button" class="subtab-btn" data-subtab="all" role="tab" aria-selected="false">Ver todo</button>
           </div>
           <div class="dashboard-grid" id="growthDashboardGrid">
@@ -2490,14 +2493,14 @@
               <section class="card" data-subtab-panel="clips">
                 <div class="card-header">
                   <div>
-                    <h2>Crear Videos Verticales (9:16)</h2>
-                    <small class="hint">Busca un video, recórtalo en vertical y súbelo a TikTok, YouTube Shorts o Facebook</small>
+                    <h2>Vídeos y clips</h2>
+                    <small class="hint">Busca vídeos en YouTube y consulta los clips guardados.</small>
                   </div>
                   <span class="tag tag-accent">Automático</span>
                 </div>
 
                 <div class="discover-search-bar">
-                  <input type="text" id="growthYtQuery" placeholder="Buscar clips en YouTube (ej. GTA V fails, Free Fire)..." />
+                  <input type="text" id="growthYtQuery" aria-label="Buscar vídeos en YouTube" placeholder="Buscar clips en YouTube (ej. GTA V fails, Free Fire)..." />
                   <label class="checkbox-container" style="white-space:nowrap;">
                     <input type="checkbox" id="growthYtShortOnly" checked />
                     <span>Cortos (&lt;4m)</span>
@@ -2687,7 +2690,7 @@
         </section>
 
         <!-- TAB 7: VPN & NETWORK -->
-        <section id="tab-vpn" class="tab-panel">
+        <section id="tab-vpn" class="tab-panel" tabindex="-1">
           <div id="vpnFeedback" class="vpn-feedback" style="display: none;"></div>
           <div class="vpn-grid">
             <div class="vpn-col">
@@ -2868,7 +2871,7 @@
         </section>
 
         <!-- TAB 9: ANALÍTICA HISTÓRICA & AGENDA 24/7 -->
-        <section id="tab-analytics" class="tab-panel">
+        <section id="tab-analytics" class="tab-panel" tabindex="-1">
           <div id="analyticsDashboardGrid" class="dashboard-grid">
             <section id="analyticsCoinsCol" class="streams-column" style="gap: 16px;">
               <section class="card">
@@ -2944,7 +2947,7 @@
                 <div class="card-header">
                   <div>
                     <h2>Programador de Directos 24/7</h2>
-                    <small class="hint">Enciende y apaga transmisiones automáticamente según horario</small>
+                    <small class="hint">Programa el inicio de transmisiones dentro de una ventana horaria.</small>
                   </div>
                   <button type="button" id="schedTickBtn" class="btn btn-sm btn-accent-sm">
                     <svg class="ico" aria-hidden="true"><use href="#ico-refresh"/></svg> Evaluar Ahora
@@ -3054,7 +3057,7 @@
         </section>
 
         <!-- TAB 8: ROBLOX DANCE LIVE BRIDGE -->
-        <section id="tab-roblox" class="tab-panel">
+        <section id="tab-roblox" class="tab-panel" tabindex="-1">
           <div class="dashboard-grid">
             <section class="card config-card">
               <div class="card-header">
@@ -3408,7 +3411,8 @@
           </div>
         </section>
         <!-- TAB 10: KIDS SHORTS ENGINE (YOUTUBE) -->
-        <section id="tab-kids-shorts" class="tab-panel">
+        <section id="tab-kids-shorts" class="tab-panel" tabindex="-1">
+          <p class="rust-availability">Puedes consultar la biblioteca, gestionar la conexión de Google y usar el estudio Remotion. La producción clásica, la programación y la publicación automática están pendientes.</p>
           <div class="ks-kpi-grid">
             <div class="vpn-kpi vpn-kpi-accent">
               <span class="vpn-kpi-lbl">Shorts Producidos</span>
@@ -3433,11 +3437,11 @@
           </div>
 
           <nav id="ksSubNav" class="ks-subnav" aria-label="Secciones de YouTube Shorts">
-            <button type="button" class="ks-subtab active" data-ks-view="overview">Resumen &amp; Crear</button>
+            <button type="button" class="ks-subtab active" data-ks-view="overview">Resumen</button>
             <button type="button" class="ks-subtab" data-ks-view="remotion">Remotion AI Studio</button>
             <button type="button" class="ks-subtab" data-ks-view="schedule">Horarios &amp; Anti-Bot <span id="ksSubBadgeSlots" class="ks-subbadge">9</span></button>
             <button type="button" class="ks-subtab" data-ks-view="videos">Videos <span id="ksVideosCount" class="ks-subbadge">0</span></button>
-            <button type="button" class="ks-subtab" data-ks-view="channels">Canales &amp; OAuth</button>
+            <button type="button" class="ks-subtab" data-ks-view="channels">Canales de YouTube</button>
             <button type="button" class="ks-subtab" data-ks-view="radar">Radar Personajes</button>
           </nav>
 
@@ -3504,7 +3508,7 @@
                     <div class="form-actions" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
                       <button type="button" id="ksRemProduceBtn" class="btn btn-primary">Generar Short con Remotion + QA Visual</button>
                       <button type="button" id="ksRemCancelBtn" class="btn btn-danger" style="display:none;">Cancelar Render</button>
-                      <button type="button" id="ksRemGoVideosBtn" class="btn btn-secondary" style="display:none;">Ver en Videos y Subir a YouTube</button>
+                      <button type="button" id="ksRemGoVideosBtn" class="btn btn-secondary" style="display:none;">Ver en la biblioteca</button>
                     </div>
                   </form>
 
@@ -3540,7 +3544,7 @@
           <div class="ks-subpanel active" data-ks-panel="overview">
             <div class="dashboard-grid">
               <section class="streams-column" style="gap:16px;">
-                <section class="card">
+                <section class="card" data-rust-unavailable>
                   <div class="card-header">
                     <div>
                       <h2>Crear un Short Ahora</h2>
@@ -3778,7 +3782,7 @@
                   <small class="hint" id="ksTrendingMeta">Actualización semanal automática — detecta personajes virales en YouTube Shorts</small>
                 </div>
                 <div class="inline-actions-row" style="gap:6px;flex-wrap:wrap;">
-                  <select id="ksTrendingChannelFilter" class="ks-mini-select">
+                  <select id="ksTrendingChannelFilter" aria-label="Filtrar por canal" class="ks-mini-select">
                     <option value="">Todos los canales</option>
                     <option value="hades">Hades</option>
                     <option value="angel">Angel</option>
@@ -3814,7 +3818,8 @@
         </section>
 
         <!-- TAB 11: FACEBOOK REELS AUTOMATOR -->
-        <section id="tab-facebook-reels" class="tab-panel">
+        <section id="tab-facebook-reels" class="tab-panel" tabindex="-1">
+          <p class="rust-availability">Puedes consultar las campañas guardadas. La conexión de páginas desde el panel y la publicación de Reels siguen pendientes. Para emitir, usa Directos con una clave RTMP.</p>
           <div class="ks-kpi-grid">
             <div class="vpn-kpi vpn-kpi-accent">
               <span class="vpn-kpi-lbl">Páginas Conectadas</span>
@@ -3976,7 +3981,7 @@
         </section>
 
         <!-- TAB: Estudio de Voz IA Independiente (Clonación + Probador Qwen3-TTS) -->
-        <section id="tab-voice-studio" class="tab-panel" aria-label="Estudio de Voz IA">
+        <section id="tab-voice-studio" class="tab-panel" tabindex="-1" aria-label="Estudio de Voz IA">
           <div class="vs-header-bar">
             <div>
               <h2 style="margin:0;font-size:1.25rem;display:flex;align-items:center;gap:8px;"><svg class="ico" aria-hidden="true"><use href="#ico-mic"/></svg> Estudio de Voz IA — Clonación &amp; Generador TTS</h2>
@@ -4126,7 +4131,7 @@
         </section>
 
         <!-- TAB: WARM-UP / REVIVIR CUENTAS TIKTOK -->
-        <section id="tab-warmup" class="tab-panel" aria-label="Warm-Up y Revivir Cuentas TikTok">
+        <section id="tab-warmup" class="tab-panel" tabindex="-1" aria-label="Warm-Up y Revivir Cuentas TikTok">
           <div class="wu-global-bar card">
             <div class="wu-global-left">
               <div class="wu-title-row">
@@ -4230,13 +4235,13 @@
   <script defer src="growth_ui.js?v=20261205v2"></script>
   <script defer src="pro_ui.js?v=20261119v6"></script>
   <script defer src="roblox_ui.js?v=20261208v4"></script>
-  <script defer src="kids_shorts_ui.js?v=20261201v9"></script>
+  <script defer src="kids_shorts_ui.js?v=20261211-panel"></script>
   <script defer src="facebook_ui.js?v=20261119v6"></script>
   <script defer src="safety_ui.js?v=20261205v1"></script>
   <script defer src="warmup_ui.js?v=20261206v1"></script>
   <script defer src="voice_studio_ui.js?v=20261205v1"></script>
   <script defer src="vtuber_ui.js?v=20261206v1"></script>
-  <script defer src="hub_ui.js?v=20261206v1"></script>
-  <script defer src="app.js?v=20261206v1"></script>
+  <script defer src="hub_ui.js?v=20261211-panel"></script>
+  <script defer src="app.js?v=20261211-panel"></script>
 </body>
 </html>
