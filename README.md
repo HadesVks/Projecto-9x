@@ -15,6 +15,21 @@
 
 </div>
 
+## Servidor Rust y verificación
+
+El workspace Rust contiene el servidor `projecto-9x`. El panel carga Chart.js, GSAP y Lucide desde las dependencias de npm.
+
+```bash
+npm ci
+cargo clippy --workspace --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked --bin projecto-9x
+```
+
+Para probar el contrato HTTP, inicia el binario con `P9X_ROOT` apuntando a un directorio de pruebas vacío, con enlaces a `public/` y `node_modules/`. Usa un entorno de red aislado del servidor de producción. Ejecuta `python3 tests/p9x_http_smoke.py --base-url http://127.0.0.1:9091` contra ese servidor de pruebas. La prueba crea y borra una pista WAV sintética.
+
+Para medir las rutas cubiertas, compila con `cargo build --locked -p p9x-server --features hotpath` y amplía la carga con `--cycles 30` en la prueba HTTP. Hotpath genera el perfil cuando se detiene el servidor.
+
 ## 🤖 Desarrollado con Inteligencia Artificial
 
 > **Nota de autoría**: Este proyecto ha sido **completamente diseñado, programado y optimizado por Inteligencia Artificial (Antigravity AI Agent)**. Desde el motor concurrente multi-slot (`StreamManager`), el vigilante automático 24/7 (`ChannelMonitor`) y el almacén aislado de cuentas (`AccountStore`), hasta el pipeline VAAPI completo, los overlays dinámicos con pausa en vivo y el proxy SEI firmado por sesión, toda la arquitectura fue construida mediante ingeniería de software asistida por IA.
