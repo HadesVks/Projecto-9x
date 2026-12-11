@@ -2,15 +2,34 @@ node_modules/
 venv/
 .DS_Store
 *.log
+*.log.*
 
 # Sensitive Credentials & Session files
 .env
 config.json
+live_analytics.json
+roblox_bridge_config.json
+roblox_links.json
 tiktok/.env
-tiktok/cookies/tiktok_cookies.json
+tiktok/cookies/*.json
 tiktok/accounts/
 tiktok/queue/
 tiktok/logs/
+
+# Runtime data, media & generated caches
+data/
 donations/
+growth_clips/
+cdrama_inbox/
+alerts/cache/
+alerts/tts_cache/
+dance_party/assets/cache/
+dance_party/music/
+remotion_studio/qa_stills/
+.unshite/
+
 __pycache__/
 *.pyc
+
+# Cargo build output
+/target/

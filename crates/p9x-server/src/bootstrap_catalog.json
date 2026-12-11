@@ -1,0 +1,165 @@
+{
+  "qualityProfiles": {
+    "480p30": {
+      "label": "480p 30fps (Máxima Fluidez / Bajo Ancho)",
+      "width": 480,
+      "height": 854,
+      "w16": 854,
+      "h16": 480,
+      "fps": 30,
+      "gop": 60,
+      "bitrate": "1500k",
+      "bufsize": "3000k",
+      "fontSize": 18,
+      "fontSize16": 18,
+      "boxPad": 10,
+      "wrapChars": 30,
+      "wrapChars16": 54
+    },
+    "720p30": {
+      "label": "720p 30fps (Ideal Multi-Stream)",
+      "width": 720,
+      "height": 1280,
+      "w16": 1280,
+      "h16": 720,
+      "fps": 30,
+      "gop": 60,
+      "bitrate": "2800k",
+      "bufsize": "5600k",
+      "fontSize": 24,
+      "fontSize16": 22,
+      "boxPad": 14,
+      "wrapChars": 34,
+      "wrapChars16": 62
+    },
+    "1080p30": {
+      "label": "1080p 30fps (Alta Calidad)",
+      "width": 1080,
+      "height": 1920,
+      "w16": 1920,
+      "h16": 1080,
+      "fps": 30,
+      "gop": 60,
+      "bitrate": "4500k",
+      "bufsize": "9000k",
+      "fontSize": 32,
+      "fontSize16": 30,
+      "boxPad": 18,
+      "wrapChars": 36,
+      "wrapChars16": 68
+    },
+    "1080p60": {
+      "label": "1080p 60fps (Fluidez Máxima)",
+      "width": 1080,
+      "height": 1920,
+      "w16": 1920,
+      "h16": 1080,
+      "fps": 60,
+      "gop": 120,
+      "bitrate": "6000k",
+      "bufsize": "12000k",
+      "fontSize": 32,
+      "fontSize16": 30,
+      "boxPad": 18,
+      "wrapChars": 36,
+      "wrapChars16": 68
+    }
+  },
+  "donationStyles": {
+    "dark": {
+      "label": "Oscuro Clásico",
+      "fontcolor": "white",
+      "boxcolor": "black@0.76",
+      "borderw": 0,
+      "bordercolor": "black@0"
+    },
+    "tiktok": {
+      "label": "Neón TikTok",
+      "fontcolor": "0x00f2fe",
+      "boxcolor": "0x0f172a@0.86",
+      "borderw": 2,
+      "bordercolor": "0xff0050@0.88"
+    },
+    "gold": {
+      "label": "Dorado VIP",
+      "fontcolor": "0xffd54f",
+      "boxcolor": "0x1e1400@0.86",
+      "borderw": 2,
+      "bordercolor": "0xd97706@0.88"
+    },
+    "alert": {
+      "label": "Alerta Roja",
+      "fontcolor": "white",
+      "boxcolor": "0x7f1d1d@0.88",
+      "borderw": 2,
+      "bordercolor": "0xff3366@0.9"
+    }
+  },
+  "tiktokTopics": [
+    {
+      "id": "5",
+      "label": "Gaming (5)"
+    },
+    {
+      "id": "42",
+      "label": "Charla / Entretenimiento (42)"
+    },
+    {
+      "id": "6",
+      "label": "Música (6)"
+    },
+    {
+      "id": "3",
+      "label": "Baile / Dance (3)"
+    },
+    {
+      "id": "13",
+      "label": "Deportes / Fitness (13)"
+    },
+    {
+      "id": "4",
+      "label": "Comida / Food (4)"
+    },
+    {
+      "id": "45",
+      "label": "Educación (45)"
+    }
+  ],
+  "danceStyles": [
+    {
+      "id": "faction_war",
+      "label": "Teatro de Guerra 3D: Búnkeres, Jets & Contadores (GPU 3D)",
+      "badge": "Táctico Top"
+    },
+    {
+      "id": "arena_royale",
+      "label": "Batalla Campal 3D: Tanques & Colosos PvP (GPU 3D)",
+      "badge": "PvP 3D"
+    },
+    {
+      "id": "king_duel",
+      "label": "Asedio a la Fortaleza 3D: Rey vs Oleadas (1vN)",
+      "badge": "Duelos Racha"
+    },
+    {
+      "id": "spinner_clash",
+      "label": "Beyblade Xtreme 3D: 5 Estadios + Burst Finish (GPU 3D)",
+      "badge": "Beyblade X"
+    },
+    {
+      "id": "club_plaza",
+      "label": "Pista 3D VIP & Trono del Rey (Escudo 30s + DJ)",
+      "badge": "VIP Club"
+    },
+    {
+      "id": "goku_live",
+      "label": "Goku Interactivo Anime: Saluda al Entrar & Habla con el Chat IA",
+      "badge": "Goku IA"
+    },
+    {
+      "id": "vtuber_flow",
+      "label": "VTuber IA Realista (Google Flow / Veo 3): Video-Estados + Chat IA",
+      "badge": "VTuber IA"
+    }
+  ]
+}

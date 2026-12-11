@@ -1,0 +1,1081 @@
+//! Kids Shorts Bridge — YouTube Shorts channel management, OAuth2 PKCE flow,
+//! Zendriver fallback cookies, video gallery, disk cleanup, schedule management,
+//! and pluggable YouTube upload hooks.
+//!
+//! Port of `kids_shorts_bridge.js`.
+
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{Local, Timelike, Utc};
+use p9x_core::{
+    AppPaths, EventBus, P9xError, P9xResult, atomic_write_json, local_date_key, mask_secret,
+    parse_cookies_input, short_id,
+};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const KIDS_SHORTS_DEFAULT_BASE_DIR: &str = "/home/hades/youtube_shorts_basura";
+
+const YT_AUTH_COOKIE_NAMES: &[&str] = &[
+    "SID",
+    "HSID",
+    "SSID",
+    "APISID",
+    "SAPISID",
+    "__Secure-1PSID",
+    "__Secure-3PSID",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KidsChannelMeta {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub niche: &'static str,
+    pub voice: &'static str,
+    pub accent: &'static str,
+}
+
+pub const KIDS_SHORTS_CHANNELS: &[KidsChannelMeta] = &[
+    KidsChannelMeta {
+        id: "hades",
+        name: "Hades",
+        niche: "Terror & Lore (FNAF · Doors · Poppy · Banban)",
+        voice: "qwen3:ryan:fear",
+        accent: "#ef4444",
+    },
+    KidsChannelMeta {
+        id: "angel",
+        name: "Angel",
+        niche: "Retos & Speedrun (Minecraft · Brawl · Fortnite · Roblox)",
+        voice: "qwen3:aiden:joy",
+        accent: "#38bdf8",
+    },
+    KidsChannelMeta {
+        id: "itskacks",
+        name: "Itskacks",
+        niche: "Misterio & Cartoon (Digital Circus · Rainbow · Among Us)",
+        voice: "qwen3:vivian:joy",
+        accent: "#c084fc",
+    },
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KidsTemplateMeta {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub desc: &'static str,
+}
+
+pub const KIDS_SHORTS_TEMPLATES: &[KidsTemplateMeta] = &[
+    KidsTemplateMeta { id: "mystery_doors", label: "Puertas Misteriosas", desc: "Puerta ganadora 1/2/3 + 2 monstruos trampa" },
+    KidsTemplateMeta { id: "who_is_impostor", label: "¿Quién es el Impostor?", desc: "4 celdas numeradas + pista visual" },
+    KidsTemplateMeta { id: "would_you_rather", label: "¿Qué Prefieres?", desc: "Dilema gamer con barras de porcentaje" },
+    KidsTemplateMeta { id: "pause_challenge", label: "Reto de Pausa", desc: "Ruleta multi-velocidad con personaje objetivo" },
+    KidsTemplateMeta { id: "trivia_quiz", label: "Trivia Gamer A/B/C", desc: "Pregunta por dificultad + reloj y revelación" },
+    KidsTemplateMeta { id: "memory_challenge", label: "Test de Memoria", desc: "3 fases: Memoriza → Puertas → Revelación" },
+    KidsTemplateMeta { id: "shadow_guess", label: "¿Quién es la Sombra?", desc: "Silueta neón + escáner láser + opciones A/B/C" },
+    KidsTemplateMeta { id: "power_battle", label: "Batalla de Poder 1v1", desc: "Escudos hexagonales + barras de poder animadas" },
+    KidsTemplateMeta { id: "odd_one_out", label: "Encuentra al Intruso 3x3", desc: "Cuadrícula 3x3 con escáner + zoom al intruso" },
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleSlot {
+    pub time: String,
+    pub account: String,
+    #[serde(default)]
+    pub template: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn default_kids_schedule() -> Vec<ScheduleSlot> {
+    let rows = [
+        ("09:10", "hades"),
+        ("10:45", "angel"),
+        ("12:20", "itskacks"),
+        ("14:05", "hades"),
+        ("15:50", "angel"),
+        ("17:35", "itskacks"),
+        ("19:20", "hades"),
+        ("21:05", "angel"),
+        ("22:40", "itskacks"),
+    ];
+    rows.into_iter()
+        .map(|(t, a)| ScheduleSlot {
+            time: t.to_string(),
+            account: a.to_string(),
+            template: String::new(),
+            enabled: true,
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KidsShortsSettings {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub auto_upload: bool,
+    #[serde(default = "default_max_videos")]
+    pub max_output_videos: usize,
+    #[serde(default = "default_jitter")]
+    pub jitter_min: u32,
+    #[serde(default = "default_gap")]
+    pub min_global_gap_min: u32,
+    #[serde(default = "default_kids_schedule")]
+    pub schedule: Vec<ScheduleSlot>,
+}
+
+fn default_max_videos() -> usize {
+    35
+}
+fn default_jitter() -> u32 {
+    14
+}
+fn default_gap() -> u32 {
+    25
+}
+
+impl Default for KidsShortsSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            auto_upload: true,
+            max_output_videos: 35,
+            jitter_min: 14,
+            min_global_gap_min: 25,
+            schedule: default_kids_schedule(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct YouTubeChannelOAuth {
+    #[serde(default)]
+    pub channel_name: String,
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default)]
+    pub refresh_token: String,
+    #[serde(default)]
+    pub access_token: String,
+    #[serde(default)]
+    pub oauth_expired: bool,
+    #[serde(default)]
+    pub last_oauth_error: String,
+    #[serde(default)]
+    pub quota_blocked_until: String,
+    #[serde(default)]
+    pub last_quota_error: String,
+    #[serde(default)]
+    pub token_refreshed_at: String,
+    #[serde(default)]
+    pub youtube_channel_id: String,
+    #[serde(default)]
+    pub youtube_title: String,
+    #[serde(default)]
+    pub youtube_handle: String,
+    #[serde(default)]
+    pub subscriber_count: Option<u64>,
+    #[serde(default)]
+    pub verified_at: String,
+    #[serde(flatten)]
+    pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct GoogleAppEntry {
+    #[serde(default)]
+    pub client_id: String,
+    #[serde(default)]
+    pub client_secret: String,
+    #[serde(default = "default_client_type")]
+    pub client_type: String,
+}
+
+fn default_client_type() -> String {
+    "installed".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KidsVideoItem {
+    pub filename: String,
+    pub video_url: String,
+    pub thumb_url: String,
+    pub size_mb: f64,
+    pub created_at: String,
+    pub title: String,
+    pub account: String,
+    pub template: String,
+    pub character: String,
+    pub duration: f64,
+    pub upload_status: String,
+    pub youtube_video_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KidsLogEntry {
+    pub ts: String,
+    pub level: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone)]
+struct PendingOAuthFlow {
+    channel_id: String,
+    code_verifier: String,
+    redirect_uri: String,
+    client_id: String,
+    client_secret: String,
+    created_at: Instant,
+}
+
+/// Optional async hook for Zendriver-based YouTube Studio cookie verification & upload
+/// (wired by `p9x-server` to `p9x-stealth::youtube_uploader` in Stage 2C).
+pub trait YouTubeZendriverHook: Send + Sync {
+    fn verify_cookies<'a>(
+        &'a self,
+        cookies_path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = P9xResult<serde_json::Value>> + Send + 'a>>;
+
+    fn upload_video<'a>(
+        &'a self,
+        cookies_path: &'a Path,
+        video_path: &'a Path,
+        title: &'a str,
+        description: &'a str,
+    ) -> Pin<Box<dyn Future<Output = P9xResult<serde_json::Value>> + Send + 'a>>;
+}
+
+fn is_valid_channel(cid: &str) -> bool {
+    KIDS_SHORTS_CHANNELS.iter().any(|c| c.id == cid)
+}
+
+#[derive(Debug)]
+struct InnerKids {
+    settings: KidsShortsSettings,
+    is_producing: bool,
+    current_job: Option<serde_json::Value>,
+    last_result: Option<serde_json::Value>,
+    logs: Vec<KidsLogEntry>,
+    pending_oauth: HashMap<String, PendingOAuthFlow>,
+    triggered_slots_today: HashSet<String>,
+    triggered_slots_date: String,
+}
+
+#[derive(Clone)]
+pub struct KidsShortsBridge {
+    pub base_dir: PathBuf,
+    pub zendriver_data_dir: PathBuf,
+    pub config_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub output_dir: PathBuf,
+    pub oauth_file: PathBuf,
+    pub settings_file: PathBuf,
+    pub trending_file: PathBuf,
+    bus: EventBus,
+    http: reqwest::Client,
+    zendriver_hook: Option<Arc<dyn YouTubeZendriverHook>>,
+    inner: Arc<Mutex<InnerKids>>,
+}
+
+impl KidsShortsBridge {
+    pub fn new(
+        paths: &AppPaths,
+        bus: EventBus,
+        zendriver_hook: Option<Arc<dyn YouTubeZendriverHook>>,
+    ) -> Self {
+        let base_dir = paths.kids_shorts_base_dir.clone();
+        let config_dir = base_dir.join("config");
+        let data_dir = base_dir.join("data");
+        let output_dir = base_dir.join("output");
+        let oauth_file = config_dir.join("youtube_accounts.json");
+        let settings_file = config_dir.join("engine_settings.json");
+        let trending_file = data_dir.join("trending_characters.json");
+
+        let settings = std::fs::read_to_string(&settings_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<KidsShortsSettings>(&s).ok())
+            .unwrap_or_default();
+
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_default();
+
+        Self {
+            base_dir,
+            zendriver_data_dir: paths.data_dir.clone(),
+            config_dir,
+            data_dir,
+            output_dir,
+            oauth_file,
+            settings_file,
+            trending_file,
+            bus,
+            http,
+            zendriver_hook,
+            inner: Arc::new(Mutex::new(InnerKids {
+                settings,
+                is_producing: false,
+                current_job: None,
+                last_result: None,
+                logs: Vec::new(),
+                pending_oauth: HashMap::new(),
+                triggered_slots_today: HashSet::new(),
+                triggered_slots_date: String::new(),
+            })),
+        }
+    }
+
+    fn push_log(&self, level: &str, message: &str) {
+        let entry = KidsLogEntry {
+            ts: Utc::now().to_rfc3339(),
+            level: level.to_string(),
+            message: message.to_string(),
+        };
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.logs.push(entry.clone());
+            if g.logs.len() > 100 {
+                g.logs.remove(0);
+            }
+        }
+        if let Ok(v) = serde_json::to_value(&entry) {
+            self.bus.emit("kids_shorts_log", v);
+        }
+    }
+
+    pub fn update_settings(&self, patch: serde_json::Value) -> P9xResult<KidsShortsSettings> {
+        let saved = {
+            let mut g = self.inner.lock().unwrap();
+            if let Some(v) = patch.get("enabled").and_then(|x| x.as_bool()) {
+                g.settings.enabled = v;
+            }
+            if let Some(v) = patch.get("autoUpload").and_then(|x| x.as_bool()) {
+                g.settings.auto_upload = v;
+            }
+            if let Some(v) = patch.get("maxOutputVideos").and_then(|x| x.as_u64()) {
+                g.settings.max_output_videos = (v as usize).clamp(5, 100);
+            }
+            if let Some(v) = patch.get("jitterMin").and_then(|x| x.as_u64()) {
+                g.settings.jitter_min = (v as u32).min(30);
+            }
+            if let Some(v) = patch.get("minGlobalGapMin").and_then(|x| x.as_u64()) {
+                g.settings.min_global_gap_min = (v as u32).min(120);
+            }
+            if let Some(sched) = patch.get("schedule")
+                && let Ok(mut list) = serde_json::from_value::<Vec<ScheduleSlot>>(sched.clone())
+            {
+                list.retain(|s| s.time.len() == 5 && is_valid_channel(&s.account));
+                list.sort_by(|a, b| a.time.cmp(&b.time));
+                if !list.is_empty() {
+                    g.settings.schedule = list;
+                }
+            }
+            std::fs::create_dir_all(&self.config_dir)?;
+            atomic_write_json(&self.settings_file, &g.settings, None)?;
+            g.settings.clone()
+        };
+        self.push_log(
+            "info",
+            &format!(
+                "Configuración Kids Shorts guardada (auto={}, slots={}).",
+                if saved.enabled { "ON" } else { "PAUSA" },
+                saved.schedule.len()
+            ),
+        );
+        self.emit_state();
+        Ok(saved)
+    }
+
+    fn read_oauth_raw(&self) -> serde_json::Map<String, serde_json::Value> {
+        std::fs::read_to_string(&self.oauth_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok())
+            .unwrap_or_default()
+    }
+
+    fn write_oauth_raw(&self, raw: &serde_json::Map<String, serde_json::Value>) -> P9xResult<()> {
+        std::fs::create_dir_all(&self.config_dir)?;
+        atomic_write_json(&self.oauth_file, raw, Some(0o600))
+    }
+
+    pub fn get_google_app_summary(&self) -> serde_json::Value {
+        let raw = self.read_oauth_raw();
+        let app = raw.get("_google_app").and_then(|v| v.as_object());
+        let cid = app
+            .and_then(|a| a.get("client_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let csec = app
+            .and_then(|a| a.get("client_secret"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        let ctype = app
+            .and_then(|a| a.get("client_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("installed");
+        serde_json::json!({
+            "configured": !cid.is_empty() && !csec.is_empty(),
+            "clientIdMasked": mask_secret(cid),
+            "hasClientSecret": !csec.is_empty(),
+            "clientType": ctype,
+        })
+    }
+
+    pub fn save_google_app_credentials(
+        &self,
+        raw_json: Option<&str>,
+        client_id: Option<&str>,
+        client_secret: Option<&str>,
+        clear: bool,
+    ) -> P9xResult<serde_json::Value> {
+        let mut raw = self.read_oauth_raw();
+        if clear {
+            raw.remove("_google_app");
+            self.write_oauth_raw(&raw)?;
+            self.push_log("info", "Credenciales de Google App limpiadas.");
+            self.emit_state();
+            return Ok(self.get_google_app_summary());
+        }
+
+        let mut next_cid = client_id.unwrap_or("").trim().to_string();
+        let mut next_csec = client_secret.unwrap_or("").trim().to_string();
+        let mut next_type = "installed".to_string();
+
+        if let Some(rj) = raw_json.map(str::trim).filter(|s| !s.is_empty()) {
+            let parsed: serde_json::Value = serde_json::from_str(rj).map_err(|_| {
+                P9xError::BadRequest("El archivo client_secret.json no es un JSON válido.".into())
+            })?;
+            let root = parsed
+                .get("installed")
+                .or_else(|| parsed.get("web"))
+                .unwrap_or(&parsed);
+            next_cid = root
+                .get("client_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            next_csec = root
+                .get("client_secret")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if parsed.get("web").is_some() {
+                next_type = "web".to_string();
+            }
+        }
+
+        if let Some(prev) = raw.get("_google_app").and_then(|v| v.as_object()) {
+            if next_cid.is_empty() || next_cid.contains("****") {
+                next_cid = prev
+                    .get("client_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+            if next_csec.is_empty() || next_csec.contains("****") {
+                next_csec = prev
+                    .get("client_secret")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+            }
+        }
+        if next_cid.is_empty() || next_csec.is_empty() {
+            return Err(P9xError::BadRequest(
+                "Debes indicar Client ID y Client Secret (o subir client_secret.json).".into(),
+            ));
+        }
+
+        raw.insert(
+            "_google_app".to_string(),
+            serde_json::json!({
+                "client_id": next_cid,
+                "client_secret": next_csec,
+                "client_type": next_type,
+            }),
+        );
+        self.write_oauth_raw(&raw)?;
+        self.push_log("info", "App de Google YouTube configurada.");
+        self.emit_state();
+        Ok(self.get_google_app_summary())
+    }
+
+    pub fn zendriver_cookies_path(&self, channel_id: &str) -> P9xResult<PathBuf> {
+        let cid = channel_id.trim().to_lowercase();
+        if !is_valid_channel(&cid) {
+            return Err(P9xError::BadRequest(
+                "Canal YouTube inválido (usa hades, angel o itskacks).".into(),
+            ));
+        }
+        Ok(self
+            .zendriver_data_dir
+            .join(format!("youtube_cookies_{cid}.json")))
+    }
+
+    pub fn save_zendriver_cookies(
+        &self,
+        channel_id: &str,
+        raw_input: &str,
+    ) -> P9xResult<serde_json::Value> {
+        let cid = channel_id.trim().to_lowercase();
+        let path = self.zendriver_cookies_path(&cid)?;
+        let parsed = parse_cookies_input(raw_input, ".youtube.com")?;
+        let has_auth = parsed
+            .iter()
+            .any(|c| YT_AUTH_COOKIE_NAMES.contains(&c.name.as_str()) && !c.value.is_empty());
+        if !has_auth {
+            return Err(P9xError::BadRequest(
+                "Las cookies deben incluir sesión activa de Google/YouTube (SID, SAPISID o __Secure-3PSID)."
+                    .into(),
+            ));
+        }
+        atomic_write_json(
+            &path,
+            &serde_json::json!({
+                "cookies": parsed,
+                "updatedAt": Utc::now().to_rfc3339(),
+            }),
+            Some(0o600),
+        )?;
+        self.push_log(
+            "ok",
+            &format!(
+                "Cookies Zendriver guardadas para '{cid}' ({} cookies).",
+                parsed.len()
+            ),
+        );
+        self.emit_state();
+        Ok(serde_json::json!({ "ok": true, "channelId": cid, "count": parsed.len() }))
+    }
+
+    pub fn delete_zendriver_cookies(&self, channel_id: &str) -> P9xResult<serde_json::Value> {
+        let cid = channel_id.trim().to_lowercase();
+        let path = self.zendriver_cookies_path(&cid)?;
+        if path.exists() {
+            let _ = std::fs::remove_file(&path);
+            self.push_log("info", &format!("Cookies Zendriver eliminadas para '{cid}'."));
+        }
+        self.emit_state();
+        Ok(serde_json::json!({ "ok": true, "channelId": cid }))
+    }
+
+    pub async fn verify_zendriver_cookies(&self, channel_id: &str) -> P9xResult<serde_json::Value> {
+        let cid = channel_id.trim().to_lowercase();
+        let path = self.zendriver_cookies_path(&cid)?;
+        if !path.exists() {
+            return Err(P9xError::NotFound(format!(
+                "No hay cookies Zendriver guardadas para '{cid}'."
+            )));
+        }
+        let Some(ref hook) = self.zendriver_hook else {
+            return Err(P9xError::ServiceUnavailable(
+                "Verificador Zendriver no está conectado en este runtime.".into(),
+            ));
+        };
+        let res = hook.verify_cookies(&path).await?;
+        self.emit_state();
+        Ok(res)
+    }
+
+    pub fn start_youtube_oauth(
+        &self,
+        channel_id: &str,
+        redirect_uri: Option<&str>,
+    ) -> P9xResult<serde_json::Value> {
+        let cid = channel_id.trim().to_lowercase();
+        if !is_valid_channel(&cid) {
+            return Err(P9xError::BadRequest(
+                "Canal YouTube Kids Shorts inválido.".into(),
+            ));
+        }
+        let raw = self.read_oauth_raw();
+        let ch_entry = raw.get(&cid).and_then(|v| v.as_object());
+        let app_cfg = raw.get("_google_app").and_then(|v| v.as_object());
+        let client_id = ch_entry
+            .and_then(|c| c.get("client_id"))
+            .or_else(|| app_cfg.and_then(|a| a.get("client_id")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let client_secret = ch_entry
+            .and_then(|c| c.get("client_secret"))
+            .or_else(|| app_cfg.and_then(|a| a.get("client_secret")))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if client_id.is_empty() || client_secret.is_empty() {
+            return Err(P9xError::BadRequest(
+                "Primero guarda tu App de Google (Client ID + Secret).".into(),
+            ));
+        }
+
+        let clean_redir = redirect_uri
+            .map(str::trim)
+            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            .unwrap_or("http://127.0.0.1:9090/oauth/youtube/callback")
+            .to_string();
+
+        let mut verifier_bytes = [0_u8; 32];
+        rand::thread_rng().fill_bytes(&mut verifier_bytes);
+        let code_verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
+        let challenge_hash = Sha256::digest(code_verifier.as_bytes());
+        let code_challenge = URL_SAFE_NO_PAD.encode(challenge_hash);
+        let state = short_id("yt");
+
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.pending_oauth
+                .retain(|_, v| v.created_at.elapsed() < Duration::from_secs(15 * 60));
+            g.pending_oauth.insert(
+                state.clone(),
+                PendingOAuthFlow {
+                    channel_id: cid.clone(),
+                    code_verifier,
+                    redirect_uri: clean_redir.clone(),
+                    client_id: client_id.clone(),
+                    client_secret,
+                    created_at: Instant::now(),
+                },
+            );
+        }
+
+        let scope = "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.force-ssl https://www.googleapis.com/auth/youtube.readonly";
+        let auth_url = url::Url::parse_with_params(
+            "https://accounts.google.com/o/oauth2/v2/auth",
+            &[
+                ("client_id", client_id.as_str()),
+                ("redirect_uri", clean_redir.as_str()),
+                ("response_type", "code"),
+                ("scope", scope),
+                ("access_type", "offline"),
+                ("prompt", "consent select_account"),
+                ("include_granted_scopes", "true"),
+                ("code_challenge", code_challenge.as_str()),
+                ("code_challenge_method", "S256"),
+                ("state", state.as_str()),
+            ],
+        )
+        .map(|u| u.to_string())
+        .unwrap_or_default();
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "channelId": cid,
+            "state": state,
+            "redirectUri": clean_redir,
+            "authUrl": auth_url,
+        }))
+    }
+
+    pub async fn complete_youtube_oauth(
+        &self,
+        code_or_url: &str,
+        state: Option<&str>,
+        channel_id: Option<&str>,
+    ) -> P9xResult<serde_json::Value> {
+        let raw_in = code_or_url.trim();
+        if raw_in.is_empty() {
+            return Err(P9xError::BadRequest(
+                "Falta el código OAuth o la URL de retorno de Google.".into(),
+            ));
+        }
+
+        let mut code = raw_in.to_string();
+        let mut parsed_state = state.unwrap_or("").trim().to_string();
+        if raw_in.contains("://") || raw_in.contains('?') || raw_in.contains("code=") {
+            let full = if raw_in.starts_with("http") {
+                raw_in.to_string()
+            } else {
+                format!(
+                    "http://localhost/{}",
+                    if raw_in.starts_with('?') {
+                        raw_in.to_string()
+                    } else {
+                        format!("?{raw_in}")
+                    }
+                )
+            };
+            if let Ok(u) = url::Url::parse(&full) {
+                for (k, v) in u.query_pairs() {
+                    if k == "error" && !v.is_empty() {
+                        return Err(P9xError::BadRequest(format!(
+                            "Google rechazó la autorización: {v}"
+                        )));
+                    }
+                    if k == "code" {
+                        code = v.to_string();
+                    }
+                    if k == "state" && parsed_state.is_empty() {
+                        parsed_state = v.to_string();
+                    }
+                }
+            }
+        }
+
+        let flow = {
+            let mut g = self.inner.lock().unwrap();
+            g.pending_oauth
+                .retain(|_, v| v.created_at.elapsed() < Duration::from_secs(15 * 60));
+            if let Some(f) = g.pending_oauth.remove(&parsed_state) {
+                f
+            } else if let Some(req_ch) = channel_id.map(|s| s.trim().to_lowercase()) {
+                let key = g
+                    .pending_oauth
+                    .iter()
+                    .filter(|(_, v)| v.channel_id == req_ch)
+                    .max_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone());
+                key.and_then(|k| g.pending_oauth.remove(&k)).ok_or_else(|| {
+                    P9xError::BadRequest(
+                        "La sesión OAuth expiró. Pulsa \"Conectar con Google\" de nuevo.".into(),
+                    )
+                })?
+            } else {
+                return Err(P9xError::BadRequest(
+                    "La sesión OAuth expiró o no coincide.".into(),
+                ));
+            }
+        };
+
+        let resp = self
+            .http
+            .post("https://oauth2.googleapis.com/token")
+            .form(&[
+                ("code", code.as_str()),
+                ("client_id", flow.client_id.as_str()),
+                ("client_secret", flow.client_secret.as_str()),
+                ("redirect_uri", flow.redirect_uri.as_str()),
+                ("grant_type", "authorization_code"),
+                ("code_verifier", flow.code_verifier.as_str()),
+            ])
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?;
+        let ok = resp.status().is_success();
+        let tok_data: serde_json::Value = resp.json().await.unwrap_or_default();
+        let access_token = tok_data
+            .get("access_token")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !ok || access_token.is_empty() {
+            let msg = tok_data
+                .get("error_description")
+                .or_else(|| tok_data.get("error"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("token exchange falló");
+            return Err(P9xError::BadRequest(format!(
+                "Google no entregó el token: {msg}"
+            )));
+        }
+
+        let mut raw = self.read_oauth_raw();
+        let prev_refresh = raw
+            .get(&flow.channel_id)
+            .and_then(|v| v.get("refresh_token"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let refresh_token = tok_data
+            .get("refresh_token")
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(prev_refresh);
+
+        raw.insert(
+            flow.channel_id.clone(),
+            serde_json::json!({
+                "channel_name": flow.channel_id,
+                "client_id": flow.client_id,
+                "client_secret": flow.client_secret,
+                "refresh_token": refresh_token,
+                "access_token": access_token,
+                "oauth_expired": false,
+                "last_oauth_error": "",
+                "token_refreshed_at": Utc::now().to_rfc3339(),
+                "verified_at": Utc::now().to_rfc3339(),
+            }),
+        );
+        self.write_oauth_raw(&raw)?;
+        self.push_log(
+            "ok",
+            &format!("Canal YouTube '{}' conectado vía OAuth2.", flow.channel_id),
+        );
+        self.emit_state();
+        Ok(serde_json::json!({ "ok": true, "channelId": flow.channel_id }))
+    }
+
+    pub fn reset_quota_breaker(&self, channel_id: &str) -> P9xResult<serde_json::Value> {
+        let cid = channel_id.trim().to_lowercase();
+        if !is_valid_channel(&cid) {
+            return Err(P9xError::BadRequest("Canal inválido.".into()));
+        }
+        let mut raw = self.read_oauth_raw();
+        if let Some(obj) = raw.get_mut(&cid).and_then(|v| v.as_object_mut()) {
+            obj.remove("quota_blocked_until");
+            obj.insert("last_quota_error".into(), serde_json::Value::String(String::new()));
+            self.write_oauth_raw(&raw)?;
+        }
+        self.push_log(
+            "info",
+            &format!("Circuit Breaker de cuota reiniciado para '{cid}'."),
+        );
+        self.emit_state();
+        Ok(serde_json::json!({ "ok": true, "channel": cid }))
+    }
+
+    pub fn list_output_videos(&self) -> Vec<KidsVideoItem> {
+        let Ok(entries) = std::fs::read_dir(&self.output_dir) else {
+            return Vec::new();
+        };
+        let mut videos = Vec::new();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("mp4") {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let meta_stat = entry.metadata().ok();
+            let size_mb = meta_stat
+                .as_ref()
+                .map(|m| ((m.len() as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0)
+                .unwrap_or(0.0);
+            let meta_path = PathBuf::from(format!("{}.meta.json", p.to_string_lossy()));
+            let meta: serde_json::Value = std::fs::read_to_string(&meta_path)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+
+            videos.push(KidsVideoItem {
+                filename: fname.to_string(),
+                video_url: format!("/kids-shorts-videos/{fname}"),
+                thumb_url: format!("/kids-shorts-videos/{fname}.thumb.jpg"),
+                size_mb,
+                created_at: meta
+                    .get("created_at")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                title: meta
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(fname)
+                    .to_string(),
+                account: meta
+                    .get("account")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("hades")
+                    .to_string(),
+                template: meta
+                    .get("template")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                character: meta
+                    .get("character")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                duration: meta.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0),
+                upload_status: meta
+                    .get("upload_status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("pending")
+                    .to_string(),
+                youtube_video_id: meta
+                    .get("youtube_video_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            });
+        }
+        videos.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        videos
+    }
+
+    pub fn delete_video(&self, filename: &str) -> P9xResult<serde_json::Value> {
+        let safe = Path::new(filename)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| s.ends_with(".mp4"))
+            .ok_or_else(|| P9xError::BadRequest("Nombre de video inválido.".into()))?;
+        let mp4 = self.output_dir.join(safe);
+        if !mp4.exists() {
+            return Err(P9xError::NotFound("Video no encontrado.".into()));
+        }
+        let _ = std::fs::remove_file(&mp4);
+        let _ = std::fs::remove_file(format!("{}.meta.json", mp4.to_string_lossy()));
+        let _ = std::fs::remove_file(format!("{}.thumb.jpg", mp4.to_string_lossy()));
+        self.push_log("info", &format!("Video eliminado: {safe}"));
+        self.emit_state();
+        Ok(serde_json::json!({ "deleted": true, "filename": safe }))
+    }
+
+    pub fn get_oauth_summary(&self) -> Vec<serde_json::Value> {
+        let raw = self.read_oauth_raw();
+        KIDS_SHORTS_CHANNELS
+            .iter()
+            .map(|ch| {
+                let entry = raw.get(ch.id).and_then(|v| v.as_object());
+                let cid = entry
+                    .and_then(|e| e.get("client_id"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let has_secret = entry
+                    .and_then(|e| e.get("client_secret"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_refresh = entry
+                    .and_then(|e| e.get("refresh_token"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.trim().is_empty());
+                let connected = !cid.trim().is_empty() && has_secret && has_refresh;
+                let oauth_expired = entry
+                    .and_then(|e| e.get("oauth_expired"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let has_zd = self
+                    .zendriver_cookies_path(ch.id)
+                    .map(|p| p.exists())
+                    .unwrap_or(false);
+                let mode = if connected && !oauth_expired {
+                    "live_oauth"
+                } else if has_zd {
+                    "zendriver_fallback"
+                } else if oauth_expired {
+                    "oauth_expired"
+                } else {
+                    "simulated"
+                };
+                serde_json::json!({
+                    "id": ch.id,
+                    "channelName": ch.name,
+                    "niche": ch.niche,
+                    "voice": ch.voice,
+                    "accent": ch.accent,
+                    "connected": connected,
+                    "oauthExpired": oauth_expired,
+                    "hasZendriverCookies": has_zd,
+                    "canUpload": (connected && !oauth_expired) || has_zd,
+                    "mode": mode,
+                    "clientIdMasked": mask_secret(cid),
+                    "hasClientSecret": has_secret,
+                    "hasRefreshToken": has_refresh,
+                })
+            })
+            .collect()
+    }
+
+    /// Check if any scheduled slot is due right now (called by background scheduler).
+    pub fn check_due_schedule_slot(&self) -> Option<ScheduleSlot> {
+        let mut g = self.inner.lock().unwrap();
+        if !g.settings.enabled || g.is_producing {
+            return None;
+        }
+        let today = local_date_key();
+        if g.triggered_slots_date != today {
+            g.triggered_slots_date = today;
+            g.triggered_slots_today.clear();
+        }
+        let now = Local::now();
+        let hhmm = format!("{:02}:{:02}", now.hour(), now.minute());
+        for slot in g.settings.schedule.clone() {
+            if !slot.enabled {
+                continue;
+            }
+            let key = format!("{}@{}", slot.time, slot.account);
+            if slot.time == hhmm && !g.triggered_slots_today.contains(&key) {
+                g.triggered_slots_today.insert(key);
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    pub fn get_state_snapshot(&self) -> serde_json::Value {
+        let g = self.inner.lock().unwrap();
+        let videos = self.list_output_videos();
+        serde_json::json!({
+            "available": self.base_dir.exists(),
+            "isProducing": g.is_producing,
+            "currentJob": g.current_job,
+            "lastResult": g.last_result,
+            "settings": g.settings,
+            "googleApp": self.get_google_app_summary(),
+            "channels": self.get_oauth_summary(),
+            "templates": KIDS_SHORTS_TEMPLATES,
+            "videos": videos,
+            "logs": g.logs.iter().rev().take(40).rev().collect::<Vec<_>>(),
+        })
+    }
+
+    pub fn emit_state(&self) {
+        self.bus
+            .emit("kids_shorts_state", self.get_state_snapshot());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_kids_shorts_settings_oauth_and_cookies() {
+        let tmp = std::env::temp_dir().join(format!("p9x_kids_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mut paths = AppPaths::new(&tmp);
+        paths.kids_shorts_base_dir = tmp.join("kids_base");
+        let bridge = KidsShortsBridge::new(&paths, EventBus::default(), None);
+
+        let st = bridge
+            .update_settings(serde_json::json!({ "enabled": false, "maxOutputVideos": 50 }))
+            .unwrap();
+        assert!(!st.enabled);
+        assert_eq!(st.max_output_videos, 50);
+
+        let app = bridge
+            .save_google_app_credentials(None, Some("12345-client.apps.googleusercontent.com"), Some("GOCSPX-secret123"), false)
+            .unwrap();
+        assert_eq!(app["configured"], true);
+
+        let oauth = bridge.start_youtube_oauth("hades", None).unwrap();
+        assert!(oauth["authUrl"].as_str().unwrap().contains("accounts.google.com"));
+
+        let ck = bridge
+            .save_zendriver_cookies("hades", "SID=abc123; SAPISID=xyz789")
+            .unwrap();
+        assert_eq!(ck["count"], 2);
+        bridge.delete_zendriver_cookies("hades").unwrap();
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
