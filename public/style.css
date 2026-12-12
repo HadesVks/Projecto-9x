@@ -6095,3 +6095,15 @@ body:has(.panel-notice-error.is-visible) #statusNotice { opacity: 0; }
 [data-shorts-publishing="ready"] .publishing-offline-shorts,
 [data-reels-publishing="ready"] .publishing-offline-reels { display: none; }
 #fbCancelCampEditBtn[hidden] { display: none; }
+
+.platform-workspaces { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:1rem; margin:1.5rem 0; }
+.platform-workspace { min-height:230px; display:flex; flex-direction:column; align-items:flex-start; gap:.8rem; padding:1.5rem; border:1px solid #344555; border-radius:14px; background:#121d28; color:#f3f7fb; text-align:left; font:inherit; cursor:pointer; }
+.platform-workspace:hover { background:#1b2b39; border-color:#8ed8da; }
+.platform-workspace strong { font-size:1.4rem; }
+.platform-workspace > span:not(.platform-workspace-icon):not(.platform-workspace-cta) { color:#b8c8d6; line-height:1.5; }
+.platform-workspace-icon { display:grid; place-items:center; width:2.8rem; height:2.8rem; border-radius:9px; background:#263849; font-size:1.4rem; font-weight:700; }
+.platform-workspace-youtube .platform-workspace-icon { color:#ff7777; }
+.platform-workspace-facebook .platform-workspace-icon { color:#88b8ff; }
+.platform-workspace-cta { margin-top:auto; color:#a4e7df; font-weight:700; }
+.workspace-global { display:flex; gap:.65rem; flex-wrap:wrap; margin-bottom:1rem; }
+@media (max-width:760px) { .platform-workspaces { grid-template-columns:1fr; } .platform-workspace { min-height:170px; } }

@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=20261211-operaciones">
+  <link rel="stylesheet" href="style.css?v=20261212-espacios">
 </head>
 <body>
   <div id="statusNotice" class="panel-notice" role="status"></div>
@@ -114,48 +114,26 @@
     <!-- HOME HUB: 3-Platform Multi-Platform Monetizer Landing -->
     <section id="view-hub" class="hub-view" aria-label="Elige tu plataforma">
       <header class="workspace-intro">
-        <div>
-          <h2>Panel de operaciones</h2>
-          <p>Elige una tarea. La plataforma se selecciona al configurar la emisión o la publicación.</p>
-        </div>
-        <span class="workspace-revision" aria-label="Versión del panel">Panel · dic. 2026</span>
+        <div><h2>Elige una plataforma</h2><p>Abre el espacio de trabajo para gestionar sus directos, contenido y cuentas.</p></div>
       </header>
-      <div class="operations-grid">
-        <section class="operations-card operations-onair" aria-labelledby="ops-direct">
-          <div class="operations-icon" aria-hidden="true"><svg class="ico"><use href="#ico-radio"/></svg></div>
-          <h3 id="ops-direct">Directos</h3>
-          <p>Inicia, supervisa o detén las emisiones desde un solo lugar.</p>
-          <button type="button" class="btn btn-primary" data-open-platform="system" data-open-tab="streams">Ver todos los directos</button>
-          <div class="operations-links">
-            <button type="button" data-open-platform="tiktok" data-open-tab="streams">TikTok Live</button>
-            <button type="button" data-open-platform="youtube" data-open-tab="streams">YouTube Live</button>
-            <button type="button" data-open-platform="facebook" data-open-tab="streams">Facebook Live</button>
-            <button type="button" data-open-platform="tiktok" data-open-tab="roblox">Roblox</button>
-          </div>
-        </section>
-        <section class="operations-card" aria-labelledby="ops-publish">
-          <div class="operations-icon" aria-hidden="true"><svg class="ico"><use href="#ico-video"/></svg></div>
-          <h3 id="ops-publish">Publicación</h3>
-          <p>Gestiona los canales, la biblioteca y la programación de vídeos.</p>
-          <div class="operations-links">
-            <button type="button" data-open-platform="youtube" data-open-tab="kids-shorts">YouTube Shorts</button>
-            <button type="button" data-open-platform="facebook" data-open-tab="facebook-reels">Facebook Reels</button>
-            <button type="button" data-open-platform="tiktok" data-open-tab="growth-clips">Biblioteca de clips</button>
-            <button type="button" data-open-platform="tiktok" data-open-tab="growth-series">Series y momentos</button>
-          </div>
-        </section>
-        <section class="operations-card" aria-labelledby="ops-settings">
-          <div class="operations-icon" aria-hidden="true"><svg class="ico"><use href="#ico-sliders"/></svg></div>
-          <h3 id="ops-settings">Cuentas y ajustes</h3>
-          <p>Centraliza las credenciales, la red, la programación de directos y las herramientas del estudio.</p>
-          <div class="operations-links">
-            <button type="button" data-open-platform="system" data-open-tab="accounts">Cuentas</button>
-            <button type="button" data-open-platform="system" data-open-tab="vpn">VPN y red</button>
-            <button type="button" data-open-platform="system" data-open-tab="analytics">Horarios y analítica</button>
-            <button type="button" data-open-platform="tiktok" data-open-tab="alerts-core">Alertas</button>
-            <button type="button" data-open-platform="voice" data-open-tab="voice-studio">Estudio de voz</button>
-          </div>
-        </section>
+      <div class="platform-workspaces">
+        <button type="button" class="platform-workspace platform-workspace-tiktok" data-open-platform="tiktok">
+          <span class="platform-workspace-icon">♪</span><strong>TikTok</strong>
+          <span>Directos, Roblox, campañas y herramientas de comunidad.</span><span class="platform-workspace-cta">Abrir TikTok →</span>
+        </button>
+        <button type="button" class="platform-workspace platform-workspace-youtube" data-open-platform="youtube">
+          <span class="platform-workspace-icon">▶</span><strong>YouTube</strong>
+          <span>Shorts, canales, directos y biblioteca de vídeos.</span><span class="platform-workspace-cta">Abrir YouTube →</span>
+        </button>
+        <button type="button" class="platform-workspace platform-workspace-facebook" data-open-platform="facebook">
+          <span class="platform-workspace-icon">f</span><strong>Facebook</strong>
+          <span>Reels, páginas, campañas y directos.</span><span class="platform-workspace-cta">Abrir Facebook →</span>
+        </button>
+      </div>
+      <div class="workspace-global">
+        <button type="button" class="btn btn-secondary" data-open-platform="system" data-open-tab="streams">Todos los directos</button>
+        <button type="button" class="btn btn-secondary" data-open-platform="system" data-open-tab="accounts">Cuentas y ajustes</button>
+        <button type="button" class="btn btn-secondary" data-open-platform="voice" data-open-tab="voice-studio">Estudio de voz</button>
       </div>
       <details class="platform-overview">
         <summary>Ver estado por plataforma</summary>
@@ -4276,13 +4254,13 @@
   <script defer src="growth_ui.js?v=20261205v2"></script>
   <script defer src="pro_ui.js?v=20261119v6"></script>
   <script defer src="roblox_ui.js?v=20261208v4"></script>
-  <script defer src="kids_shorts_ui.js?v=20261211-operaciones"></script>
-  <script defer src="facebook_ui.js?v=20261211-operaciones"></script>
+  <script defer src="kids_shorts_ui.js?v=20261212-espacios"></script>
+  <script defer src="facebook_ui.js?v=20261212-espacios"></script>
   <script defer src="safety_ui.js?v=20261205v1"></script>
   <script defer src="warmup_ui.js?v=20261206v1"></script>
   <script defer src="voice_studio_ui.js?v=20261205v1"></script>
   <script defer src="vtuber_ui.js?v=20261206v1"></script>
-  <script defer src="hub_ui.js?v=20261211-operaciones"></script>
-  <script defer src="app.js?v=20261211-operaciones"></script>
+  <script defer src="hub_ui.js?v=20261212-espacios"></script>
+  <script defer src="app.js?v=20261212-espacios"></script>
 </body>
 </html>
