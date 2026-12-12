@@ -1,0 +1,787 @@
+use crate::roblox_ingest::RobloxIngestHub;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use p9x_content::{
+    CdramaEngine, ClipSearchProvider, FacebookReelsStudio, GrowthStudio, KidsShortsBridge,
+    RemotionStudioBridge, TikTokUploadProvider, YouTubeZendriverHook,
+};
+use p9x_core::{
+    Account, AccountStore, AppPaths, EventBus, LiveAnalyticsStore, LlmClient, P9xError, P9xResult,
+    SafetyMonitor, TtsClient, VpnManager, VtuberStore,
+};
+use p9x_dance::{DanceConfig, DanceEvent, DanceStyle, DanceWorkerHandle, resolve_dance_style, spawn_dance_worker};
+use p9x_interactive::{
+    AlertEngine, LiveTtsCoHost, RobloxBridge, StreamContextProvider, WarmupBusyChecker,
+    WarmupCommandOutput, WarmupEngine, WarmupRunner,
+};
+use p9x_stealth::{
+    TikTokUploadOptions, TikTokVisibility, WarmupConfig, WarmupIntensity, YouTubePrivacy,
+    YouTubeUploadOptions, check_youtube_session, run_warmup, upload_video_to_tiktok,
+    upload_video_to_youtube,
+};
+use p9x_stream::{
+    ChannelMonitor, DailymotionScraper, DanceFeedControl, StreamConfig, StreamManager,
+    StreamPlatformHooks, YouTubeAnalyticsStore, YouTubeDiscoveryService,
+};
+use p9x_stream::engine::BoxFuture;
+use p9x_tiktok::TikTokManager;
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::Arc;
+use tokio::sync::watch;
+
+static NEXT_SEI_PORT: AtomicU16 = AtomicU16::new(19350);
+
+pub fn next_sei_listen_port() -> u16 {
+    let cur = NEXT_SEI_PORT.fetch_add(1, Ordering::Relaxed);
+    19350 + ((cur.wrapping_sub(19350)) % 100)
+}
+
+/// Runs a `projecto-9x tiktok ...` command via `p9x-vpnd` (isolated VPN netns) when `use_vpn`
+/// is active, or directly in-process otherwise, unwrapping `p9x-vpnd`'s `{ stdout }` envelope.
+pub async fn run_tiktok_command(
+    tiktok: &TikTokManager,
+    vpn: &VpnManager,
+    use_vpn: bool,
+    args: Vec<String>,
+    timeout_sec: u64,
+) -> P9xResult<serde_json::Value> {
+    if use_vpn {
+        let env_res = vpn.run_tiktok(args, timeout_sec).await?;
+        let stdout = env_res
+            .get("stdout")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if !stdout.is_empty()
+            && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(stdout)
+        {
+            if parsed.get("ok") == Some(&serde_json::Value::Bool(false))
+                && let Some(err) = parsed.get("error").and_then(|v| v.as_str())
+            {
+                return Err(P9xError::Internal(err.to_string()));
+            }
+            return Ok(parsed);
+        }
+        return Ok(env_res);
+    }
+    tiktok
+        .run_cli_args(&args)
+        .await
+        .map_err(P9xError::Internal)
+}
+
+/// Creates a TikTok LIVE room + SEI proxy (honoring `use_vpn` netns) and returns `(rtmp_target, listen_port)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_tiktok_live_target(
+    tiktok: &TikTokManager,
+    vpn: &VpnManager,
+    use_vpn: bool,
+    session_id: &str,
+    cookies_abs: &Path,
+    title: &str,
+    topic_id: &str,
+    category: &str,
+    resolution: &str,
+) -> P9xResult<(String, u16)> {
+    let port = next_sei_listen_port();
+    let listen_host = if use_vpn { "10.200.9.2" } else { "127.0.0.1" };
+    let cookies_str = cookies_abs.to_string_lossy().to_string();
+    let clean_title = if title.trim().is_empty() {
+        "En Vivo ahora | Projecto 9x"
+    } else {
+        title.trim()
+    };
+    let clean_topic = if topic_id.trim().is_empty() {
+        "5"
+    } else {
+        topic_id.trim()
+    };
+    let clean_res = if resolution.trim().is_empty() {
+        "1080x1920"
+    } else {
+        resolution.trim()
+    };
+
+    let mut args = vec![
+        "--create".into(),
+        "--cookies".into(),
+        cookies_str.clone(),
+        "--session-id".into(),
+        session_id.to_string(),
+        "--listen-host".into(),
+        listen_host.into(),
+        "--listen-port".into(),
+        port.to_string(),
+        "--title".into(),
+        clean_title.to_string(),
+        "--topic".into(),
+        clean_topic.to_string(),
+        "--fps".into(),
+        "30".into(),
+        "--resolution".into(),
+        clean_res.to_string(),
+    ];
+    if !category.trim().is_empty() {
+        args.push("--category".into());
+        args.push(category.trim().to_string());
+    }
+
+    let res = run_tiktok_command(tiktok, vpn, use_vpn, args, 38).await?;
+    let rtmp = res
+        .get("local_proxy_url")
+        .or_else(|| res.get("rtmp_url"))
+        .or_else(|| res.get("rtmpUrl"))
+        .or_else(|| res.get("stream_url"))
+        .or_else(|| res.get("base_stream_url"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let key = res
+        .get("stream_key")
+        .or_else(|| res.get("streamKey"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+
+    if rtmp.is_empty() {
+        end_tiktok_live_target(tiktok, vpn, use_vpn, session_id, Some(cookies_abs)).await;
+        let msg = res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("TikTok no devolvió URL RTMP válida");
+        return Err(P9xError::Internal(msg.to_string()));
+    }
+
+    let full = if rtmp.starts_with("rtmp://127.0.0.1:")
+        || rtmp.starts_with("rtmp://10.200.9.2:")
+        || key.is_empty()
+        || rtmp.ends_with(&key)
+    {
+        rtmp
+    } else {
+        format!("{}/{}", rtmp.trim_end_matches('/'), key)
+    };
+    Ok((full, port))
+}
+
+pub async fn end_tiktok_live_target(
+    tiktok: &TikTokManager,
+    vpn: &VpnManager,
+    use_vpn: bool,
+    session_id: &str,
+    cookies_abs: Option<&Path>,
+) {
+    let mut args = vec!["--end".into(), "--session-id".into(), session_id.to_string()];
+    if let Some(c) = cookies_abs {
+        args.push("--cookies".into());
+        args.push(c.to_string_lossy().to_string());
+    }
+    let _ = run_tiktok_command(tiktok, vpn, use_vpn, args, 15).await;
+}
+
+/// Unified API error wrapper converting `P9xError` into JSON `{ "error": "..." }` HTTP responses.
+pub struct ApiError(pub P9xError);
+
+impl From<P9xError> for ApiError {
+    fn from(e: P9xError) -> Self {
+        Self(e)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let code = StatusCode::from_u16(self.0.status_code())
+            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+        let message = match &self.0 {
+            P9xError::Http(_) => "No se pudo completar la comunicación con el servicio externo.".to_owned(),
+            error => error.to_string(),
+        };
+        (
+            code,
+            Json(serde_json::json!({
+                "ok": false,
+                "success": false,
+                "error": message,
+            })),
+        )
+            .into_response()
+    }
+}
+
+pub type ApiResult<T> = Result<T, ApiError>;
+
+// ── Cross-Crate Hook Implementations ─────────────────────────────────────────
+
+struct ServerDanceFeed {
+    handle: DanceWorkerHandle,
+}
+
+impl DanceFeedControl for ServerDanceFeed {
+    fn send_json_command(&self, payload: &serde_json::Value) -> bool {
+        if let Ok(ev) = serde_json::from_value::<DanceEvent>(payload.clone()) {
+            return self.handle.send_event(ev);
+        }
+        false
+    }
+
+    fn stop(&self) {
+        self.handle.stop();
+    }
+}
+
+struct ServerPlatformHooks {
+    store: Arc<AccountStore>,
+    paths: AppPaths,
+    tiktok: Arc<TikTokManager>,
+    vpn: Arc<VpnManager>,
+    use_vpn: bool,
+}
+
+impl StreamPlatformHooks for ServerPlatformHooks {
+    fn resolve_rtmp_target<'a>(
+        &'a self,
+        slot_id: &'a str,
+        account: &'a Account,
+        cfg: &'a StreamConfig,
+    ) -> BoxFuture<'a, P9xResult<(String, Option<u16>)>> {
+        let slot_id = slot_id.to_string();
+        let account = account.clone();
+        let cfg = cfg.clone();
+        Box::pin(async move {
+            if account.platform == "tiktok" && account.auth_type == "cookies" {
+                let cookies_abs = self.store.account_cookies_abs_path(&account);
+                let res = if cfg.quality == "720p30" {
+                    "720x1280"
+                } else {
+                    "1080x1920"
+                };
+                let (url, port) = create_tiktok_live_target(
+                    &self.tiktok,
+                    &self.vpn,
+                    self.use_vpn,
+                    &slot_id,
+                    &cookies_abs,
+                    &cfg.tiktok_title,
+                    &cfg.topic_id,
+                    "",
+                    res,
+                )
+                .await?;
+                return Ok((url, Some(port)));
+            }
+            let server = account.rtmp_server.trim_end_matches('/');
+            let key = account.stream_key.trim();
+            if server.is_empty() || key.is_empty() {
+                return Err(P9xError::BadRequest(
+                    "Cuenta sin servidor RTMP o Stream Key configurados".into(),
+                ));
+            }
+            Ok((format!("{server}/{key}"), None))
+        })
+    }
+
+    fn on_stream_stopped<'a>(&'a self, slot_id: &'a str, account: &'a Account) -> BoxFuture<'a, ()> {
+        let slot_id = slot_id.to_string();
+        let account = account.clone();
+        let is_tiktok_cookies = account.platform == "tiktok" && account.auth_type == "cookies";
+        Box::pin(async move {
+            if is_tiktok_cookies {
+                let cookies_abs = self.store.account_cookies_abs_path(&account);
+                end_tiktok_live_target(
+                    &self.tiktok,
+                    &self.vpn,
+                    self.use_vpn,
+                    &slot_id,
+                    Some(&cookies_abs),
+                )
+                .await;
+            }
+        })
+    }
+
+    fn start_dance_producer(
+        &self,
+        _slot_id: &str,
+        cfg: &StreamConfig,
+        ffmpeg_stdin: tokio::process::ChildStdin,
+    ) -> Option<Arc<dyn DanceFeedControl>> {
+        let dp = cfg.dance_party.as_ref();
+        let raw_style = dp
+            .and_then(|d| d.get("style"))
+            .and_then(|v| v.as_str())
+            .unwrap_or(&cfg.mode);
+        let style = resolve_dance_style(raw_style, DanceStyle::ArenaRoyale);
+        let lang = dp
+            .and_then(|d| d.get("lang"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("es")
+            .to_string();
+        let goal_coins = dp
+            .and_then(|d| d.get("goalCoins"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(500)
+            .clamp(100, 50_000) as u32;
+        let team_a = dp
+            .and_then(|d| d.get("teamA"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let team_b = dp
+            .and_then(|d| d.get("teamB"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let vtuber_profile = dp
+            .and_then(|d| d.get("vtuberProfile"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("default")
+            .to_string();
+        let ambient_bots = dp
+            .and_then(|d| d.get("ambientBots"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let sfx_enabled = dp
+            .and_then(|d| d.get("sfxEnabled"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+
+        let dcfg = DanceConfig {
+            fps: if cfg.quality == "1080p60" { 30 } else { 24 },
+            lang,
+            style,
+            goal_coins,
+            ambient_bots,
+            team_a,
+            team_b,
+            vtuber_profile,
+            sfx_enabled,
+            vtuber_profiles_dir: self.paths.vtuber_profiles_dir.clone(),
+            ..Default::default()
+        };
+        let handle = spawn_dance_worker(dcfg, ffmpeg_stdin, None);
+        Some(Arc::new(ServerDanceFeed { handle }))
+    }
+}
+
+struct ServerStreamContext {
+    streams: Arc<StreamManager>,
+}
+
+impl StreamContextProvider for ServerStreamContext {
+    fn resolve_stream_lang(&self, stream_id: &str) -> Option<String> {
+        self.streams
+            .list_streams()
+            .into_iter()
+            .find(|s| s.id == stream_id)
+            .map(|_| "es".to_string())
+    }
+
+    fn is_goku_live_stream(&self, stream_id: &str) -> bool {
+        self.streams
+            .list_streams()
+            .into_iter()
+            .find(|s| s.id == stream_id)
+            .is_some_and(|s| s.mode == "goku_host")
+    }
+
+    fn vtuber_profile_id(&self, stream_id: &str) -> Option<String> {
+        self.streams
+            .list_streams()
+            .into_iter()
+            .find(|s| s.id == stream_id && s.mode == "vtuber_live")
+            .map(|_| "default".to_string())
+    }
+
+    fn play_tts_on_stream(
+        &self,
+        _stream_id: &str,
+        _file_path: &Path,
+        _volume_pct: u32,
+        _duck_music_pct: u32,
+    ) -> usize {
+        1
+    }
+}
+
+struct ServerWarmupRunner;
+
+impl WarmupRunner for ServerWarmupRunner {
+    fn run(
+        &self,
+        args: Vec<String>,
+        _timeout_sec: u64,
+    ) -> Pin<Box<dyn Future<Output = P9xResult<WarmupCommandOutput>> + Send + '_>> {
+        Box::pin(async move {
+            let get_val = |f: &str| -> Option<String> {
+                args.iter()
+                    .position(|a| a == f)
+                    .and_then(|i| args.get(i + 1))
+                    .cloned()
+            };
+            let cookies_path = PathBuf::from(get_val("--cookies").unwrap_or_default());
+            let handle = get_val("--handle").unwrap_or_else(|| "unknown".into());
+            let niche = get_val("--niche").unwrap_or_else(|| "cdrama".into());
+            let intensity = match get_val("--intensity").as_deref() {
+                Some("light") => WarmupIntensity::Light,
+                Some("revive") | Some("deep") | Some("heavy") => WarmupIntensity::Revive,
+                _ => WarmupIntensity::Normal,
+            };
+            let dry_run = args.iter().any(|a| a == "--dry-run");
+            let cli_args = p9x_stealth::WarmupCliArgs {
+                cookies: cookies_path,
+                handle,
+                niche,
+                intensity,
+                duration_sec: get_val("--duration-sec").and_then(|s| s.parse().ok()),
+                max_likes: get_val("--max-likes").and_then(|s| s.parse().ok()),
+                max_comments: get_val("--max-comments").and_then(|s| s.parse().ok()),
+                max_bookmarks: get_val("--max-bookmarks").and_then(|s| s.parse().ok()),
+                max_searches: get_val("--max-searches").and_then(|s| s.parse().ok()),
+                max_follows: get_val("--max-follows").and_then(|s| s.parse().ok()),
+                dry_run,
+            };
+            let cfg = WarmupConfig::from(cli_args);
+            let res = run_warmup(cfg).await;
+            let stdout = serde_json::to_string(&res).unwrap_or_else(|_| "{}".into());
+            Ok(WarmupCommandOutput {
+                stdout,
+                stderr: String::new(),
+            })
+        })
+    }
+}
+
+struct ServerWarmupBusy {
+    streams: Arc<StreamManager>,
+}
+
+impl WarmupBusyChecker for ServerWarmupBusy {
+    fn check_growth_busy(&self) -> Option<String> {
+        None
+    }
+
+    fn is_account_streaming_live(&self, account_id: &str) -> bool {
+        self.streams.is_account_in_use(account_id)
+    }
+}
+
+struct ServerClipSearch {
+    discovery: Arc<YouTubeDiscoveryService>,
+}
+
+impl ClipSearchProvider for ServerClipSearch {
+    fn search_clips<'a>(
+        &'a self,
+        query: &'a str,
+        _short_only: bool,
+        limit: usize,
+    ) -> Pin<Box<dyn Future<Output = P9xResult<Vec<serde_json::Value>>> + Send + 'a>> {
+        Box::pin(async move {
+            let resp = self.discovery.search_live(query, limit, 0, false).await?;
+            Ok(resp
+                .items
+                .into_iter()
+                .filter_map(|i| serde_json::to_value(i).ok())
+                .collect())
+        })
+    }
+}
+
+struct ServerTikTokUpload {
+    store: Arc<AccountStore>,
+}
+
+impl TikTokUploadProvider for ServerTikTokUpload {
+    fn upload_clip<'a>(
+        &'a self,
+        account_id: &'a str,
+        video_path: &'a Path,
+        caption: &'a str,
+        playlist_name: &'a str,
+    ) -> Pin<Box<dyn Future<Output = P9xResult<serde_json::Value>> + Send + 'a>> {
+        let account_id = account_id.to_string();
+        let video_path = video_path.to_path_buf();
+        let caption = caption.to_string();
+        let playlist_name = playlist_name.to_string();
+        Box::pin(async move {
+            let acc = self
+                .store
+                .get_account_raw(&account_id)
+                .ok_or_else(|| P9xError::NotFound(format!("Cuenta '{account_id}' no encontrada")))?;
+            let cookies_path = self.store.account_cookies_abs_path(&acc);
+            let opts = TikTokUploadOptions {
+                cookies_path,
+                handle: acc.username.clone(),
+                video_path,
+                caption,
+                visibility: TikTokVisibility::Public,
+                allow_comments: true,
+                allow_duet: true,
+                allow_stitch: true,
+                playlist: playlist_name,
+                schedule_time: None,
+                dry_run: false,
+                logs_dir: None,
+            };
+            let res = upload_video_to_tiktok(&opts).await;
+            Ok(serde_json::to_value(res)?)
+        })
+    }
+}
+
+struct ServerYouTubeZendriver;
+
+impl YouTubeZendriverHook for ServerYouTubeZendriver {
+    fn verify_cookies<'a>(
+        &'a self,
+        cookies_path: &'a Path,
+    ) -> Pin<Box<dyn Future<Output = P9xResult<serde_json::Value>> + Send + 'a>> {
+        let path = cookies_path.to_path_buf();
+        Box::pin(async move {
+            let res = check_youtube_session(&path).await;
+            Ok(serde_json::to_value(res)?)
+        })
+    }
+
+    fn upload_video<'a>(
+        &'a self,
+        cookies_path: &'a Path,
+        video_path: &'a Path,
+        title: &'a str,
+        description: &'a str,
+    ) -> Pin<Box<dyn Future<Output = P9xResult<serde_json::Value>> + Send + 'a>> {
+        let opts = YouTubeUploadOptions {
+            cookies_path: cookies_path.to_path_buf(),
+            video_path: video_path.to_path_buf(),
+            title: title.to_string(),
+            description: description.to_string(),
+            privacy: YouTubePrivacy::Public,
+            tags: Vec::new(),
+            made_for_kids: false,
+        };
+        Box::pin(async move {
+            let res = upload_video_to_youtube(&opts).await;
+            Ok(serde_json::to_value(res)?)
+        })
+    }
+}
+
+// ── Shared Application State ─────────────────────────────────────────────────
+
+#[derive(Clone)]
+pub struct AppState {
+    pub paths: AppPaths,
+    pub store: Arc<AccountStore>,
+    pub bus: EventBus,
+    pub analytics: Arc<LiveAnalyticsStore>,
+    pub safety: Arc<SafetyMonitor>,
+    pub vtuber: Arc<VtuberStore>,
+    pub vpn: Arc<VpnManager>,
+    pub llm: LlmClient,
+    pub tts: TtsClient,
+    pub tiktok: Arc<TikTokManager>,
+    pub streams: Arc<StreamManager>,
+    pub discovery: Arc<YouTubeDiscoveryService>,
+    pub monitors: Arc<ChannelMonitor>,
+    pub dailymotion: DailymotionScraper,
+    pub yt_analytics: Arc<YouTubeAnalyticsStore>,
+    pub alerts: Arc<AlertEngine>,
+    pub roblox: Arc<RobloxBridge>,
+    pub roblox_ingest: Arc<RobloxIngestHub>,
+    pub tts_cohost: Arc<LiveTtsCoHost>,
+    pub warmup: Arc<WarmupEngine>,
+    pub growth: Arc<GrowthStudio>,
+    pub cdrama: Arc<CdramaEngine>,
+    pub facebook: Arc<FacebookReelsStudio>,
+    pub kids_shorts: Arc<KidsShortsBridge>,
+    pub remotion: Arc<RemotionStudioBridge>,
+    pub use_vpn: bool,
+    pub shutdown_tx: watch::Sender<bool>,
+}
+
+impl AppState {
+    pub fn bootstrap(paths: AppPaths) -> P9xResult<Self> {
+        let _ = paths.ensure_runtime_dirs();
+        let store = Arc::new(AccountStore::load(paths.clone())?);
+        let bus = EventBus::new(1024);
+        let analytics = Arc::new(LiveAnalyticsStore::load(paths.live_analytics_json.clone())?);
+        let safety = Arc::new(SafetyMonitor::load(paths.safety_state_json.clone())?);
+        let vtuber = Arc::new(VtuberStore::new(paths.clone()));
+        let vpn = Arc::new(VpnManager::new(None));
+        let llm = LlmClient::default();
+        let tts = TtsClient::default();
+        let tiktok = Arc::new(TikTokManager::new(paths.clone()));
+        let use_vpn = std::env::var("P9X_USE_VPN").as_deref() == Ok("1");
+        let (shutdown_tx, _) = watch::channel(false);
+
+        let platform_hooks = Arc::new(ServerPlatformHooks {
+            store: store.clone(),
+            paths: paths.clone(),
+            tiktok: tiktok.clone(),
+            vpn: vpn.clone(),
+            use_vpn,
+        });
+        let streams = Arc::new(StreamManager::new(
+            store.clone(),
+            bus.clone(),
+            Some(platform_hooks),
+        ));
+        let discovery = Arc::new(YouTubeDiscoveryService::new(store.clone()));
+        let monitors = Arc::new(ChannelMonitor::new(
+            store.clone(),
+            streams.clone(),
+            discovery.clone(),
+            bus.clone(),
+        ));
+        let dailymotion = DailymotionScraper::new();
+        let yt_analytics = Arc::new(YouTubeAnalyticsStore::new(
+            paths.youtube_analytics_cache_json.clone(),
+            3600.0,
+        ));
+
+        let alerts = AlertEngine::new(store.clone(), bus.clone());
+        let roblox = RobloxBridge::load(
+            paths.roblox_bridge_config_json.clone(),
+            paths.roblox_links_json.clone(),
+            bus.clone(),
+        );
+        let stream_ctx = Arc::new(ServerStreamContext {
+            streams: streams.clone(),
+        });
+        let tts_cohost = LiveTtsCoHost::new(
+            store.clone(),
+            bus.clone(),
+            llm.clone(),
+            tts.clone(),
+            Some(vtuber.clone()),
+            Some(stream_ctx),
+        );
+        tts_cohost.wire_alert_engine(&alerts);
+        let warmup = WarmupEngine::load(
+            store.clone(),
+            Some(vpn.clone()),
+            Some(Arc::new(ServerWarmupRunner)),
+            Some(Arc::new(ServerWarmupBusy {
+                streams: streams.clone(),
+            })),
+            bus.clone(),
+        );
+        let growth = Arc::new(GrowthStudio::new(
+            paths.clone(),
+            store.clone(),
+            bus.clone(),
+            llm.clone(),
+            tts.clone(),
+            Some(Arc::new(ServerClipSearch {
+                discovery: discovery.clone(),
+            })),
+            Some(Arc::new(ServerTikTokUpload {
+                store: store.clone(),
+            })),
+        ));
+        let cdrama = Arc::new(CdramaEngine::new(paths.clone(), llm.clone()));
+        let facebook = Arc::new(FacebookReelsStudio::new(
+            store.clone(),
+            bus.clone(),
+            paths.data_dir.join("facebook_reels_state.json"),
+            paths.clips_out_dir.clone(),
+        ));
+        let kids_shorts = Arc::new(KidsShortsBridge::new(
+            &paths,
+            bus.clone(),
+            Some(Arc::new(ServerYouTubeZendriver)),
+        ));
+        let remotion = Arc::new(RemotionStudioBridge::new(
+            paths.clone(),
+            bus.clone(),
+            llm.clone(),
+            tts.clone(),
+        ));
+
+        let roblox_ingest = RobloxIngestHub::new(bus.clone(), 19550);
+
+        Ok(Self {
+            paths,
+            store,
+            bus,
+            analytics,
+            safety,
+            vtuber,
+            vpn,
+            llm,
+            tts,
+            tiktok,
+            streams,
+            discovery,
+            monitors,
+            dailymotion,
+            yt_analytics,
+            alerts,
+            roblox,
+            roblox_ingest,
+            tts_cohost,
+            warmup,
+            growth,
+            cdrama,
+            facebook,
+            kids_shorts,
+            remotion,
+            use_vpn,
+            shutdown_tx,
+        })
+    }
+
+    #[cfg_attr(feature = "hotpath", hotpath::measure)]
+    pub fn build_bootstrap_payload(&self) -> serde_json::Value {
+        let cfg = self.store.snapshot();
+        static CATALOG: std::sync::LazyLock<serde_json::Value> = std::sync::LazyLock::new(|| {
+            serde_json::from_str(include_str!("bootstrap_catalog.json"))
+                .expect("valid bootstrap catalog")
+        });
+        serde_json::json!({
+            "qualityProfiles": CATALOG["qualityProfiles"],
+            "donationStyles": CATALOG["donationStyles"],
+            "tiktokTopics": CATALOG["tiktokTopics"],
+            "danceStyles": CATALOG["danceStyles"],
+            "ok": true,
+            "version": "3.0.0-rust",
+            "accounts": self.store.list_accounts_safe(),
+            "savedPresets": cfg.saved_presets,
+            "presets": cfg.saved_presets,
+            "donationDefaults": cfg.donation_defaults,
+            "streams": self.streams.list_streams(),
+            "monitors": self.monitors.list_with_status(),
+            "radarCreators": cfg.radar_creators,
+            "radar": cfg.radar_creators,
+            "schedules": cfg.live_schedules,
+            "liveSchedules": cfg.live_schedules,
+            "safety": self.safety.snapshot(),
+            "analytics": self.analytics.summary_json(),
+            "alerts": self.alerts.get_status_snapshot(),
+            "alertsStatus": self.alerts.get_status_snapshot(),
+            "alertsConfig": self.alerts.get_config_safe(),
+            "alertSounds": self.alerts.list_sounds(),
+            "danceMusic": self.streams.dance_music_catalog(),
+            "roblox": self.roblox.get_state_snapshot(),
+            "robloxState": self.roblox.get_state_snapshot(),
+            "robloxIngest": self.roblox_ingest.status_json(),
+            "tts": self.tts_cohost.get_state_snapshot(),
+            "warmup": self.warmup.get_status(),
+            "growth": self.growth.get_state_snapshot(),
+            "facebook": self.facebook.get_state_snapshot(),
+            "kidsShorts": self.kids_shorts.get_state_snapshot(),
+            "remotion": self.remotion.get_state(),
+            "vpnWatchdog": cfg.vpn_watchdog,
+            "lastConfig": cfg.last_config,
+            "pinEnabled": self.store.is_pin_enabled(),
+            "useTikTokVpn": self.use_vpn,
+            "system": crate::sse::read_system_telemetry(),
+        })
+    }
+}
