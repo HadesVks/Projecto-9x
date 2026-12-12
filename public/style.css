@@ -6107,3 +6107,19 @@ body:has(.panel-notice-error.is-visible) #statusNotice { opacity: 0; }
 .platform-workspace-cta { margin-top:auto; color:#a4e7df; font-weight:700; }
 .workspace-global { display:flex; gap:.65rem; flex-wrap:wrap; margin-bottom:1rem; }
 @media (max-width:760px) { .platform-workspaces { grid-template-columns:1fr; } .platform-workspace { min-height:170px; } }
+
+.dashboard-heading {display:flex;justify-content:space-between;align-items:end;gap:1.5rem;margin:2.7rem 0 1.6rem}
+.dashboard-kicker {font:600 .72rem "JetBrains Mono",monospace;letter-spacing:.15em;color:#80c7bc}
+.dashboard-heading h2 {font-size:clamp(2rem,4vw,3.35rem);letter-spacing:-.045em;line-height:1.05;margin:.6rem 0}
+.dashboard-heading p,.dashboard-utilities p {color:#a9b8c7;line-height:1.55;margin:0}
+.dashboard-all-live,.dashboard-utility-links button {display:flex;align-items:center;gap:.6rem;border:1px solid #344553;border-radius:8px;background:#121d27;color:#eaf2f5;padding:.75rem 1rem;min-height:44px;font:inherit;cursor:pointer}
+.studio-tiles {display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1rem}
+.studio-tile {position:relative;overflow:hidden;min-height:270px;border:1px solid #34434d;border-radius:12px;background:#151e26;color:#f5f7f8;text-align:left;padding:1.4rem;cursor:pointer;font:inherit;display:flex;flex-direction:column;justify-content:space-between;transition:border-color .2s,transform .2s}
+.studio-tile:hover {border-color:#8ad7c2;transform:translateY(-2px)}
+.studio-tile-mark {font:700 .72rem "JetBrains Mono",monospace;letter-spacing:.06em;color:#b9c7d2;border:1px solid #40505a;border-radius:6px;padding:.4rem .6rem}
+.studio-tt {border-top:3px solid #7bd8cd}.studio-yt {border-top:3px solid #fa8585}.studio-fb {border-top:3px solid #8aaff6}
+.studio-tile-content {display:grid;gap:.5rem}.studio-tile-content strong {font-size:1.8rem;letter-spacing:-.03em}.studio-tile-content > span:not(.studio-tile-action) {color:#b6c3cd}.studio-tile-action {color:#b6eadb;font-weight:700;margin-top:1rem}
+.dashboard-utilities {display:flex;justify-content:space-between;align-items:center;gap:1.5rem;border-top:1px solid #303e48;margin-top:2rem;padding:1.5rem 0}
+.dashboard-utilities h3 {margin:0 0 .3rem;font-size:1.1rem}.dashboard-utility-links {display:flex;flex-wrap:wrap;gap:.5rem}
+@media(max-width:760px){.dashboard-heading,.dashboard-utilities {align-items:stretch;flex-direction:column}.studio-tiles{grid-template-columns:1fr}.studio-tile{min-height:190px}.dashboard-utility-links button{flex:1 1 42%}}
+@media(prefers-reduced-motion:reduce){.studio-tile{transition:none}}

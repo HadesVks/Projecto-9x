@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=20261212-espacios">
+  <link rel="stylesheet" href="style.css?v=20261212-estudio">
 </head>
 <body>
   <div id="statusNotice" class="panel-notice" role="status"></div>
@@ -113,28 +113,18 @@
 
     <!-- HOME HUB: 3-Platform Multi-Platform Monetizer Landing -->
     <section id="view-hub" class="hub-view" aria-label="Elige tu plataforma">
-      <header class="workspace-intro">
-        <div><h2>Elige una plataforma</h2><p>Abre el espacio de trabajo para gestionar sus directos, contenido y cuentas.</p></div>
-      </header>
-      <div class="platform-workspaces">
-        <button type="button" class="platform-workspace platform-workspace-tiktok" data-open-platform="tiktok">
-          <span class="platform-workspace-icon">♪</span><strong>TikTok</strong>
-          <span>Directos, Roblox, campañas y herramientas de comunidad.</span><span class="platform-workspace-cta">Abrir TikTok →</span>
-        </button>
-        <button type="button" class="platform-workspace platform-workspace-youtube" data-open-platform="youtube">
-          <span class="platform-workspace-icon">▶</span><strong>YouTube</strong>
-          <span>Shorts, canales, directos y biblioteca de vídeos.</span><span class="platform-workspace-cta">Abrir YouTube →</span>
-        </button>
-        <button type="button" class="platform-workspace platform-workspace-facebook" data-open-platform="facebook">
-          <span class="platform-workspace-icon">f</span><strong>Facebook</strong>
-          <span>Reels, páginas, campañas y directos.</span><span class="platform-workspace-cta">Abrir Facebook →</span>
-        </button>
+      <div class="dashboard-heading"><div><span class="dashboard-kicker">CENTRO DE CONTROL</span><h2>Tu estudio, organizado.</h2><p>Elige una plataforma para administrar tus directos y contenido.</p></div><button type="button" class="dashboard-all-live" data-open-platform="system" data-open-tab="streams"><svg class="ico" aria-hidden="true"><use href="#ico-radio"/></svg> Ver directos</button></div>
+      <div class="studio-tiles">
+        <button type="button" class="studio-tile studio-tt" data-open-platform="tiktok"><span class="studio-tile-mark">TikTok</span><span class="studio-tile-content"><strong>TikTok</strong><span>Directos, Roblox y comunidad</span><span class="studio-tile-action">Abrir estudio <span aria-hidden="true">↗</span></span></span></button>
+        <button type="button" class="studio-tile studio-yt" data-open-platform="youtube"><span class="studio-tile-mark">YouTube</span><span class="studio-tile-content"><strong>YouTube</strong><span>Shorts, canales y transmisiones</span><span class="studio-tile-action">Abrir estudio <span aria-hidden="true">↗</span></span></span></button>
+        <button type="button" class="studio-tile studio-fb" data-open-platform="facebook"><span class="studio-tile-mark">Facebook</span><span class="studio-tile-content"><strong>Facebook</strong><span>Reels, páginas y campañas</span><span class="studio-tile-action">Abrir estudio <span aria-hidden="true">↗</span></span></span></button>
       </div>
-      <div class="workspace-global">
-        <button type="button" class="btn btn-secondary" data-open-platform="system" data-open-tab="streams">Todos los directos</button>
-        <button type="button" class="btn btn-secondary" data-open-platform="system" data-open-tab="accounts">Cuentas y ajustes</button>
-        <button type="button" class="btn btn-secondary" data-open-platform="voice" data-open-tab="voice-studio">Estudio de voz</button>
-      </div>
+      <section class="dashboard-utilities" aria-label="Herramientas compartidas"><div><h3>Herramientas compartidas</h3><p>Configuración y recursos disponibles para tus plataformas.</p></div><div class="dashboard-utility-links">
+        <button type="button" data-open-platform="system" data-open-tab="accounts"><svg class="ico" aria-hidden="true"><use href="#ico-users"/></svg> Cuentas</button>
+        <button type="button" data-open-platform="system" data-open-tab="vpn"><svg class="ico" aria-hidden="true"><use href="#ico-shield"/></svg> VPN y red</button>
+        <button type="button" data-open-platform="system" data-open-tab="analytics"><svg class="ico" aria-hidden="true"><use href="#ico-calendar"/></svg> Horarios</button>
+        <button type="button" data-open-platform="voice" data-open-tab="voice-studio"><svg class="ico" aria-hidden="true"><use href="#ico-mic"/></svg> Estudio de voz</button>
+      </div></section>
       <details class="platform-overview">
         <summary>Ver estado por plataforma</summary>
       <!-- 3 Hero Platform Cards (Main focus immediately at top) -->
@@ -4254,13 +4244,13 @@
   <script defer src="growth_ui.js?v=20261205v2"></script>
   <script defer src="pro_ui.js?v=20261119v6"></script>
   <script defer src="roblox_ui.js?v=20261208v4"></script>
-  <script defer src="kids_shorts_ui.js?v=20261212-espacios"></script>
-  <script defer src="facebook_ui.js?v=20261212-espacios"></script>
+  <script defer src="kids_shorts_ui.js?v=20261212-estudio"></script>
+  <script defer src="facebook_ui.js?v=20261212-estudio"></script>
   <script defer src="safety_ui.js?v=20261205v1"></script>
   <script defer src="warmup_ui.js?v=20261206v1"></script>
   <script defer src="voice_studio_ui.js?v=20261205v1"></script>
   <script defer src="vtuber_ui.js?v=20261206v1"></script>
-  <script defer src="hub_ui.js?v=20261212-espacios"></script>
-  <script defer src="app.js?v=20261212-espacios"></script>
+  <script defer src="hub_ui.js?v=20261212-estudio"></script>
+  <script defer src="app.js?v=20261212-estudio"></script>
 </body>
 </html>
