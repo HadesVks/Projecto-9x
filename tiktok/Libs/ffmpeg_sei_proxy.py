@@ -206,14 +206,19 @@ class LocalSeiSigner:
         with self._sign_lock:
             sign_failure_ms = self._sign_failure_ms
         if sign_result is not None and sign_failure_ms:
-            raise RuntimeError(
-                "Frame-sign API unavailable; refusing to forward stale SEI signatures."
-            )
+            age_ms = (now_ms - signed_ms) if signed_ms else 999_999
+            if age_ms > 90_000:
+                raise RuntimeError(
+                    "Frame-sign API unavailable; refusing to forward stale SEI signatures."
+                )
+            # Grace window (<=90s): retry background refresh with 10s backoff before failing
+            if refresh_signature and (int(time.time() * 1000) - sign_failure_ms) >= 10_000:
+                self._refresh_sign_result_background(now_ms)
         if sign_result is None:
             sign_result = frame_sign(self._build_sign_input(now_ms))
             self._set_sign_result("signed_payload_initial_direct", now_ms, sign_result)
             signed_ms = now_ms
-        elif refresh_signature:
+        elif refresh_signature and not sign_failure_ms:
             self._refresh_sign_result_background(now_ms)
         value = {
             "live_sei_game_moment": {"timestamp": now_ms},
@@ -375,6 +380,8 @@ def ffmpeg_push_cmd(ffmpeg, output_url):
         "info",
         "-stats_period",
         "5",
+        "-rw_timeout",
+        "15000000",
         "-f",
         "flv",
         "-i",
@@ -434,7 +441,52 @@ class TeeOutput:
                 self.dump_file = None
 
 
-def inject_stream(src, output_factory, signer, fps, log):
+MAX_PUSH_RECOVERIES = 6
+PUSH_RECOVERY_COOLDOWN_SEC = 60.0
+PUSH_RECOVERY_BACKOFF_SECS = (1.0, 2.0, 3.0, 5.0, 8.0, 12.0)
+
+
+def _recovery_delay_for_attempt(attempt_num):
+    idx = max(0, min(len(PUSH_RECOVERY_BACKOFF_SECS) - 1, int(attempt_num) - 1))
+    return PUSH_RECOVERY_BACKOFF_SECS[idx]
+
+
+def _pack_flv_ts(ts_ms):
+    ts = max(0, int(ts_ms))
+    return bytes([(ts >> 16) & 0xFF, (ts >> 8) & 0xFF, ts & 0xFF, (ts >> 24) & 0xFF])
+
+
+def _write_flv_tag(dst, tag_type, ts_ms, payload):
+    body = bytes(payload)
+    header = bytes([tag_type]) + _write_u24_be(len(body)) + _pack_flv_ts(ts_ms) + b"\x00\x00\x00"
+    dst.write(header)
+    dst.write(body)
+    dst.write(struct.pack(">I", len(body) + 11))
+
+
+def _is_video_seq_header(tag_data):
+    if len(tag_data) < 2:
+        return False
+    b0 = tag_data[0]
+    if b0 & 0x80:
+        return len(tag_data) >= 5 and tag_data[1:5] in (b"hvc1", b"hev1") and (b0 & 0x0F) == 0
+    return (b0 & 0x0F) == 7 and tag_data[1] == 0
+
+
+def _is_audio_seq_header(tag_data):
+    return len(tag_data) >= 2 and ((tag_data[0] >> 4) & 0x0F) == 10 and tag_data[1] == 0
+
+
+def _is_video_keyframe(tag_data):
+    if len(tag_data) < 2:
+        return False
+    b0 = tag_data[0]
+    if b0 & 0x80:
+        return ((b0 >> 4) & 0x07) == 1 and (b0 & 0x0F) in (1, 3)
+    return ((b0 >> 4) & 0x0F) == 1 and (b0 & 0x0F) == 7 and tag_data[1] == 1
+
+
+def inject_stream(src, output_factory, signer, fps, log, close_output=None):
     pacer = StudioSeiPacer()
     video_tags = 0
     injected = 0
@@ -448,26 +500,59 @@ def inject_stream(src, output_factory, signer, fps, log):
         # nothing. Not an error: the relay loop just reopens the listener.
         log.write("[proxy] no FLV input (no client or listen timed out); reopening listener\n")
         log.flush()
-        return
+        return True
     if len(header) < 9:
         raise RuntimeError("Truncated FLV header from local RTMP input.")
+    previous_size = src.read(4)
+    if len(previous_size) < 4:
+        raise RuntimeError("Truncated FLV previous tag size from local RTMP input.")
+
     # New OBS session: reset the signer's session state before forwarding.
     signer.begin_session()
     dst = output_factory()
     try:
         dst.write(header)
+        dst.write(previous_size)
     except (BrokenPipeError, OSError) as exc:
         log.write(f"[sei] output closed while writing FLV header: {exc}\n")
         log.flush()
-        return
-    previous_size = src.read(4)
-    if len(previous_size) == 4:
-        try:
-            dst.write(previous_size)
-        except (BrokenPipeError, OSError) as exc:
-            log.write(f"[sei] output closed while writing FLV previous tag size: {exc}\n")
+        return False
+
+    cached_meta = None
+    cached_video_seq = None
+    cached_audio_seq = None
+    recovering = False
+    recover_count = 0
+    last_recover_at = 0.0
+    ts_base = 0
+    push_aborted = False
+
+    def _begin_recovery(reason_exc):
+        nonlocal dst, recovering, recover_count, last_recover_at, push_aborted
+        now_mono = time.monotonic()
+        if (now_mono - last_recover_at) > PUSH_RECOVERY_COOLDOWN_SEC:
+            recover_count = 0
+        recover_count += 1
+        last_recover_at = now_mono
+        if recover_count > MAX_PUSH_RECOVERIES or cached_video_seq is None:
+            log.write(
+                f"[sei] push recovery aborted (attempts={recover_count}, has_seq={cached_video_seq is not None}): {reason_exc}\n"
+            )
             log.flush()
-            return
+            push_aborted = True
+            return False
+        log.write(
+            f"[sei] push pipe dropped ({reason_exc}); waiting keyframe to reconnect push ({recover_count}/{MAX_PUSH_RECOVERIES})\n"
+        )
+        log.flush()
+        recovering = True
+        dst = None
+        if close_output is not None:
+            try:
+                close_output()
+            except Exception:
+                pass
+        return True
 
     while True:
         tag_header = src.read(11)
@@ -479,11 +564,48 @@ def inject_stream(src, output_factory, signer, fps, log):
         if len(tag_data) < data_size:
             break
 
+        tag_type = tag_header[0]
+        ts_in = int.from_bytes(tag_header[7:8] + tag_header[4:7], "big")
+
+        if tag_type == 18:
+            cached_meta = bytes(tag_data)
+        elif tag_type == 9 and _is_video_seq_header(tag_data):
+            cached_video_seq = bytes(tag_data)
+        elif tag_type == 8 and _is_audio_seq_header(tag_data):
+            cached_audio_seq = bytes(tag_data)
+
+        if recovering:
+            if (time.monotonic() - last_recover_at) < _recovery_delay_for_attempt(recover_count):
+                continue
+            if tag_type != 9 or not _is_video_keyframe(tag_data):
+                continue
+
+            try:
+                pacer = StudioSeiPacer()
+                signer.begin_session()
+                dst = output_factory()
+                ts_base = ts_in
+                dst.write(header)
+                dst.write(previous_size)
+                if cached_meta is not None:
+                    _write_flv_tag(dst, 18, 0, cached_meta)
+                if cached_video_seq is not None:
+                    _write_flv_tag(dst, 9, 0, cached_video_seq)
+                if cached_audio_seq is not None:
+                    _write_flv_tag(dst, 8, 0, cached_audio_seq)
+                recovering = False
+                log.write(f"[sei] push reconnected cleanly at flv_ts={ts_in}\n")
+                log.flush()
+            except (BrokenPipeError, OSError, Exception) as exc:
+                if not _begin_recovery(exc):
+                    break
+                continue
+
+        ts_out = max(0, ts_in - ts_base)
         out_data = tag_data
-        if tag_header[0] == 9:
+        if tag_type == 9:
             video_tags += 1
-            timestamp = int.from_bytes(tag_header[7:8] + tag_header[4:7], "big")
-            due = pacer.due(timestamp) if video_tag_accepts_sei(tag_data) else []
+            due = pacer.due(ts_out) if video_tag_accepts_sei(tag_data) else []
             if due:
                 hevc = bool(tag_data and (tag_data[0] & 0x80))
                 nals = []
@@ -499,7 +621,7 @@ def inject_stream(src, output_factory, signer, fps, log):
                         payload = signer.reused_signed_payload()
                         signed += 1
                     else:
-                        refresh = signer.should_refresh_signature(timestamp)
+                        refresh = signer.should_refresh_signature(ts_out)
                         payload = signer.signed_payload(
                             now_ms=now_ms,
                             refresh_signature=refresh,
@@ -513,22 +635,26 @@ def inject_stream(src, output_factory, signer, fps, log):
                     if injected <= 8 or injected % 60 == 0:
                         log.write(
                             f"[sei] injected total={injected} signed={signed} small={small} "
-                            f"video_tag={video_tags} flv_ts={timestamp} kinds={','.join(due)}\n"
+                            f"video_tag={video_tags} flv_ts={ts_out} kinds={','.join(due)}\n"
                         )
                         log.flush()
 
         try:
-            dst.write(tag_header[:1] + _write_u24_be(len(out_data)) + tag_header[4:])
-            dst.write(out_data)
-            dst.write(struct.pack(">I", len(out_data) + 11))
+            _write_flv_tag(dst, tag_type, ts_out, out_data)
             dst.flush()
         except (BrokenPipeError, OSError) as exc:
             log.write(f"[sei] output closed while writing FLV tag: {exc}\n")
             log.flush()
-            break
+            if not _begin_recovery(exc):
+                break
 
     log.write(f"[sei] finished video_tags={video_tags} injected={injected} signed={signed} small={small}\n")
     log.flush()
+    return not push_aborted
+
+
+class PushAbortedError(RuntimeError):
+    """Raised when TikTok RTMP push fails beyond recovery."""
 
 
 def _terminate_process(proc):
@@ -577,8 +703,26 @@ def _relay_once(args, signer, log):
     # dead pipe.
     push_proc = None
 
+    def _close_current_push():
+        nonlocal push_proc, dump_file
+        if dump_file is not None:
+            try:
+                dump_file.close()
+            except Exception:
+                pass
+            dump_file = None
+        if push_proc is not None:
+            try:
+                if push_proc.stdin is not None:
+                    push_proc.stdin.close()
+            except Exception:
+                pass
+            _terminate_process(push_proc)
+            push_proc = None
+
     def output_factory():
         nonlocal push_proc, dump_file
+        _close_current_push()
         push_proc = subprocess.Popen(
             ffmpeg_push_cmd(args.ffmpeg, args.output_url),
             stdin=subprocess.PIPE,
@@ -599,12 +743,18 @@ def _relay_once(args, signer, log):
     if listen_proc is not None:
         threading.Thread(target=pump_stderr, args=("listen", listen_proc, log), daemon=True).start()
 
+    ok = True
     try:
-        inject_stream(input_stream, output_factory, signer, args.fps, log)
+        ok = inject_stream(input_stream, output_factory, signer, args.fps, log, close_output=_close_current_push)
     finally:
         if dump_file is not None:
             try:
                 dump_file.close()
+            except Exception:
+                pass
+        if push_proc is not None and push_proc.stdin is not None:
+            try:
+                push_proc.stdin.close()
             except Exception:
                 pass
         _terminate_process(listen_proc)
@@ -612,6 +762,8 @@ def _relay_once(args, signer, log):
 
     listen_code = listen_proc.wait() if listen_proc is not None else 0
     push_code = push_proc.wait() if push_proc is not None else 0
+    if not ok:
+        raise PushAbortedError(f"push aborted permanently (push_code={push_code})")
     return push_code or listen_code or 0
 
 
@@ -664,7 +816,12 @@ def main():
 
     try:
         if args.input_flv == "pipe":
-            return _relay_once(args, signer, log)
+            try:
+                return _relay_once(args, signer, log)
+            except PushAbortedError as exc:
+                log.write(f"[proxy] fatal: {exc}\n")
+                log.flush()
+                return 2
 
         attempt = 0
         while True:
@@ -675,6 +832,10 @@ def main():
                 code = _relay_once(args, signer, log)
                 log.write(f"[proxy] local RTMP session ended code={code}; reopening listener\n")
                 log.flush()
+            except PushAbortedError as exc:
+                log.write(f"[proxy] fatal: {exc}; stopping listener\n")
+                log.flush()
+                return 2
             except Exception as exc:
                 # A dead session (OBS disconnected mid-stream, TikTok reset
                 # the push, a signer call failing after a long idle) must

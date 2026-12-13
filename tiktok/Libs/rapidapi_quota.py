@@ -50,26 +50,71 @@ _BREAKER_LOCK = threading.Lock()
 _rate_limited_until = 0.0
 
 
+def _persist_rate_limit(until_ts: float) -> None:
+    try:
+        with _LOCK:
+            QUOTA_PATH.parent.mkdir(parents=True, exist_ok=True)
+            data = {}
+            if QUOTA_PATH.exists():
+                try:
+                    data = json.loads(QUOTA_PATH.read_text(encoding="utf-8"))
+                    if not isinstance(data, dict):
+                        data = {}
+                except Exception:
+                    data = {}
+            if until_ts > 0:
+                data["rate_limited_until"] = round(float(until_ts), 2)
+            else:
+                data.pop("rate_limited_until", None)
+            tmp_path = QUOTA_PATH.with_name(f"{QUOTA_PATH.stem}.{os.getpid()}.tmp")
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp_path, QUOTA_PATH)
+    except Exception:
+        pass
+
+
 def note_rate_limited(seconds=None) -> None:
-    """Arm the breaker for `seconds` (default RATE_LIMIT_COOLDOWN_SECONDS)."""
+    """Arm the breaker for `seconds` (default RATE_LIMIT_COOLDOWN_SECONDS) across all processes."""
     global _rate_limited_until
     if seconds is None:
         seconds = RATE_LIMIT_COOLDOWN_SECONDS
     with _BREAKER_LOCK:
         _rate_limited_until = max(_rate_limited_until, time.time() + float(seconds))
+        until_val = _rate_limited_until
+    _persist_rate_limit(until_val)
 
 
 def rate_limit_wait_seconds() -> float:
-    """Seconds remaining in the cooldown (0.0 when clear)."""
+    """Seconds remaining in the cooldown (0.0 when clear), synced across processes."""
+    global _rate_limited_until
+    now = time.time()
     with _BREAKER_LOCK:
-        return max(0.0, _rate_limited_until - time.time())
+        local_until = _rate_limited_until
+    disk_until = 0.0
+    try:
+        if QUOTA_PATH.exists():
+            raw = json.loads(QUOTA_PATH.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                disk_until = float(raw.get("rate_limited_until") or 0.0)
+    except Exception:
+        disk_until = 0.0
+    effective = max(local_until, disk_until)
+    if effective > local_until:
+        with _BREAKER_LOCK:
+            _rate_limited_until = max(_rate_limited_until, effective)
+    return max(0.0, effective - now)
 
 
 def clear_rate_limit() -> None:
     """Disarm the breaker after a successful request."""
     global _rate_limited_until
+    had_limit = False
     with _BREAKER_LOCK:
+        had_limit = _rate_limited_until > 0
         _rate_limited_until = 0.0
+    if had_limit:
+        _persist_rate_limit(0.0)
 
 # RapidAPI uses x-ratelimit-requests-* on most APIs and x-quota-* on some
 # older/proxied products; accept either.

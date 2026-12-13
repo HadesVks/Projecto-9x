@@ -1,0 +1,83 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/p9x-core",
+    "crates/p9x-stealth",
+    "crates/p9x-tiktok",
+    "crates/p9x-dance",
+    "crates/p9x-stream",
+    "crates/p9x-interactive",
+    "crates/p9x-content",
+    "crates/p9x-server",
+]
+
+[workspace.package]
+version = "3.0.0"
+edition = "2024"
+
+[workspace.dependencies]
+# Internal crates
+p9x-core = { path = "crates/p9x-core" }
+p9x-stealth = { path = "crates/p9x-stealth" }
+p9x-tiktok = { path = "crates/p9x-tiktok" }
+p9x-dance = { path = "crates/p9x-dance" }
+p9x-stream = { path = "crates/p9x-stream" }
+p9x-interactive = { path = "crates/p9x-interactive" }
+p9x-content = { path = "crates/p9x-content" }
+
+# Async & HTTP Server
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["macros", "ws"] }
+tower-http = { version = "0.6", features = ["fs", "cors", "trace", "limit"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+
+# HTTP Client, Unix Sockets & WebSockets
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "cookies", "stream", "multipart", "gzip", "brotli", "deflate"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+http-body-util = "0.1"
+bytes = "1"
+
+# Serialization, Time & Regex
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
+uuid = { version = "1", features = ["v4"] }
+regex = "1"
+url = "2"
+percent-encoding = "2"
+
+# Crypto, Hashing, Compression & Protobuf
+hmac = "0.12"
+sha2 = "0.10"
+md-5 = "0.10"
+scrypt = "0.11"
+base64 = "0.22"
+hex = "0.4"
+flate2 = "1"
+rand = "0.8"
+prost = "0.13"
+
+# Graphics & Audio
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+tiny-skia = "0.11"
+ab_glyph = "0.2"
+hound = "3.5"
+
+# Observability & CLI
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

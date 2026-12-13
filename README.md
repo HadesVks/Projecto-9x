@@ -1,134 +1,175 @@
 <div align="center">
 
-# ⚡ Projecto 9x — Multi-Stream Live Restreamer & Auto-Restreamer 24/7
-### Motor Inteligente de Retransmisión Simultánea Multi-Cuenta con GPU Intel VAAPI
+# ⚡ Projecto 9x (v3.0) — Rust-Native Multi-Stream, Interactive Live & Content Automation Engine
+### Plataforma Autónoma Multi-Cuenta en Rust con GPU Intel VAAPI, Proxy SEI In-Process y Aislamiento VPN
 
-[![Node.js](https://img.shields.io/badge/Node.js-v22-green.svg)](https://nodejs.org/)
-[![Python](https://img.shields.io/badge/Python-3.13-blue.svg)](https://www.python.org/)
-[![FFmpeg](https://img.shields.io/badge/FFmpeg-7.1%20VAAPI-orange.svg)](https://ffmpeg.org/)
-[![AI-Powered](https://img.shields.io/badge/Developed%20with-Artificial%20Intelligence-purple.svg)](#-desarrollado-con-inteligencia-artificial)
+[![Rust](https://img.shields.io/badge/Rust-Edition%202024%20(1.100+)-orange.svg)](https://www.rust-lang.org/)
+[![Tokio + Axum](https://img.shields.io/badge/Runtime-Tokio%20%2B%20Axum%200.8-blue.svg)](https://tokio.rs/)
+[![FFmpeg](https://img.shields.io/badge/FFmpeg-7.1%20Intel%20VAAPI-green.svg)](https://ffmpeg.org/)
+[![Workspace](https://img.shields.io/badge/Cargo%20Workspace-8%20Crates-purple.svg)](#-arquitectura-del-workspace-8-crates)
 [![License](https://img.shields.io/badge/License-MIT-brightgreen.svg)](LICENSE)
 
-*Sistema autónomo multi-cuenta (v2.6) para buscar y capturar transmisiones en vivo de **YouTube Live** —manualmente, desde el Explorador/Radar integrado o mediante vigilancia 24/7— y retransmitirlas hacia cualquiera de tus plataformas configuradas (**TikTok, YouTube, Kick, Twitch, Facebook o RTMP personalizado**) con decodificación/codificación hardware Intel VAAPI, banners de donación con rotación en vivo, proxy SEI en TikTok y bloqueo opcional por PIN.*
+*Sistema autónomo multi-cuenta (**v3.0 — 100% migrado a Rust**) compilado en un único binario nativo (`projecto-9x`). Orquesta retransmisión en vivo 24/7 con aceleración hardware Intel VAAPI, Proxy SEI H.264/HEVC in-process, motores interactivos en tiempo real (Dance Party 2D/3D, Goku Host, VTuber Flow, Roblox Bridge, Alertas y TTS Co-Host), automatización anti-detección por CDP directo y producción automatizada de contenido corto (C-Drama, Growth Studio, Kids Shorts, Facebook Reels y Remotion Studio).*
 
 ---
 
 </div>
 
-## 🤖 Desarrollado con Inteligencia Artificial
+## 🌟 Novedades de la v3.0 (Migración Completa a Rust)
 
-> **Nota de autoría**: Este proyecto ha sido **completamente diseñado, programado y optimizado por Inteligencia Artificial (Antigravity AI Agent)**. Desde el motor concurrente multi-slot (`StreamManager`), el vigilante automático 24/7 (`ChannelMonitor`) y el almacén aislado de cuentas (`AccountStore`), hasta el pipeline VAAPI completo, los overlays dinámicos con pausa en vivo y el proxy SEI firmado por sesión, toda la arquitectura fue construida mediante ingeniería de software asistida por IA.
-
----
-
-## 🌟 Características Principales
-
-- **🔎 Explorador de Lives & Radar de Canales YouTube:** Pestaña dedicada exclusivamente a **YouTube Live** para buscar transmisiones activas por **palabra clave o categorías** (`Gaming`, `Free Fire`, `GTA V`, `Fortnite`, `Minecraft`, `Música 24/7`, `Charlas / Podcast`, `Fútbol`) y vigilar un **Radar/Watchlist de `@canales`** en lote (`youtube_live_scraper.py` + `youtube_scraper.js` con caché TTL y deduplicación, **sin API key ni consumo de cuota**). Permite elegir la plataforma/cuenta destino configurada (`TikTok`, `YouTube`, `Kick`, `Twitch`, etc.) y enviar el directo con un clic a emisión o vigilancia 24/7.
-- **👥 Gestión Multi-Cuenta Real (con Edición Inline):** Registra, edita y verifica múltiples cuentas destino (**TikTok Live** con Cookies JSON independientes o RTMP manual, **YouTube Live**, **Kick**, **Twitch**, **Facebook Live** o servidores **RTMP/RTMPS** personalizados) y selecciona la categoría/tema de sala TikTok (`topicId`).
-- **🤖 Auto-Restreamer 24/7 (`ChannelMonitor`):** Vigila canales (`/live`) en el intervalo configurado, detecta automáticamente cuando el creador entra en directo y lanza el slot con sustitución dinámica de `{title}` y limpieza automática al terminar.
-- **📡 Multi-Stream Simultáneo Aislado + Relanzamiento:** Ejecuta múltiples transmisiones distintas al mismo tiempo (`#live-1`, `#live-2`, ...). Cada directo opera en su propio puerto de Proxy SEI verificado por TCP (`19350–19449`), carpeta aislada de cola, prevención de sesiones huérfanas al arranque (`--cleanup-stale`) y botón de **Relanzar** sobre slots finalizados/detenidos.
-- **⚡ Pipeline Intel VAAPI Completo (`-hwaccel vaapi` + Blur Rápido):** Decodifica y codifica H.264 directamente en la GPU Intel (`/dev/dri/renderD128`) con respaldo automático a `libx264` y límite inteligente de resolución (`yt-dlp` hasta `720p`/`1080p` evitando streams pesados 4K/AV1). El modo Vertical Blur procesa el desenfoque en lienzo reducido (`180x320`) antes de escalar a `720p30`, `1080p30` o `1080p60`.
-- **💖 Sistema de Donaciones v2.5 en Vivo:** Overlay nativo mediante `drawtext` con 4 estilos visuales (**Oscuro**, **Neón TikTok**, **Dorado VIP**, **Alerta Roja**), rotación automática de múltiples mensajes separados por `|` (`rotateSec`), modo **Periódico** o **Fijo**, edición de texto instantánea y **Pausa/Reanudación en vivo** sin reiniciar FFmpeg.
-- **🛡️ Evasión Anti-Bot, Watchdog y Proxy SEI Anti-Baneo:** Ingesta mediante `yt-dlp` calibrado (`player_client=ios,android,tv,mweb`), limpieza de paquetes SEI previos, firma **SEI NALU tipo 100** en `ffmpeg_sei_proxy.py`, heartbeat auto-terminable si cae el proxy o cierra la sala, y watchdog anti-congelamiento (45s).
-- **🏁 Auto-Detección de Fin y Reconexión Inteligente:** Reconoce `#EXT-X-ENDLIST` al terminar el stream origen, o reconecta con backoff exponencial (máximo 5 intentos iniciales) verificando antes con `yt-dlp` si el directo sigue activo.
-- **🖥️ Telemetría Real, Cuota API y Seguridad PIN:** Panel por SSE (`/api/stream/events`) con CPU % real (`/proc/stat`), RAM, temperatura, cuota RapidAPI de costo 0 (`rapidapi_quota.json`) y bloqueo opcional con **PIN** (`scrypt` + cookie firmada `HttpOnly`, o variable `ADMIN_PIN`).
+- **Binario único de alto rendimiento (`projecto-9x`):** Sustituye los ~61,000 LOC heredados de Node.js y Python por un workspace Cargo de **8 crates** con concurrencia nativa `tokio` y servidor HTTP/SSE `axum 0.8`.
+- **100% compatibilidad de API y datos:** Preserva intacto el dashboard web (`public/`), más de **160 endpoints REST**, los dos canales SSE (`/api/stream/events` y `/api/overlay/events`) y la persistencia lossless de todos los JSON de producción (`config.json`, `live_analytics.json`, `roblox_*.json`, `data/*`, `tiktok/accounts/*`).
+- **Proxy SEI H.264/HEVC y Webcast nativos (`p9x-tiktok`):** Inyección de NALU SEI tipo 100 (`XFrameSign`) y cliente TikTok Webcast Protobuf (`prost` + `tokio-tungstenite`) en memoria, eliminando subprocesos Python y Node.js por slot.
+- **Renderer 2D/3D RGBA en proceso (`p9x-dance`):** Motor `tiny-skia` + `ab_glyph` + `hound` con instrucciones AVX2 que genera frames `720x1280` RGBA directo al `stdin` de FFmpeg para *Club Plaza*, *Faction War*, *Arena Royale*, *King Duel*, *Spinner Clash*, *Goku Host* y *VTuber Flow*.
+- **Stealth CDP directo (`p9x-stealth`):** Cliente Chrome DevTools Protocol sobre WebSocket sin WebDriver ni fugas de `Runtime.enable` para uploads a TikTok/YouTube, warmup orgánico con trayectorias Bézier y Google Flow.
+- **Remotion Studio híbrido (`p9x-content` + `remotion_studio/`):** Toda la orquestación IA (storyboard LLM, QA en español, Qwen3-TTS, alineación Whisper, BGM procedural con sidechain ducking y QA visual) corre en Rust (`p9x-content::remotion_ai_engine`), manteniendo únicamente las composiciones React/TSX y `render_suspense_pack.mjs` como paso final de renderizado headless.
 
 ---
 
-## 🏗️ Arquitectura Técnica
+## 🏗️ Arquitectura del Workspace (8 Crates)
+
+El repositorio sigue un grafo acíclico estricto (DAG) sin dependencias circulares:
 
 ```text
-   [ Múltiples Orígenes: YouTube Live / Twitch / Kick ]
-                          │
-        ┌─────────────────┴─────────────────┐
-        ▼ Slot 1                            ▼ Slot N
-┌───────────────────┐               ┌───────────────────┐
-│ yt-dlp + FFmpeg   │               │ yt-dlp + FFmpeg   │
-│ - Blur Rápido     │               │ - Crop / VAAPI    │
-│ - drawtext Donac. │               │ - drawtext Donac. │
-│ - h264_vaapi GPU  │               │ - h264_vaapi GPU  │
-└─────────┬─────────┘               └─────────┬─────────┘
-          │ FLV -> RTMP :19350                │ FLV -> RTMP :19351 / Directo
-          ▼                                   ▼
-┌─────────────────────────┐         ┌─────────────────────────┐
-│ ffmpeg_sei_proxy.py     │         │ Canal Destino Aislado   │
-│ (queue/stream-1/ + SEI) │         │ (TikTok #2 / YouTube /  │
-└─────────┬───────────────┘         │  Kick / Twitch)         │
-          ▼                         └─────────────────────────┘
-  [ TikTok Cuenta #1 ]
+                       ┌──────────────────┐
+                       │     p9x-core     │  Tipos, Config lossless, EventBus, Auth, VPN IPC, LLM/TTS
+                       └────────┬─────────┘
+          ┌─────────────────────┼─────────────────────┐
+          ▼                     ▼                     ▼
+  ┌───────────────┐     ┌───────────────┐     ┌───────────────┐
+  │  p9x-stealth  │     │   p9x-dance   │     │  p9x-tiktok   │
+  │ HTTP + CDP    │     │ 2D/3D RGBA +  │     │ Webcast WS,   │
+  │ Uploaders/    │     │ War/Goku/SFX/ │     │ Signers, PKCE,│
+  │ Warmup/Flow   │     │ VTuber Flow   │     │ SEI Proxy     │
+  └───────┬───────┘     └───────┬───────┘     └───────┬───────┘
+          │                     │                     │
+          │         ┌───────────┼───────────┐         │
+          │         ▼           ▼           ▼         │
+          │   ┌───────────┐ ┌───────────────┐ ┌───────────┐
+          │   │p9x-stream │ │p9x-interactive│ │p9x-content│
+          │   │ FFmpeg/   │ │ Alerts, Roblox│ │ Growth,   │
+          │   │ VAAPI,    │ │ TTS Co-Host,  │ │ C-Drama,  │
+          │   │ Scrapers  │ │ Warmup Engine │ │ FB, Kids, │
+          │   │ & Monitor │ │               │ │ Remotion  │
+          │   └─────┬─────┘ └───────┬───────┘ └─────┬─────┘
+          └─────────┴───────────────┼───────────────┘
+                                    ▼
+                        ┌───────────────────────┐
+                        │      p9x-server       │  Binario `projecto-9x`
+                        │ Axum 160+ rutas + SSE │  + CLI nativo (`clap`)
+                        │ + 8 montajes + Sched. │
+                        └───────────────────────┘
+```
+
+| Crate | Responsabilidad Principal |
+| :--- | :--- |
+| `p9x-core` | Errores (`P9xError`), rutas canónicas (`AppPaths`), `AccountStore`, `LiveAnalyticsStore`, `SafetyMonitor`, `VtuberStore`, `RapidApiQuotaStore`, `LiveScheduler`, `WindowsLauncher`, `EventBus`, `VpnManager` (Unix socket), `LlmClient` (`:11434`) y `TtsClient` (`:5002`). |
+| `p9x-stealth` | Cliente HTTP anti-detección (`StealthHttpClient`), driver CDP directo (`StealthBrowser`), `tiktok_uploader`, `tiktok_warmup`, `youtube_uploader` y `google_flow`. |
+| `p9x-tiktok` | Cifrado `log_encrypt`, `device_gen`, `domain_routing` (TNC v4/NTP), `signers` (RapidAPI + Passport SDK), `xframe_sign`, `streamlabs` (PKCE), `sei_proxy` (FLV + H.264/HEVC SEI 100 en `:19350–19449`), `headless`, `manager` y `webcast` (WS + Protobuf). |
+| `p9x-dance` | `canvas` (`tiny-skia`/`ab_glyph`), `war_renderer_3d`, `war_engine`, `war_sfx` (21 SFX 44.1kHz), `goku_host`, `vtuber_flow`, `roblox_widget` y `worker` (pipe RGBA + PNG preview). |
+| `p9x-stream` | `engine` (`StreamManager`, pipeline Intel VAAPI / `libx264` + `drawtext`, watchdog 45s), `audio_mixer` (PCM16 44.1kHz), `channel_monitor` (24/7), `youtube_scraper`, `dailymotion` y `youtube_analytics`. |
+| `p9x-interactive` | `alerts` (`AlertEngine` + `AlertFeeder` RGBA), `roblox` (`RobloxBridge` + Streamlabs Socket.IO v3), `tts_cohost` (`LiveTtsCoHost`) y `warmup` (`WarmupEngine`). |
+| `p9x-content` | `growth` (`GrowthStudio`), `cdrama` (`CdramaEngine`), `suspense`, `clip_dub_sfx`, `story`, `facebook` (Meta Graph API v25.0), `kids_shorts` (OAuth2 PKCE) y `remotion_ai_engine` / `remotion_bridge`. |
+| `p9x-server` | Binario `projecto-9x`: cableado de traits entre crates (`state.rs`), middleware PIN/HMAC (`auth.rs`), SSE + telemetría Linux `/proc` y `/sys` + schedulers (`sse.rs`), 160+ rutas (`routes_*.rs`) y CLI (`cli.rs`). |
+
+---
+
+## ⚙️ Perfil de Hardware y Optimización (HADES)
+
+El proyecto está afinado para el servidor **HADES** (Debian 13 `trixie` `x86_64`, Linux `x64v3-xanmod`):
+
+- **CPU:** Intel Core i5-8250U (4c/8t, AVX2 + FMA3, arquitectura `x86-64-v3`).
+- **GPU Hardware Video:** Intel UHD Graphics 620 (`/dev/dri/renderD128`) para decodificación y codificación `h264_vaapi` (con fallback automático a `libx264`). El usuario del servicio (`hades`) requiere pertenecer a los grupos `video` y `render`.
+- **Compilación y Linker (`.cargo/config.toml` + `Cargo.toml`):**
+  - Linker rápido: `-C link-arg=-fuse-ld=lld` (`ld.lld`).
+  - Vectorización nativa: `-C target-cpu=x86-64-v3`.
+  - Perfil `[profile.release]`: `opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `panic = "abort"`, `strip = true`.
+- **Servicios Locales Integrados:**
+  - `llama-manager` en `http://127.0.0.1:11434` (copy viral, chat IA, storyboards, QA).
+  - `kokoro-voice-server` / Qwen3-TTS en `http://127.0.0.1:5002` (co-host TTS, doblaje, narración).
+
+---
+
+## 🚀 Compilación, Pruebas y Ejecución
+
+### Prerrequisitos del Sistema
+- Toolchain Rust (`rustc` / `cargo` / `clippy` 1.100+, edición 2024) instalada globalmente en `/usr/local/rustup` y `/usr/local/cargo/bin`.
+- Dependencias nativas: `build-essential`, `pkg-config`, `cmake`, `lld`, `libssl-dev`, `libsqlite3-dev`, `ffmpeg` (con soporte VAAPI y `libfreetype`), `yt-dlp`.
+- Chromium / Playwright Chromium (ej. `/home/hades/.cache/ms-playwright/chromium-*/chrome-linux64/chrome`) para automatización CDP en `p9x-stealth`.
+- Node.js (solo requerido si se invoca el renderizador TSX final de `remotion_studio/`).
+
+### Comandos de Desarrollo y Release
+
+En HADES, exporta siempre la ruta del toolchain del sistema (manteniendo `CARGO_HOME` por usuario):
+
+```bash
+export RUSTUP_HOME=/usr/local/rustup
+export PATH="/usr/local/cargo/bin:$PATH"
+
+# Verificación estricta con Clippy (0 warnings)
+cargo clippy --workspace -- -D warnings
+
+# Suite completa de pruebas del workspace (92 tests)
+cargo test --workspace
+
+# Compilar binario optimizado de producción
+cargo build --release --bin projecto-9x
+
+# Ejecutar servidor HTTP/SSE en puerto personalizado (staging)
+PORT=9091 ./target/release/projecto-9x serve
+```
+
+> **Nota sobre `/tmp` en compilaciones paralelas:** En HADES `/tmp` es `tmpfs` (~3.9 GiB). Si ejecutas múltiples compilaciones en paralelo, usa `CARGO_TARGET_DIR=/var/tmp/...` o el `target/` estándar en disco.
+
+---
+
+## 💻 Subcomandos CLI (`projecto-9x`)
+
+El binario unificado reemplaza tanto a `server.js` como a todos los scripts CLI de Python:
+
+| Subcomando | Descripción |
+| :--- | :--- |
+| `projecto-9x` / `projecto-9x serve [--port <PORT>]` | Inicia el servidor HTTP/SSE, schedulers en segundo plano y dashboard web (puerto por defecto `9090` o variable `PORT`). |
+| `projecto-9x tiktok <args...>` | Gestor nativo de TikTok Live (reemplazo drop-in de `tiktok/tiktok_manager.py` compatible con `p9x-vpnd`). |
+| `projecto-9x warmup <args...>` | Motor de warmup orgánico vía CDP (reemplazo drop-in de `tiktok/tiktok_warmup.py` compatible con `p9x-vpnd`). |
+| `projecto-9x upload-tiktok <args...>` | Subida y verificación de sesión/posts en TikTok Studio vía CDP (`--check`, `--inspect`, `--dry-run`, etc.). |
+| `projecto-9x upload-youtube <args...>` | Subida y verificación de sesión en YouTube Studio vía CDP (`--check`, privacidad, tags). |
+| `projecto-9x google-flow <args...>` | Generación, descarga y normalización FFmpeg de clips con Google Flow (Veo/Imagen). |
+| `projecto-9x dance [--style <STYLE>] [--lang <LANG>] [--preview-out <PNG>]` | Renderiza un frame PNG de vista previa del motor Dance Party (`arena_royale`, `faction_war`, `king_duel`, `spinner_clash`, `goku_host`, `vtuber_flow`, etc.). |
+
+---
+
+## 🛡️ Despliegue en Producción: Systemd + VPN Netns
+
+Projecto 9x corre en producción gestionado por **systemd** (no por PM2) y acoplado a un espacio de nombres de red aislado (`p9x-vpn`) para tráfico TikTok/OpenVPN:
+
+| Unidad Systemd | Rol |
+| :--- | :--- |
+| `p9x-netns.service` | Ejecuta `/usr/local/sbin/p9x-netns-setup`: crea el netns `p9x-vpn`, mountns aislado (`/run/p9x-etc/mntns`), par veth `10.200.9.1/30` ↔ `10.200.9.2/30` y desactiva IPv6 dentro del namespace. |
+| `p9x-openvpn.service` | Vinculado a `p9x-netns.service`: levanta el túnel `tun-p9x` dentro de `p9x-vpn` con el perfil activo (`/etc/openvpn/proton-p9x/proton-p9x.conf`). |
+| `p9x-vpnd.service` | Daemon privilegiado (`/usr/local/sbin/p9x-vpnd`) con API HTTP/1.1 sobre Unix socket `/run/p9x-vpnd/ctl.sock` (`0660 root:hades`). Expone control de VPN (`/status`, `/netdev`, `/exit-ip`, `/start`, `/stop`, `/restart`, `/import`, `/activate`, `/delete`, `/credentials`, `/logs`) y ejecuta operaciones TikTok/Warmup dentro del netns mediante `/usr/local/sbin/p9x-vpn-exec`. |
+| `p9x-app.service` | Servicio principal (`User=hades`, `Group=hades`, `SupplementaryGroups=video render`, `PORT=9090`, `P9X_USE_VPN=1`, `LimitNOFILE=65536`). Ejecuta `target/release/projecto-9x serve` tras las unidades de red y VPN. |
+
+```bash
+# Inspección y control de producción
+sudo systemctl status p9x-app.service p9x-vpnd.service p9x-openvpn.service p9x-netns.service
+journalctl -u p9x-app.service -f
 ```
 
 ---
 
-## 🚀 Instalación y Puesta en Marcha
+## 🌐 Superficie HTTP, SSE y Frontend
 
-### Prerrequisitos
-- **Node.js** v20+ y **npm**
-- **Python** 3.10+
-- **FFmpeg** con soporte para `h264_vaapi` (opcional, recomendado en Linux Intel/AMD), `libx264`, `drawtext` (`libfreetype`) y `aac`
-- **yt-dlp** actualizado
-- En Linux con GPU Intel/AMD: incluir al usuario del servicio en el grupo `render` (`sudo usermod -aG render $USER`) para acceder a `/dev/dri/renderD128`.
-
-### 1. Clonar el Repositorio
-```bash
-git clone https://github.com/HadesVks/Projecto-9x.git
-cd Projecto-9x
-```
-
-### 2. Instalar Dependencias de Node.js
-```bash
-npm install
-```
-
-### 3. Configurar Entorno Virtual de Python
-```bash
-python3 -m venv venv
-./venv/bin/pip install -r tiktok/requirements.txt
-```
-
-### 4. Iniciar el Servidor de Desarrollo
-```bash
-node server.js
-```
-
-El panel estará disponible en:
-- Local: `http://localhost:9090`
-- Red Local (LAN): `http://TU_IP_LOCAL:9090`
-
----
-
-## 🛡️ Despliegue en Producción con PM2
-
-Para mantener el servicio ejecutándose de manera continua 24/7 en servidores Linux:
-
-```bash
-# Iniciar servicio con PM2
-pm2 start ecosystem.config.cjs
-
-# Guardar lista de procesos para auto-arranque en reinicios
-pm2 save
-
-# Ver logs en vivo
-pm2 logs projecto-9x
-
-# Monitorear estado y recursos
-pm2 monit
-```
-
----
-
-## 👥 Multi-Cuenta y Modos de Emisión
-
-Desde la pestaña **Cuentas de Emisión** del dashboard puedes registrar y verificar tantas cuentas como necesites:
-
-### Opción 1: TikTok Auto-Sala + Proxy SEI (Recomendada)
-Sube o pega el arreglo JSON de cookies de cada cuenta de TikTok directamente desde la interfaz web (se almacenan aisladas en `tiktok/accounts/<id>/cookies.json`). Cada cuenta se verifica con TikTok Live, crea su sala de forma autónoma y utiliza su propio puerto de Proxy SEI.
-
-### Opción 2: RTMP Manual (+ Proxy SEI en TikTok)
-Configura el servidor RTMP y la Stream Key de **YouTube Live**, **Kick**, **Twitch**, **Facebook Live** o **TikTok LIVE Studio**. En cuentas de TikTok manuales, el flujo continúa pasando por el Proxy SEI anti-detección.
+- **Dashboard Web (`public/`):** Servido directamente desde `/` (`index.html`, `overlay.html`, `app.js`, `style.css`, módulos `*_ui.js`), junto con `/vendor/:asset` y 8 montajes estáticos (`/alerts-assets/gifs`, `/alerts-assets/sounds`, `/alerts-assets/tts`, `/dance-music`, `/dance-gifts`, `/clips-assets`, `/kids-shorts-videos`, `/remotion-qa-stills`).
+- **Autenticación:** Middleware de PIN (`scrypt`) + cookie de sesión `p9x_session` firmada con HMAC-SHA256 (`HttpOnly`, `SameSite=Lax`). Rutas públicas permitidas sin sesión: `/api/auth/*`, `/api/overlay/events`, `/api/roblox/poll`, `/api/roblox/avatar` y `/oauth/youtube/callback`.
+- **160+ Endpoints REST:** Cubren cuentas/Streamlabs, streams multi-slot/donaciones/Dance Party, VTuber, monitores 24/7 y descubrimiento YouTube/Radar, VPN/watchdog, analíticas en vivo/CSV, schedules, alertas, Roblox Bridge, TTS/Voice Studio, Warmup, Growth Studio/C-Drama, Kids Shorts/YouTube OAuth/Remotion y Facebook Reels.
+- **Streams SSE en Tiempo Real (keepalive cada 20s):**
+  - `GET /api/stream/events` — Emite `event: init` y retransmite los eventos del bus principal (`stream_*`, `system`, `monitors`, `alerts_*`, `roblox_*`, `tts_*`, `vpn_*`, `warmup_*`, `growth_*`, `facebook_state`, `kids_shorts_*`, `remotion_studio_state`, `safety_*`, `analytics_updated`, `schedules_updated`).
+  - `GET /api/overlay/events` — Emite `event: overlay_init` y eventos de overlay (`alert_trigger`, `alert_clear`, `alerts_overlay_config`, `tts_speak`) para OBS / fuentes navegador.
+- **Nota Híbrida (`remotion_studio/`):** Las composiciones React/TSX en `remotion_studio/src/` y el script `remotion_studio/render_suspense_pack.mjs` se conservan como motor final de renderizado de video headless invocado por `p9x-content::remotion_ai_engine` mediante `tokio::process::Command`.
 
 ---
 
 ## 📄 Licencia
 
-Este proyecto está bajo la Licencia **MIT**. Desarrollado con ❤️ e Inteligencia Artificial para la comunidad de creadores y streamers.
+Distribuido bajo licencia **MIT**.

@@ -124,6 +124,8 @@ def _rapidapi_key() -> str:
 def _log(message: str) -> None:
     try:
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > 2 * 1024 * 1024:
+            LOG_PATH.replace(LOG_PATH.with_suffix(".log.1"))
         with LOG_PATH.open("a", encoding="utf-8") as fh:
             fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
     except Exception:
@@ -362,11 +364,17 @@ def _load_disk_cache(key: tuple) -> None:
     try:
         with open(_CACHE_PATH, "r", encoding="utf-8") as fh:
             data = json.load(fh)
+        if not isinstance(data, dict):
+            return
+        entry = data.get(_cache_key_str(key)) or {}
+        if not isinstance(entry, dict):
+            return
+        items = entry.get("items") or {}
+        if not isinstance(items, dict):
+            return
+        until = int(entry.get("until") or 0)
     except Exception:
         return
-    entry = data.get(_cache_key_str(key)) or {}
-    items = entry.get("items") or {}
-    until = int(entry.get("until") or 0)
     now = int(time.time())
     fresh_items = {}
     for ts, result in items.items():

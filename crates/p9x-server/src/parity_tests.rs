@@ -8,10 +8,13 @@ use tokio::{
 };
 
 async fn post(addr: SocketAddr, path: &str, payload: Value) -> (u16, Value) {
-    let body = payload.to_string();
+    request(addr, "POST", path, &payload.to_string()).await
+}
+
+async fn request(addr: SocketAddr, method: &str, path: &str, body: &str) -> (u16, Value) {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -209,5 +212,151 @@ async fn obs_overlay_aliases_serve_the_same_uncached_html_without_redirects() {
     }
     server.abort();
     let _ = server.await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn operational_routes_use_vpn_results_and_report_failed_ffmpeg() {
+    use axum::{
+        Json, Router,
+        routing::{get, post as route_post},
+    };
+    use std::sync::{Arc, Mutex};
+    let root = std::env::temp_dir().join(p9x_core::short_id("p9x-operational"));
+    let mut paths = AppPaths::new(&root);
+    paths.kids_shorts_base_dir = root.join("kids");
+    let mut state = AppState::bootstrap(paths.clone()).unwrap();
+    let socket = root.join("vpn.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    state.vpn = Arc::new(p9x_core::VpnManager::new(Some(socket)));
+    let active = Arc::new(Mutex::new("a".to_string()));
+    let copy = active.clone();
+    let mock = Router::new()
+        .route("/status", get(move || {
+            let active = copy.lock().unwrap().clone();
+            async move { Json(json!({"tunUp":true,"activeProfileId":active,"profiles":[{"id":"a"},{"id":"b"}]})) }
+        }))
+        .route("/exit-ip", get(|| async { Json(json!({"success":true,"ip":"192.0.2.10"})) }))
+        .route("/activate", route_post(move |Json(body): Json<Value>| {
+            let incoming = body["id"].as_str().unwrap().to_string();
+            let mut current = active.lock().unwrap();
+            assert_ne!(*current, incoming);
+            *current = incoming.clone();
+            async move { Json(json!({"success":true,"tunUp":true,"activeProfileId":incoming})) }
+        }));
+    let daemon = tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let app_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = app_listener.local_addr().unwrap();
+    let mut events = state.bus.subscribe_main();
+    let streams = state.streams.clone();
+    let server =
+        tokio::spawn(async move { axum::serve(app_listener, build_app(state)).await.unwrap() });
+
+    let (_, without_ip) = request(addr, "GET", "/api/vpn/status", "").await;
+    assert!(without_ip.get("exitIp").is_none());
+    let (code, status) = request(addr, "GET", "/api/vpn/status?checkIp=1", "").await;
+    assert_eq!(code, 200);
+    assert_eq!(status["exitIp"]["ip"], "192.0.2.10");
+    let (code, rotated) = post(addr, "/api/vpn/failover", json!({})).await;
+    assert_eq!(code, 200);
+    assert_eq!(rotated["activeProfileId"], "b");
+
+    let media = root.join("invalid.mp4");
+    std::fs::write(&media, b"synthetic media that ffmpeg must reject").unwrap();
+    let summary = streams
+        .create_and_start_stream(
+            p9x_stream::StreamConfig {
+                source_url: media.to_string_lossy().into_owned(),
+                mode: "copy".into(),
+                quality: "720p30".into(),
+                auto_reconnect: false,
+                ..Default::default()
+            },
+            p9x_core::Account {
+                id: "local-fixture".into(),
+                platform: "fixture".into(),
+                rtmp_server: "rtmp://127.0.0.1:1/test".into(),
+                stream_key: "synthetic".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(summary.status, "starting");
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.event != "stream_status" || event.data["id"] != summary.id {
+                continue;
+            }
+            assert_ne!(event.data["status"], "running");
+            if event.data["status"] == "error" {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("FFmpeg debe emitir el fallo terminal");
+    server.abort();
+    daemon.abort();
+    let _ = server.await;
+    let _ = daemon.await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_rejected_growth_upload_leaves_clip_unposted() {
+    use p9x_content::growth::{GrowthStudio, GrowthUploadOptions, TikTokUploadProvider};
+    use p9x_core::{AccountStore, EventBus, GrowthTarget, LlmClient, P9xResult, TtsClient};
+    use std::{future::Future, path::Path, pin::Pin, sync::Arc};
+    struct RejectedPublisher;
+    impl TikTokUploadProvider for RejectedPublisher {
+        fn upload_clip<'a>(
+            &'a self,
+            _account: &'a str,
+            _path: &'a Path,
+            _caption: &'a str,
+            _options: &'a GrowthUploadOptions,
+        ) -> Pin<Box<dyn Future<Output = P9xResult<Value>> + Send + 'a>> {
+            Box::pin(async { Ok(json!({"ok":false,"posted":true,"code":"captcha_required"})) })
+        }
+    }
+    let root = std::env::temp_dir().join(p9x_core::short_id("p9x-rejected-upload"));
+    let paths = AppPaths::new(&root);
+    let clips = root.join("growth_clips");
+    std::fs::create_dir_all(&clips).unwrap();
+    let index = r#"[{"id":"clip","filename":"fixture.mp4","targetId":"target","posted":false}]"#;
+    std::fs::write(clips.join("clips_index.json"), index).unwrap();
+    std::fs::write(clips.join("fixture.mp4"), b"fixture").unwrap();
+    let store = Arc::new(AccountStore::load(paths.clone()).unwrap());
+    store
+        .update_config(|cfg| {
+            cfg.growth_targets.push(GrowthTarget {
+                id: "target".into(),
+                account_id: "fixture".into(),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+    let growth = GrowthStudio::new(
+        paths,
+        store,
+        EventBus::new(16),
+        LlmClient::default(),
+        TtsClient::default(),
+        None,
+        Some(Arc::new(RejectedPublisher)),
+    );
+    let result = growth
+        .upload_clip_to_tiktok("clip", &GrowthUploadOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(result["ok"], false);
+    assert!(!growth.list_clips()[0].posted);
+    assert_eq!(
+        std::fs::read_to_string(clips.join("clips_index.json")).unwrap(),
+        index
+    );
     std::fs::remove_dir_all(root).unwrap();
 }

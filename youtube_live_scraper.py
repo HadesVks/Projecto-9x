@@ -122,7 +122,7 @@ def parse_target(raw_target):
                     return vid, vid, u, u, True
                 return None, None, None, None, False
 
-            if parts[0] == 'live' and len(parts) >= 2 and VIDEO_ID_RE.match(parts[1]):
+            if parts[0] in ('live', 'shorts') and len(parts) >= 2 and VIDEO_ID_RE.match(parts[1]):
                 vid = parts[1]
                 u = f'https://www.youtube.com/watch?v={vid}'
                 return vid, vid, u, u, True
@@ -197,7 +197,21 @@ def _build_channel_live_url(chan_path, fallback_author=''):
     return '', f'@{clean_fallback}' if clean_fallback else ''
 
 
-def _parse_video_renderer(vr):
+def parse_duration_sec(raw_text):
+    """Parses YouTube duration strings like '3:42' or '1:05:10' into integer seconds."""
+    text = str(raw_text or '').strip()
+    if not text or ':' not in text:
+        return 0
+    parts = [p for p in text.split(':') if p.isdigit()]
+    if not parts or len(parts) > 3:
+        return 0
+    sec = 0
+    for p in parts:
+        sec = sec * 60 + int(p)
+    return sec
+
+
+def _parse_video_renderer(vr, require_live=True):
     vid = vr.get('videoId') or ''
     if not VIDEO_ID_RE.match(vid):
         return None
@@ -213,11 +227,11 @@ def _parse_video_renderer(vr):
         for ov in (vr.get('thumbnailOverlays') or [])
     ]
     is_live_badge = ('BADGE_STYLE_TYPE_LIVE_NOW' in badges) or ('LIVE' in overlay_styles)
-    if not is_live_badge:
+    if require_live and not is_live_badge:
         return None
 
-    title = _runs_text(vr.get('title')).strip()
-    owner_node = vr.get('ownerText') or vr.get('longBylineText') or {}
+    title = _runs_text(vr.get('title')).strip() or _runs_text(vr.get('headline')).strip()
+    owner_node = vr.get('ownerText') or vr.get('longBylineText') or vr.get('shortBylineText') or {}
     channel_name = _runs_text(owner_node).strip()
     owner_runs = owner_node.get('runs') or []
     chan_path = ''
@@ -233,6 +247,8 @@ def _parse_video_renderer(vr):
 
     vc_text = _runs_text(vr.get('viewCountText')) or _runs_text(vr.get('shortViewCountText'))
     viewers = parse_viewer_count(vc_text)
+    duration_text = _runs_text(vr.get('lengthText')).strip()
+    duration_sec = parse_duration_sec(duration_text)
 
     thumbs = (vr.get('thumbnail') or {}).get('thumbnails') or []
     cover = thumbs[-1].get('url', '') if thumbs else f'https://i.ytimg.com/vi/{vid}/hqdefault.jpg'
@@ -245,6 +261,7 @@ def _parse_video_renderer(vr):
     )
     avatar = chan_thumbs[-1].get('url', '') if chan_thumbs else ''
 
+    watch_url = f'https://www.youtube.com/watch?v={vid}'
     return {
         'success': True,
         'platform': 'youtube',
@@ -252,18 +269,74 @@ def _parse_video_renderer(vr):
         'handle': handle or vid,
         'channel_name': channel_name or handle,
         'avatar': avatar,
-        'is_live': True,
+        'is_live': bool(is_live_badge),
         'title': title,
         'viewers': viewers,
+        'views': viewers,
+        'duration_sec': duration_sec,
+        'duration_text': duration_text or ('LIVE' if is_live_badge else ''),
         'cover': cover,
-        'live_url': f'https://www.youtube.com/watch?v={vid}',
-        'channel_live_url': channel_live_url or f'https://www.youtube.com/watch?v={vid}',
+        'live_url': watch_url,
+        'watch_url': watch_url,
+        'channel_live_url': channel_live_url or watch_url,
         'blocked': False,
     }
 
 
-def search_lives(keyword, limit=18, min_viewers=0):
-    """Searches active YouTube Live broadcasts using sp=EgJAAQ%3D%3D filter."""
+def _parse_shorts_lockup(sl):
+    on_tap = sl.get('onTap') or {}
+    cmd = on_tap.get('innertubeCommand') or {}
+    rwe = cmd.get('reelWatchEndpoint') or {}
+    vid = rwe.get('videoId') or ''
+    if not vid:
+        eid = str(sl.get('entityId') or '')
+        if eid.startswith('shorts-shelf-item-'):
+            vid = eid.replace('shorts-shelf-item-', '', 1)
+    if not VIDEO_ID_RE.match(vid):
+        return None
+
+    om = sl.get('overlayMetadata') or {}
+    title = ((om.get('primaryText') or {}).get('content') or '').strip()
+    if not title:
+        a11y = str(sl.get('accessibilityText') or '')
+        title = a11y.rsplit(',', 1)[0].strip() if ',' in a11y else a11y.strip()
+    views_text = ((om.get('secondaryText') or {}).get('content') or '').strip()
+    if not views_text:
+        a11y = str(sl.get('accessibilityText') or '')
+        if ',' in a11y:
+            views_text = a11y.rsplit(',', 1)[1].strip()
+    viewers = parse_viewer_count(views_text)
+
+    thumbs = (rwe.get('thumbnail') or {}).get('thumbnails') or []
+    if not thumbs:
+        thumbs = ((sl.get('thumbnailViewModel') or {}).get('thumbnailViewModel') or {}).get('image', {}).get('sources', []) or []
+    cover = thumbs[-1].get('url', '') if thumbs else f'https://i.ytimg.com/vi/{vid}/hqdefault.jpg'
+    shorts_url = f'https://www.youtube.com/shorts/{vid}'
+
+    return {
+        'success': True,
+        'platform': 'youtube',
+        'video_id': vid,
+        'handle': 'Shorts',
+        'channel_name': 'YouTube Shorts',
+        'avatar': '',
+        'is_live': False,
+        'is_short': True,
+        'title': title or f'YouTube Short {vid}',
+        'viewers': viewers,
+        'views': viewers,
+        'duration_sec': 30,
+        'duration_text': 'Short',
+        'cover': cover,
+        'live_url': shorts_url,
+        'watch_url': shorts_url,
+        'channel_live_url': shorts_url,
+        'blocked': False,
+    }
+
+
+def _run_yt_search(keyword, limit=18, min_viewers=0, require_live=True, sp_param='EgJAAQ%3D%3D'):
+    """Shared YouTube search executor for Live broadcasts and VOD/Shorts discovery."""
     kw = (keyword or '').strip()
     if not kw:
         return {'success': False, 'items': [], 'blocked': False, 'error': 'Keyword vacía'}
@@ -272,8 +345,8 @@ def search_lives(keyword, limit=18, min_viewers=0):
     min_viewers = max(0, int(min_viewers or 0))
     session = _create_session()
     try:
-        # sp=EgJAAQ%3D%3D instructs YouTube search to return Live videos
-        url = f'{YT_SEARCH_URL}?search_query={quote_plus(kw)}&sp=EgJAAQ%253D%253D'
+        sp_part = f'&sp={sp_param}' if sp_param else ''
+        url = f'{YT_SEARCH_URL}?search_query={quote_plus(kw)}{sp_part}'
         resp = session.get(url, timeout=14)
         blocked, reason = detect_block(resp.status_code, resp.url, resp.text)
         if blocked:
@@ -285,7 +358,7 @@ def search_lives(keyword, limit=18, min_viewers=0):
                 'success': False,
                 'items': [],
                 'blocked': False,
-                'error': 'No se pudo leer la lista de transmisiones de YouTube'
+                'error': 'No se pudo leer la lista de videos de YouTube'
             }
 
         renderers = []
@@ -293,7 +366,11 @@ def search_lives(keyword, limit=18, min_viewers=0):
         def collect(node):
             if isinstance(node, dict):
                 if 'videoRenderer' in node and isinstance(node['videoRenderer'], dict):
-                    renderers.append(node['videoRenderer'])
+                    renderers.append(('video', node['videoRenderer']))
+                elif not require_live and 'shortsLockupViewModel' in node and isinstance(node['shortsLockupViewModel'], dict):
+                    renderers.append(('short', node['shortsLockupViewModel']))
+                elif not require_live and 'reelItemRenderer' in node and isinstance(node['reelItemRenderer'], dict):
+                    renderers.append(('video', node['reelItemRenderer']))
                 for v in node.values():
                     collect(v)
             elif isinstance(node, list):
@@ -304,8 +381,8 @@ def search_lives(keyword, limit=18, min_viewers=0):
 
         items = []
         seen_vids = set()
-        for vr in renderers:
-            parsed = _parse_video_renderer(vr)
+        for kind, node_obj in renderers:
+            parsed = _parse_shorts_lockup(node_obj) if kind == 'short' else _parse_video_renderer(node_obj, require_live=require_live)
             if not parsed:
                 continue
             if parsed['viewers'] < min_viewers:
@@ -335,6 +412,17 @@ def search_lives(keyword, limit=18, min_viewers=0):
             session.close()
         except Exception:
             pass
+
+
+def search_lives(keyword, limit=18, min_viewers=0):
+    """Searches active YouTube Live broadcasts using sp=EgJAAQ%3D%3D filter."""
+    return _run_yt_search(keyword, limit=limit, min_viewers=min_viewers, require_live=True, sp_param='EgJAAQ%3D%3D')
+
+
+def search_videos(keyword, limit=18, min_views=0, short_only=False):
+    """Searches YouTube videos/clips (optional <4min filter via sp=EgIYAQ%3D%3D)."""
+    sp = 'EgIYAQ%3D%3D' if short_only else ''
+    return _run_yt_search(keyword, limit=limit, min_viewers=min_views, require_live=False, sp_param=sp)
 
 
 def _find_view_count_text(yt_initial_data):
@@ -478,7 +566,7 @@ def lookup_target(raw_target):
             pass
 
 
-def check_batch(targets_csv):
+def check_batch(targets_csv, max_wait=0):
     """Checks multiple YouTube channels concurrently using bounded workers."""
     raw_items = [x.strip() for x in (targets_csv or '').split(',') if x.strip()]
     targets = []
@@ -495,22 +583,39 @@ def check_batch(targets_csv):
         return {'success': True, 'items': [], 'blocked': False}
 
     results_map = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=5)
+    try:
         future_map = {
             executor.submit(lookup_target, raw): raw
             for raw, _ in targets
         }
-        for future in concurrent.futures.as_completed(future_map):
-            raw = future_map[future]
-            try:
-                results_map[raw] = future.result()
-            except Exception as exc:
+        wait_timeout = max(5.0, float(max_wait)) if max_wait and max_wait > 0 else None
+        try:
+            for future in concurrent.futures.as_completed(future_map, timeout=wait_timeout):
+                raw = future_map[future]
+                try:
+                    results_map[raw] = future.result()
+                except Exception as exc:
+                    results_map[raw] = {
+                        'success': False,
+                        'handle': raw,
+                        'is_live': False,
+                        'error': str(exc),
+                    }
+        except concurrent.futures.TimeoutError:
+            pass
+
+        for fut, raw in future_map.items():
+            if raw not in results_map:
+                fut.cancel()
                 results_map[raw] = {
                     'success': False,
                     'handle': raw,
                     'is_live': False,
-                    'error': str(exc),
+                    'error': 'Tiempo de espera excedido en lote Radar',
                 }
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
 
     ordered = [results_map[raw] for raw, _ in targets]
     any_blocked = any(item.get('blocked') for item in ordered)
@@ -525,19 +630,29 @@ def main():
     parser = argparse.ArgumentParser(description='YouTube Live Discovery & Radar CLI')
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument('--search', help='Search keyword for active YouTube Live broadcasts')
+    group.add_argument('--search-videos', help='Search keyword for YouTube VODs and Shorts clips')
     group.add_argument('--lookup', help='Single YouTube @channel, channel ID, or URL')
     group.add_argument('--check-batch', help='Comma-separated list of YouTube channels')
 
     parser.add_argument('--limit', type=int, default=18, help='Max results for search')
     parser.add_argument('--min-viewers', type=int, default=0, help='Minimum viewers filter')
+    parser.add_argument('--short-only', action='store_true', help='Filter search-videos to clips under 4 minutes')
+    parser.add_argument('--max-wait', type=int, default=0, help='Soft wall-clock deadline in seconds for --check-batch')
 
     args = parser.parse_args()
     if args.search:
         result = search_lives(args.search, limit=args.limit, min_viewers=args.min_viewers)
+    elif args.search_videos:
+        result = search_videos(
+            args.search_videos,
+            limit=args.limit,
+            min_views=args.min_viewers,
+            short_only=bool(args.short_only),
+        )
     elif args.lookup:
         result = lookup_target(args.lookup)
     else:
-        result = check_batch(args.check_batch)
+        result = check_batch(args.check_batch, max_wait=args.max_wait)
 
     print(json.dumps(result, ensure_ascii=False))
 

@@ -101,6 +101,8 @@ def _rapidapi_key() -> str:
 def _log(message: str) -> None:
     try:
         LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        if LOG_PATH.exists() and LOG_PATH.stat().st_size > 2 * 1024 * 1024:
+            LOG_PATH.replace(LOG_PATH.with_suffix(".log.1"))
         with LOG_PATH.open("a", encoding="utf-8") as fh:
             fh.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {message}\n")
     except Exception:
@@ -160,68 +162,95 @@ def _fallback_khronos(timestamp=None) -> str:
     return str(int(time.time()))
 
 
-def _post_signatures(payload: dict, *, timeout: int = 20) -> dict[str, str]:
-    # Circuit breaker: while a recent 429 has the plan rate-limited, fail
-    # fast instead of sending requests that are guaranteed to be rejected.
-    if _rate_limit_wait_seconds is not None:
-        wait = _rate_limit_wait_seconds()
-        if wait > 0:
-            raise RuntimeError(
-                f"RapidAPI signer rate-limited; pausing requests for {int(wait) + 1}s"
-            )
+SIGNATURES_RETRIES = 2
+SIGNATURES_RETRY_DELAYS = (1.5, 3.5)
+
+
+def _post_signatures(payload: dict, *, timeout: int = 20, retries: int = SIGNATURES_RETRIES) -> dict[str, str]:
     base_url = _api_base_url()
-    started = time.perf_counter()
-    response = requests.post(
-        urljoin(base_url, "signatures"),
-        headers=_headers(base_url),
-        data=json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
-        timeout=timeout,
-        impersonate="chrome",
-    )
-    elapsed_ms = int((time.perf_counter() - started) * 1000)
-    if response.status_code == 429:
-        if _note_rate_limited is not None:
-            _note_rate_limited()
-    elif response.status_code < 400 and _clear_rate_limit is not None:
-        _clear_rate_limit()
-    if _update_quota_headers is not None:
+    attempt = 0
+    while True:
+        # Circuit breaker: while a recent 429 has the plan rate-limited, fail
+        # fast instead of sending requests that are guaranteed to be rejected.
+        if _rate_limit_wait_seconds is not None:
+            wait = _rate_limit_wait_seconds()
+            if wait > 0:
+                raise RuntimeError(
+                    f"RapidAPI signer rate-limited; pausing requests for {int(wait) + 1}s"
+                )
+        started = time.perf_counter()
+        response = None
+        network_error = None
         try:
-            _update_quota_headers(response.headers)
+            response = requests.post(
+                urljoin(base_url, "signatures"),
+                headers=_headers(base_url),
+                data=json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"),
+                timeout=timeout,
+                impersonate="chrome",
+            )
+        except Exception as exc:
+            network_error = exc
+        elapsed_ms = int((time.perf_counter() - started) * 1000)
+
+        if response is None:
+            _log(f"path=/signatures status=network elapsed_ms={elapsed_ms} attempt={attempt + 1} error={str(network_error)[:240]}")
+            if attempt < retries:
+                delay = SIGNATURES_RETRY_DELAYS[min(attempt, len(SIGNATURES_RETRY_DELAYS) - 1)]
+                time.sleep(delay)
+                attempt += 1
+                continue
+            raise RuntimeError(f"RapidAPI signer network error after {attempt + 1} attempt(s): {network_error}") from network_error
+
+        if response.status_code == 429:
+            if _note_rate_limited is not None:
+                _note_rate_limited()
+        elif response.status_code < 400 and _clear_rate_limit is not None:
+            _clear_rate_limit()
+        if _update_quota_headers is not None:
+            try:
+                _update_quota_headers(response.headers)
+            except Exception:
+                pass
+        try:
+            data = response.json()
         except Exception:
-            pass
-    try:
-        data = response.json()
-    except Exception:
-        data = {"success": False, "error": response.text[:500]}
+            data = {"success": False, "error": response.text[:500]}
 
-    if response.status_code >= 400:
-        detail = ""
-        if isinstance(data, dict):
-            detail = str(data.get("error") or data.get("message") or data.get("detail") or "")
-        detail = detail.strip() or response.text[:500].strip()
-        # Log the response body: it is the only place RapidAPI explains why
-        # a call was rejected (quota vs subscription vs gateway).
+        if response.status_code >= 500 and attempt < retries:
+            detail = str(data.get("error") or data.get("message") or "") if isinstance(data, dict) else ""
+            _log(f"path=/signatures status={response.status_code} elapsed_ms={elapsed_ms} attempt={attempt + 1} retry error={detail[:200]}")
+            delay = SIGNATURES_RETRY_DELAYS[min(attempt, len(SIGNATURES_RETRY_DELAYS) - 1)]
+            time.sleep(delay)
+            attempt += 1
+            continue
+
+        if response.status_code >= 400:
+            detail = ""
+            if isinstance(data, dict):
+                detail = str(data.get("error") or data.get("message") or data.get("detail") or "")
+            detail = detail.strip() or response.text[:500].strip()
+            _log(
+                f"path=/signatures status={response.status_code} "
+                f"elapsed_ms={elapsed_ms} error={detail[:300]}"
+            )
+            raise RuntimeError(
+                f"RapidAPI signer HTTP {response.status_code}: {detail or 'request rejected'}"
+            )
+        if isinstance(data, dict) and data.get("success") is False:
+            raise RuntimeError(str(data.get("error") or data))
+
+        headers = _normalize_headers(data)
         _log(
-            f"path=/signatures status={response.status_code} "
-            f"elapsed_ms={elapsed_ms} error={detail[:300]}"
+            "path=/signatures "
+            f"status={response.status_code} elapsed_ms={elapsed_ms} "
+            f"khronos={headers['x-khronos']} "
+            f"ladon_len={len(headers['x-ladon'])} argus_len={len(headers['x-argus'])} "
+            f"params_type={type(payload.get('params')).__name__} "
+            f"stub_len={len(str(payload.get('stub') or ''))} "
+            f"device_id_set={bool(str(payload.get('device_id') or ''))}"
         )
-        raise RuntimeError(
-            f"RapidAPI signer HTTP {response.status_code}: {detail or 'request rejected'}"
-        )
-    if isinstance(data, dict) and data.get("success") is False:
-        raise RuntimeError(str(data.get("error") or data))
-
-    headers = _normalize_headers(data)
-    _log(
-        "path=/signatures "
-        f"status={response.status_code} elapsed_ms={elapsed_ms} "
-        f"khronos={headers['x-khronos']} "
-        f"ladon_len={len(headers['x-ladon'])} argus_len={len(headers['x-argus'])} "
-        f"params_type={type(payload.get('params')).__name__} "
-        f"stub_len={len(str(payload.get('stub') or ''))} "
-        f"device_id_set={bool(str(payload.get('device_id') or ''))}"
-    )
-    return headers
+        return headers
 
 
 def signature_headers(

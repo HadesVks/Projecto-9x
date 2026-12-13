@@ -307,6 +307,15 @@ def _authenticated_idc_segment(session):
     return _canonical_idc_segment(_session_cookie_value(session, "store-idc"))
 
 
+def _target_idc_webcast_host(session):
+    target_idc = _canonical_idc_segment(_session_cookie_value(session, "tt-target-idc"))
+    if not target_idc or target_idc in ("us-eastred",):
+        return None
+    store_country = _session_cookie_value(session, "store-country-code") or ""
+    suffix = _suffix_for_idc(target_idc, target_idc, store_country)
+    return _canonicalize_tiktok_host(f"webcast16-normal-{target_idc}.{suffix}")
+
+
 def _authenticated_webcast_host(session):
     idc_segment = _authenticated_idc_segment(session)
     if not idc_segment:
@@ -346,6 +355,18 @@ def _authenticated_api_host(session):
     store_country = _session_cookie_value(session, "store-country-code") or ""
     suffix = _suffix_for_idc(idc_segment, target_idc, store_country)
     return _canonicalize_tiktok_host(f"api16-normal-{idc_segment}.{suffix}")
+
+
+def _target_idc_api_hosts(session):
+    target_idc = _canonical_idc_segment(_session_cookie_value(session, "tt-target-idc"))
+    store_country = str(_session_cookie_value(session, "store-country-code") or "").strip().lower()
+    hosts = []
+    if target_idc and target_idc not in ("us-eastred",):
+        suffix = _suffix_for_idc(target_idc, target_idc, store_country)
+        hosts.append(_canonicalize_tiktok_host(f"api16-normal-{target_idc}.{suffix}"))
+    if store_country == "us" or target_idc.startswith("useast"):
+        hosts.extend(["api16-normal-useast8.tiktokv.us", "api16-normal-useast5.tiktokv.us"])
+    return _dedupe_hosts(hosts)
 
 
 def resolve_host(seed_host, session=None, timeout=12, max_hops=8):
@@ -420,6 +441,7 @@ def resolve_api_base_url(session=None, timeout=12):
 def resolve_api_host_candidates(session=None, timeout=12):
     candidates = [
         _authenticated_api_host(session),
+        *_target_idc_api_hosts(session),
     ]
 
     seed_candidates = [
@@ -440,11 +462,12 @@ def resolve_api_host_candidates(session=None, timeout=12):
 
 
 def resolve_webcast_host_candidates(session=None, timeout=12):
-    # Prefer the account/IDC route over UI region. A user may choose priority_region=fr
-    # while their logged-in session is stored in alisg; forcing no1a causes 403s.
+    # Prefer tt-target-idc (actual session routing IDC, e.g. useast5) ahead of store-idc
+    # to avoid hitting 403 on alisg before falling back on every Webcast call.
+    target_host = _target_idc_webcast_host(session)
     authenticated = _authenticated_webcast_host(session)
-    if authenticated:
-        return _dedupe_hosts([authenticated, _region_webcast_host(session)])
+    if target_host or authenticated:
+        return _dedupe_hosts([target_host, authenticated, _region_webcast_host(session)])
 
     candidates = []
     seed_candidates = [

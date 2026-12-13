@@ -38,7 +38,7 @@ export function extractYouTubeTarget(rawTarget) {
         const v = parsed.searchParams.get('v') || '';
         return VID_RE.test(v) ? `https://www.youtube.com/watch?v=${v}` : '';
       }
-      if (parts[0] === 'live' && VID_RE.test(parts[1] || '')) {
+      if ((parts[0] === 'live' || parts[0] === 'shorts') && VID_RE.test(parts[1] || '')) {
         return `https://www.youtube.com/watch?v=${parts[1]}`;
       }
       if (parts[0].startsWith('@') && HANDLE_RE.test(parts[0].slice(1))) {
@@ -105,7 +105,7 @@ export class YouTubeDiscoveryService {
         this.cache.delete(k);
       }
     }
-    while (this.cache.size >= this.maxCacheEntries) {
+    while (this.cache.size > this.maxCacheEntries) {
       const oldestKey = this.cache.keys().next().value;
       if (!oldestKey) break;
       this.cache.delete(oldestKey);
@@ -117,6 +117,9 @@ export class YouTubeDiscoveryService {
     if (!forceRefresh) {
       const hit = this.cache.get(cacheKey);
       if (hit && (now - hit.ts < ttlMs)) {
+        // Refresh LRU recency order
+        this.cache.delete(cacheKey);
+        this.cache.set(cacheKey, hit);
         return {
           ...hit.value,
           cached: true,
@@ -132,12 +135,13 @@ export class YouTubeDiscoveryService {
     const task = (async () => {
       const result = await fetcher();
       if (result && result.success) {
-        this._pruneCache();
+        this.cache.delete(cacheKey);
         this.cache.set(cacheKey, {
           ts: Date.now(),
           ttlMs,
           value: result
         });
+        this._pruneCache();
       }
       return { ...result, cached: false, cacheAgeSec: 0 };
     })();
@@ -176,6 +180,26 @@ export class YouTubeDiscoveryService {
     });
   }
 
+  async searchVideos({ keyword, limit = 18, minViews = 0, shortOnly = false, forceRefresh = false } = {}) {
+    const kw = String(keyword || '').trim();
+    if (!kw) {
+      return { success: false, items: [], blocked: false, error: 'Escribe una palabra clave o tema para buscar clips.' };
+    }
+    const cleanLimit = Math.max(1, Math.min(Number(limit) || 18, 40));
+    const cleanMin = Math.max(0, Number(minViews) || 0);
+    const key = `vod:${kw.toLowerCase()}:${cleanLimit}:${cleanMin}:${shortOnly ? 1 : 0}`;
+
+    return this._cached(key, this.cacheTtlMs, forceRefresh, async () => {
+      const args = [
+        '--search-videos', kw,
+        '--limit', String(cleanLimit),
+        '--min-viewers', String(cleanMin)
+      ];
+      if (shortOnly) args.push('--short-only');
+      return execScraper(args, 25000);
+    });
+  }
+
   async lookupChannel(target, { forceRefresh = false } = {}) {
     const normalized = extractYouTubeTarget(target);
     if (!normalized) {
@@ -206,6 +230,7 @@ export class YouTubeDiscoveryService {
       validPairs.push({ entry, targetUrl });
       metaMap.set(String(entry.handle || '').toLowerCase(), entry);
       metaMap.set(targetUrl.toLowerCase(), entry);
+      metaMap.set(targetUrl.replace(/\/live\/?$/i, '').toLowerCase(), entry);
     }
     const targets = validPairs.map((p) => p.targetUrl);
     if (targets.length === 0) {
@@ -216,7 +241,12 @@ export class YouTubeDiscoveryService {
     const cacheKey = `radar:${sortedKey}`;
 
     return this._cached(cacheKey, this.radarTtlMs, forceRefresh, async () => {
-      const res = await execScraper(['--check-batch', targets.join(',')], 35000);
+      const timeoutMs = Math.max(40000, Math.min(180000, targets.length * 4000 + 10000));
+      const maxWaitSec = Math.max(10, Math.floor((timeoutMs - 6000) / 1000));
+      const res = await execScraper(
+        ['--check-batch', targets.join(','), '--max-wait', String(maxWaitSec)],
+        timeoutMs
+      );
       if (!res.success && (!res.items || res.items.length === 0)) {
         return {
           ...res,
@@ -234,10 +264,14 @@ export class YouTubeDiscoveryService {
         };
       }
 
-      const enriched = (res.items || []).map((item, idx) => {
-        const stored = validPairs[idx]?.entry || {};
-        const byHandle = metaMap.get(String(item.handle || '').toLowerCase())
-          || metaMap.get(String(item.channel_live_url || '').toLowerCase());
+      const rawItems = res.items || [];
+      const sameLength = rawItems.length === validPairs.length;
+      const enriched = rawItems.map((item, idx) => {
+        const handleKey = String(item.handle || '').toLowerCase();
+        const urlKey = String(item.channel_live_url || '').toLowerCase();
+        const baseKey = urlKey.replace(/\/live\/?$/i, '');
+        const byHandle = metaMap.get(handleKey) || metaMap.get(urlKey) || metaMap.get(baseKey);
+        const stored = sameLength ? (validPairs[idx]?.entry || {}) : {};
         const meta = byHandle || stored || {};
         return {
           ...item,

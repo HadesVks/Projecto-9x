@@ -2,15 +2,46 @@ node_modules/
 venv/
 .DS_Store
 *.log
+*.log.*
+/target/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
 
 # Sensitive Credentials & Session files
 .env
+.env.*
+!.env.example
 config.json
+live_analytics.json
+roblox_bridge_config.json
+roblox_links.json
 tiktok/.env
-tiktok/cookies/tiktok_cookies.json
+tiktok/cookies/*.json
 tiktok/accounts/
 tiktok/queue/
 tiktok/logs/
+
+# Runtime data, media & generated caches
+data/
 donations/
+growth_clips/
+cdrama_inbox/
+alerts/cache/
+alerts/tts_cache/
+dance_party/assets/cache/
+dance_party/music/
+remotion_studio/qa_stills/
+/remotion_studio/.bundle_suspense_cache/
+/remotion_studio/public/audio_master.mp3
+/remotion_studio/src/job.json
+.unshite/
+
 __pycache__/
 *.pyc
+
+# Perfil persistente Chromium de Warmup
+.p9x-warmup-*.profile/

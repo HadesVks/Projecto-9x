@@ -8,17 +8,9 @@ import json
 import os
 import sys
 import time
-import webbrowser
-import socket
-import threading
 import urllib.parse
-import base64
 import mimetypes
 import secrets
-import signal
-import shutil
-import subprocess
-from urllib.parse import urlencode
 
 import requests
 try:
@@ -27,10 +19,6 @@ try:
 except Exception:
     curl_requests = None
     curl_exceptions = None
-from packaging import version
-
-if sys.platform == "win32":
-    import winreg
 
 from Libs.domain_routing import (
     attach_webcast_ntp_t0,
@@ -45,18 +33,13 @@ from Libs.domain_routing import (
 from Libs.device_gen import (
     build_live_studio_browser_version,
     fetch_live_studio_latest_version,
-    register_desktop_device_identifiers,
 )
 from Libs.signers import TikTokSigners
-from Libs.rapidapi_quota import (
-    quota_reset_at,
-    quota_updated_at,
-    read_quota,
-)
-try:
-    from Updater import VersionChecker
-except ImportError:
-    VersionChecker = None
+from Libs.app_paths import logs_dir
+
+
+def _runtime_logs_dir():
+    return logs_dir()
 
 
 CURL_CFFI_IMPERSONATE = "chrome"
@@ -66,12 +49,6 @@ def _new_http_session():
     if curl_requests is not None:
         return curl_requests.Session(impersonate=CURL_CFFI_IMPERSONATE)
     return requests.Session()
-
-
-def _http_get(url, **kwargs):
-    if curl_requests is not None:
-        return curl_requests.get(url, impersonate=CURL_CFFI_IMPERSONATE, **kwargs)
-    return requests.get(url, **kwargs)
 
 
 def _is_http_timeout(exc):
@@ -88,74 +65,17 @@ def _is_http_connection_error(exc):
     return isinstance(exc, tuple(connection_types))
 
 
-TOPICS = {
-    "5": "Gaming",
-    "6": "Music",
-    "42": "Chat & Interview",
-    "9": "Beauty & Fashion",
-    "3": "Dance",
-    "13": "Fitness & Sports",
-    "4": "Food",
-    "43": "News & Event",
-    "45": "Education",
-}
-
-REGIONS = [""] + (
-    "af ax al dz as ad ao ai aq ag ar am aw au at az bs bh bd bb by be bz bj bm bt bo bq "
-    "ba bw bv br io bn bg bf bi cv kh cm ca ky cf td cl cn cx cc co km cg cd ck cr ci hr "
-    "cu cw cy cz dk dj dm do ec eg sv et fk fo fj fi fr gf pf tf ga gm ge de "
-    "gh gi gr gl gd gp gu gt gg gn gw gy ht hm va hn hk hu is in id ir iq ie im il it jm "
-    "jp je jo kz ke ki kp kr kw kg la lv lb ls lr ly li lt lu mo mg mw my mv ml mt mh mq "
-    "mr mu yt mx fm md mc mn me ms ma mz mm na nr np nl nc nz ni ne ng nu nf mk mp no om "
-    "pk pw ps pa pg py pe ph pn pl pt pr qa re ro ru rw bl sh kn lc mf pm vc ws sm st sa "
-    "sn rs sc sl sg sx sk si sb so za gs ss es lk sd sr sj se ch sy tw tj tz th tl tg tk "
-    "to tt tn tr tm tc tv ug ua ae gb um us uy uz vu ve vn vg vi wf eh ye zm zw"
-).split()
-
-LIVE_STUDIO_CLIENT_ID = "abad793d-e940-42cb-bc89-e6939b1b3b4d"
-LIVE_STUDIO_REDIRECT_URI = "live-studio-app://login/continue"
-DEFAULT_OS_VERSION = "10.0.26200"
 PASSPORT_WEB_SDK_VERSION = "2.1.9"
 PASSPORT_APP_KEY = "884c28a44b61b78f9d837fc8b0967178"
-
-TT_TICKET_GUARD_PUBLIC_KEY = (
-    "BHTyDu4GfY+Se8QoOlL22ARkOv4aLE5LBCk8eSiJ6K5N5m8Wg3cPeVYWVYNDrJ3hs"
-    "RmaVCgNl/AKbMW67VBievw="
-)
-TT_TICKET_GUARD_VERSION = "2"
-TT_TICKET_GUARD_WEB_VERSION = "1"
-TT_TICKET_GUARD_ITERATION_VERSION = "0"
 LADON_LOCAL_ID = 1877999593
 
-ANCHOR_STATUS_DEFAULT = 0
 ANCHOR_STATUS_PREPARE = 1
 ANCHOR_STATUS_LIVING = 2
 ANCHOR_STATUS_PAUSE = 3
 ANCHOR_STATUS_FINISH = 4
-PING_ANCHOR_TIMEOUT_SECONDS = 2.5
-ROOM_HAS_FINISHED_CODES = {"30003", "30003001"}
+PING_ANCHOR_TIMEOUT_SECONDS = 8.0
 ROOM_IS_LIVING_CODE = "4003150"
-PERCEPTION_VIOLATION_SCENES = (7, 10, 16)
-LOCAL_PROXY_DEFAULT_PORT = 19350
-LOCAL_PROXY_APP_NAME = "live"
-LOCAL_PROXY_STREAM_KEY = "obs"
-LOCAL_PROXY_LISTEN_TIMEOUT_SECONDS = 120
-LOCAL_PROXY_LOG_NAME = "ffmpeg_proxy.log"
-# Dual layout: second signed listener for the portrait (vertical) canvas.
-LOCAL_PROXY_PORTRAIT_DEFAULT_PORT = 19351
-LOCAL_PROXY_PORTRAIT_APP_NAME = "live"
-LOCAL_PROXY_PORTRAIT_STREAM_KEY = "portrait"
-LOCAL_PROXY_PORTRAIT_LOG_NAME = "ffmpeg_proxy_portrait.log"
-ENABLE_STUDIO_STATS_POLLING = True
-ENABLE_ONLINE_AUDIENCE_POLLING = True
 ENABLE_SAFETY_DETAIL_POLLING = True
-# Polling while unfocused: every webcast call costs one RapidAPI /signatures
-# request (~2,660/hour focused while live, which trips the provider-side
-# hourly rate limit and burns the daily quota). When the window is not the
-# active one, display-only pollers stop; the violation monitor keeps
-# running, slower. The anchor heartbeat always runs: pausing it mid-stream
-# risks TikTok tearing the room down server-side.
-UNFOCUSED_VIOLATION_POLL_SECONDS = 60
 
 
 def _is_frozen_build():
@@ -197,7 +117,6 @@ def _user_data_dir():
 
 DEFAULT_COOKIES_PATH = os.path.join(_user_data_dir(), "cookies.json")
 CONFIG_PATH = os.path.join(_user_data_dir(), "config.json")
-RAPIDAPI_SIGNER_DOCS_URL = "https://rapidapi.com/Loukious/api/tiktok-live-studio-api-signer1"
 
 
 def _normalize_configured_path(path, default=DEFAULT_COOKIES_PATH):
@@ -227,11 +146,6 @@ def _load_config_file():
 def _configured_cookies_path(default=DEFAULT_COOKIES_PATH):
     data = _load_config_file()
     return _normalize_configured_path(data.get("cookies_path", default), default=default)
-
-
-def _configured_rapidapi_key():
-    data = _load_config_file()
-    return str(data.get("rapidapi_key", "") or "").strip()
 
 
 class WebcastError(RuntimeError):
@@ -277,37 +191,6 @@ def _audit_violation_list(violation_list_type, data, records, summaries):
             file.write(line)
     except Exception:
         pass
-
-
-def _is_already_ended_payload(payload):
-    if not isinstance(payload, dict):
-        return False
-
-    status_code = payload.get("status_code")
-    data = payload.get("data", {})
-    if not isinstance(data, dict):
-        data = {}
-
-    text = " ".join(
-        str(part or "")
-        for part in (
-            data.get("prompts"),
-            data.get("message"),
-            payload.get("prompts"),
-            payload.get("message"),
-        )
-    ).lower()
-
-    return str(status_code) in ROOM_HAS_FINISHED_CODES and (
-        "ended" in text or "finished" in text or "end" in text
-    )
-
-
-def _is_already_ended_error(exc):
-    if isinstance(exc, WebcastError):
-        return _is_already_ended_payload(exc.payload)
-    text = str(exc).lower()
-    return "live has ended" in text or "room has finished" in text
 
 
 def _param_value(params, name, default=None):
@@ -360,16 +243,6 @@ def _encode_form_body(data):
 def _make_x_ss_stub(data):
     body = _encode_form_body(data)
     return hashlib.md5(body).hexdigest() if body else None
-
-
-def _payload_status_code(payload):
-    if not isinstance(payload, dict):
-        return None
-    return payload.get("status_code")
-
-
-def _is_room_is_living_payload(payload):
-    return str(_payload_status_code(payload)) == ROOM_IS_LIVING_CODE
 
 
 def _is_update_in_lock_payload(payload):
@@ -438,21 +311,87 @@ def _encode_multipart_form_data(fields, files, boundary=None):
     return boundary, b"".join(chunks)
 
 
+def _load_cookies_dict(cookies_path):
+    with open(cookies_path, "r", encoding="utf-8-sig") as file:
+        raw_text = file.read().strip()
+    if not raw_text:
+        raise ValueError("El archivo de cookies está vacío.")
+
+    cookies = {}
+    if raw_text.startswith("[") or raw_text.startswith("{"):
+        parsed = json.loads(raw_text)
+        if isinstance(parsed, dict):
+            if isinstance(parsed.get("cookies"), list):
+                parsed = parsed["cookies"]
+            elif isinstance(parsed.get("data"), list):
+                parsed = parsed["data"]
+            elif "name" in parsed and "value" in parsed:
+                parsed = [parsed]
+            else:
+                for k, v in parsed.items():
+                    if k and isinstance(v, (str, int, float)):
+                        cookies[str(k).strip()] = str(v).strip()
+                return cookies
+        if isinstance(parsed, list):
+            for item in parsed:
+                if not isinstance(item, dict):
+                    continue
+                name = str(item.get("name") or item.get("key") or item.get("Name") or "").strip()
+                val = item.get("value") if "value" in item else item.get("val", item.get("Value", ""))
+                if not name or val is None:
+                    continue
+                val_str = str(val).strip()
+                if val_str or name not in cookies:
+                    cookies[name] = val_str
+            return cookies
+
+    # Fallback: Netscape cookies.txt or HTTP Cookie key=value string
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.lower().startswith("#httponly_"):
+            line = line[len("#httponly_"):]
+        elif line.startswith("#"):
+            continue
+        cols = line.split("\t")
+        if len(cols) >= 7:
+            name = cols[5].strip()
+            val_str = "\t".join(cols[6:]).strip()
+            if name and (val_str or name not in cookies):
+                cookies[name] = val_str
+            continue
+        if "=" in line:
+            cleaned = line[len("cookie:"):].strip() if line.lower().startswith("cookie:") else line
+            for part in cleaned.split(";"):
+                seg = part.strip()
+                if "=" not in seg:
+                    continue
+                k, v = seg.split("=", 1)
+                k = k.strip()
+                v = v.strip()
+                if k and k.lower() not in ("path", "domain", "expires", "max-age", "secure", "httponly", "samesite"):
+                    cookies[k] = v
+
+    if not cookies:
+        raise ValueError("No se encontraron cookies válidas en el archivo.")
+    return cookies
+
+
 class Stream:
     def __init__(self, cookies_path=None):
-        self.s = _new_http_session()
-        self.s.headers.update(build_common_headers(self.s))
         self.roomId = ""
         self.streamId = ""
         self._cached_live_studio_version = None
         self.cookies_path = _normalize_configured_path(cookies_path or _configured_cookies_path())
-        with open(self.cookies_path, "r", encoding="utf-8") as file:
-            cookies_file = json.load(file)
-
-        cookies = {}
-        for cookie in cookies_file:
-            cookies[cookie["name"]] = cookie["value"]
-        self.s.cookies.update(cookies)
+        cookies = _load_cookies_dict(self.cookies_path)
+        self.s = _new_http_session()
+        try:
+            self.s.headers.update(build_common_headers(self.s))
+            self.s.cookies.update(cookies)
+        except Exception:
+            self.s.close()
+            raise
 
     def __enter__(self):
         return self
@@ -504,17 +443,80 @@ class Stream:
             or owner.get("id_str")
             or str(owner.get("id") or "")
         )
+        self.ownerSecUid = str(owner.get("sec_uid") or "")
         has_ids = bool(self.roomId and self.streamId)
         has_push_url = bool(self.streamUrl)
         return has_ids and (has_push_url or not require_stream_url)
 
     def save_cookies(self, path=None):
         path = _normalize_configured_path(path or getattr(self, "cookies_path", "") or _configured_cookies_path())
-        cookies = _export_cookie_jar(self.s.cookies)
-        if cookies:
-            with open(path, "w", encoding="utf-8") as file:
-                json.dump(cookies, file, indent=2)
-        return cookies
+        live_cookies = _export_cookie_jar(self.s.cookies)
+        if not live_cookies:
+            return []
+
+        # Conservar metadatos (domain, expires, httpOnly, secure, sameSite) del archivo existente
+        # y escribir de forma atómica SOLO si cambió algún valor de cookie (evita corrupción por carrera).
+        existing_list = []
+        existing_by_name = {}
+        try:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8-sig") as fh:
+                    raw = json.load(fh)
+                if isinstance(raw, dict) and isinstance(raw.get("cookies"), list):
+                    raw = raw["cookies"]
+                if isinstance(raw, list):
+                    for item in raw:
+                        if isinstance(item, dict) and item.get("name"):
+                            existing_list.append(dict(item))
+                            existing_by_name[str(item["name"])] = existing_list[-1]
+        except Exception:
+            existing_list = []
+            existing_by_name = {}
+
+        changed = not existing_list
+        merged = list(existing_list)
+        for ck in live_cookies:
+            name = str(ck.get("name") or "").strip()
+            val = str(ck.get("value") or "")
+            if not name:
+                continue
+            prev = existing_by_name.get(name)
+            if prev is not None:
+                if str(prev.get("value") or "") != val:
+                    prev["value"] = val
+                    changed = True
+                if ck.get("domain") and not prev.get("domain"):
+                    prev["domain"] = ck["domain"]
+                    changed = True
+                if isinstance(ck.get("expires"), (int, float)) and ck["expires"] > 0:
+                    prev_exp = prev.get("expires", prev.get("expirationDate", -1))
+                    if not isinstance(prev_exp, (int, float)) or prev_exp <= 0 or ck["expires"] > prev_exp:
+                        prev["expires"] = ck["expires"]
+                        changed = True
+            else:
+                merged.append(ck)
+                existing_by_name[name] = ck
+                changed = True
+
+        if not changed:
+            return merged
+
+        tmp_path = f"{path}.{os.getpid()}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as file:
+                json.dump(merged, file, indent=2)
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, path)
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+        return merged
 
     def getLiveStudioLatestVersion(self):
         if not self._cached_live_studio_version:
@@ -573,10 +575,35 @@ class Stream:
         )
         return version, browser_version
 
+    def _effective_timezone_name(self, priority_region=""):
+        if os.environ.get("P9X_DIRECT_MODE") == "1":
+            return "America/Santo_Domingo"
+        reg = self._effective_priority_region(priority_region)
+        tz_map = {
+            "us": "America/Los_Angeles",
+            "ca": "America/Toronto",
+            "mx": "America/Mexico_City",
+            "do": "America/Santo_Domingo",
+            "co": "America/Bogota",
+            "ar": "America/Argentina/Buenos_Aires",
+            "cl": "America/Santiago",
+            "pe": "America/Lima",
+            "br": "America/Sao_Paulo",
+            "es": "Europe/Madrid",
+            "fr": "Europe/Paris",
+            "de": "Europe/Berlin",
+            "gb": "Europe/London",
+            "it": "Europe/Rome",
+            "nl": "Europe/Amsterdam",
+            "pt": "Europe/Lisbon",
+        }
+        return tz_map.get(reg, "America/Los_Angeles")
+
     def _studio_params(self, *, device_id="", install_id="", priority_region=""):
         version = self.getLiveStudioLatestVersion()
         browser_version = build_live_studio_browser_version(version)
         priority_region = self._effective_priority_region(priority_region)
+        tz_name = self._effective_timezone_name(priority_region)
         return {
             "aid": "8311",
             "app_name": "tiktok_live_studio",
@@ -585,7 +612,7 @@ class Stream:
             "channel": "studio",
             "version_code": version,
             "device_platform": "windows",
-            "timezone_name": "Africa/Tunis",
+            "timezone_name": tz_name,
             "screen_width": "1920",
             "screen_height": "1080",
             "browser_language": "en-US",
@@ -610,6 +637,9 @@ class Stream:
         # from TNC/domain dispatch and session cookies. For alisg accounts, forcing
         # priority_region=fr to no1a produces HTTP 403 on heartbeat/safety endpoints.
         hosts = []
+        preferred = getattr(self, "_preferred_webcast_host", "")
+        if preferred:
+            hosts.append(preferred)
         try:
             hosts.extend(resolve_webcast_host_candidates(self.s))
         except Exception:
@@ -745,7 +775,7 @@ class Stream:
             files=files,
             headers=request_headers,
             verify=verify,
-            timeout=timeout,
+            timeout=20 if timeout is None else timeout,
         )
         update_ntp_from_response(t0_ms, response)
         _audit_webcast_request(method, url, params, request_headers, response.status_code)
@@ -787,7 +817,11 @@ class Stream:
 
         for index, candidate_url in enumerate(candidate_urls):
             try:
-                return self._request_json(method, candidate_url, **kwargs)
+                res = self._request_json(method, candidate_url, **kwargs)
+                ok_host = urllib.parse.urlsplit(candidate_url).netloc
+                if ok_host and "webcast" in ok_host:
+                    self._preferred_webcast_host = ok_host
+                return res
             except Exception as exc:
                 last_error = exc
                 if index >= len(candidate_urls) - 1 or not self._is_retryable_request_error(exc):
@@ -869,12 +903,13 @@ class Stream:
         if params.get("priority_region"):
             request_headers["x-tt-store-region"] = params["priority_region"]
 
-        streamInfo = self._request_json(
+        streamInfo = self._request_json_with_webcast_fallback(
             "POST",
             base_url + "webcast/room/create/",
             params=params,
             data=body_encoded,
             headers=request_headers,
+            timeout=25,
         )
         self.lastCreateStreamResponse = streamInfo
 
@@ -883,7 +918,10 @@ class Stream:
                 raise KeyError("stream_url")
             return True
         except KeyError as exc:
-            prompt = streamInfo.get("data", {}).get("prompts") or streamInfo.get("prompts")
+            err_data = streamInfo.get("data") if isinstance(streamInfo, dict) else None
+            prompt = (err_data.get("prompts") if isinstance(err_data, dict) else None) or (
+                streamInfo.get("prompts") if isinstance(streamInfo, dict) else None
+            )
             if not prompt:
                 prompt = "Failed to create stream: " + json.dumps(streamInfo, ensure_ascii=False)[:1000]
             raise RuntimeError(prompt) from exc
@@ -907,6 +945,171 @@ class Stream:
             priority_region=params.get("priority_region", ""),
         )
 
+    def getLiveGoal(
+        self,
+        room_id=0,
+        goal_type=1,
+        goal_scene=1,
+        owner_id="",
+        sec_owner_id="",
+        device_id="",
+        install_id="",
+        priority_region="",
+    ):
+        """Fetch current TikTok native LIVE Goal state via webcast/goal/get/."""
+        base_url = self.getServerUrl()
+        params = self._studio_params(
+            device_id=device_id,
+            install_id=install_id,
+            priority_region=priority_region,
+        )
+        params["type"] = str(int(goal_type))
+        params["goal_scene"] = str(int(goal_scene))
+        resolved_room = str(room_id or self.roomId or "0").strip()
+        params["room_id"] = resolved_room if resolved_room.isdigit() else "0"
+        resolved_owner = str(owner_id or getattr(self, "ownerUserId", "") or "").strip()
+        if resolved_owner.isdigit():
+            params["owner_id"] = resolved_owner
+        resolved_sec = str(sec_owner_id or getattr(self, "ownerSecUid", "") or "").strip()
+        if resolved_sec:
+            params["sec_owner_id"] = resolved_sec
+        return self._signed_get_json(
+            base_url + "webcast/goal/get/",
+            params=params,
+            priority_region=params.get("priority_region", ""),
+        )
+
+    def setLiveGoal(
+        self,
+        description,
+        subgoals=None,
+        room_id=0,
+        status=2,
+        goal_id=None,
+        device_id="",
+        install_id="",
+        priority_region="",
+    ):
+        """Create, activate (status=2 ONGOING) or cancel (status=4) TikTok's native LIVE Goal widget via webcast/goal/commit/."""
+        base_url = self.getServerUrl()
+        params = self._studio_params(
+            device_id=device_id,
+            install_id=install_id,
+            priority_region=priority_region,
+        )
+        rid_int = int(room_id or 0)
+        payload = {
+            "room_id": rid_int,
+            "room_id_str": str(rid_int),
+            "type": 1,
+            "status": int(status),
+            "description": str(description or "")[:80],
+        }
+        if goal_id:
+            gid_int = int(goal_id)
+            payload["goal_id"] = gid_int
+            payload["goal_id_str"] = str(gid_int)
+        if subgoals is not None:
+            payload["subgoals"] = list(subgoals)
+        return self._signed_post_json(
+            base_url + "webcast/goal/commit/",
+            params=params,
+            payload=payload,
+            priority_region=params.get("priority_region", ""),
+        )
+
+    def pinLiveGoal(
+        self,
+        room_id,
+        goal_id,
+        sub_goal_id=None,
+        goal_type=1,
+        device_id="",
+        install_id="",
+        priority_region="",
+    ):
+        """Pin TikTok's native LIVE Goal subgoal card onto the live room screen via webcast/goal/pin/."""
+        base_url = self.getServerUrl()
+        params = self._studio_params(
+            device_id=device_id,
+            install_id=install_id,
+            priority_region=priority_region,
+        )
+        rid_int = int(room_id or 0)
+        gid_int = int(goal_id or 0)
+        payload = {
+            "room_id": rid_int,
+            "room_id_str": str(rid_int),
+            "goal_id": gid_int,
+            "goal_id_str": str(gid_int),
+            "type": int(goal_type),
+        }
+        if sub_goal_id:
+            sg_int = int(sub_goal_id)
+            payload["sub_goal_id"] = sg_int
+            payload["sub_goal_id_str"] = str(sg_int)
+        return self._signed_post_json(
+            base_url + "webcast/goal/pin/",
+            params=params,
+            payload=payload,
+            priority_region=params.get("priority_region", ""),
+        )
+
+    def getGameTagCandidates(self, query="Roblox", device_id="", install_id="", priority_region=""):
+        """Query LIVE Studio hashtag_list endpoint for matching game_tag_id entries."""
+        base_url = self.getServerUrl()
+        self._apply_live_studio_headers()
+        common_params = self._studio_params(
+            device_id=device_id,
+            install_id=install_id,
+            priority_region=priority_region,
+        )
+        matches = []
+        raw_sources = {}
+        q_lower = str(query or "").strip().lower()
+
+        def _collect_tags(obj, source_name):
+            if isinstance(obj, dict):
+                title = str(
+                    obj.get("show_name")
+                    or obj.get("full_name")
+                    or obj.get("title")
+                    or obj.get("name")
+                    or obj.get("game_name")
+                    or ""
+                ).strip()
+                tag_id = obj.get("id") or obj.get("game_tag_id") or obj.get("tag_id")
+                if title and tag_id not in (None, "", 0, "0"):
+                    if not q_lower or q_lower in title.lower():
+                        matches.append({"source": source_name, "id": str(tag_id), "name": title})
+                for v in obj.values():
+                    _collect_tags(v, source_name)
+            elif isinstance(obj, list):
+                for item in obj:
+                    _collect_tags(item, source_name)
+
+        ep_params = {**common_params, "live_studio": "1"}
+        try:
+            payload = self._signed_get_json(
+                base_url + "webcast/room/hashtag/list/",
+                params=ep_params,
+                priority_region=ep_params.get("priority_region", ""),
+            )
+            data = payload.get("data", {}) if isinstance(payload, dict) else {}
+            raw_sources["hashtag_list"] = list(data.keys()) if isinstance(data, dict) else type(data).__name__
+            _collect_tags(data, "hashtag_list")
+        except Exception as exc:
+            raw_sources["hashtag_list"] = f"err:{str(exc)[:120]}"
+
+        dedup = []
+        seen = set()
+        for m in matches:
+            k = (m["id"], m["name"].lower())
+            if k not in seen:
+                seen.add(k)
+                dedup.append(m)
+        return {"ok": True, "query": query, "matches": dedup, "sources": raw_sources}
+
     def getContinuableStreamInfo(self, device_id="", install_id="", priority_region=""):
         base_url = self.getServerUrl()
         last_payload = None
@@ -928,8 +1131,8 @@ class Stream:
             room = data.get("room") if isinstance(data, dict) else None
             if not isinstance(room, dict) or not room:
                 message = (
-                    payload.get("message")
-                    or data.get("message") if isinstance(data, dict) else None
+                    (payload.get("message") if isinstance(payload, dict) else None)
+                    or (data.get("message") if isinstance(data, dict) else None)
                 )
                 last_reason = message or last_reason
                 continue
@@ -1526,7 +1729,7 @@ class Stream:
         if not isinstance(records, list):
             records = []
 
-        active_records = records if violation_list_type == 0 else []
+        active_records = self._active_eco_violation_records(payload) if violation_list_type == 0 else []
         active_ids = [
             self._eco_violation_id(record)
             for record in active_records
@@ -1708,30 +1911,103 @@ class Stream:
             },
         }
 
+    def getStandingScore(
+        self,
+        device_id="",
+        install_id="",
+        priority_region="",
+        include_permissions=True,
+        include_transactions=True,
+        page_size=10,
+    ):
+        """Fetch TikTok LIVE Standing Score (0-100), revoked permissions and score history via webcast/standingscore/*."""
+        base_url = self.getServerUrl()
+        params = self._studio_params(
+            device_id=device_id,
+            install_id=install_id,
+            priority_region=priority_region,
+        )
+        eff_region = params.get("priority_region", "")
+        errors = []
+
+        user_data = {}
+        try:
+            u_resp = self._signed_post_json(
+                base_url + "webcast/standingscore/user_score/",
+                params=dict(params),
+                payload={},
+                priority_region=eff_region,
+            )
+            if isinstance(u_resp, dict) and u_resp.get("status_code") == 0:
+                user_data = u_resp.get("data") or {}
+            elif isinstance(u_resp, dict):
+                errors.append(f"user_score status={u_resp.get('status_code')}")
+        except Exception as exc:
+            errors.append(f"user_score: {exc}")
+
+        perm_data = {}
+        if include_permissions:
+            try:
+                p_resp = self._signed_post_json(
+                    base_url + "webcast/standingscore/get_score_and_permission/",
+                    params=dict(params),
+                    payload={},
+                    priority_region=eff_region,
+                )
+                if isinstance(p_resp, dict) and p_resp.get("status_code") == 0:
+                    perm_data = p_resp.get("data") or {}
+                elif isinstance(p_resp, dict):
+                    errors.append(f"score_and_permission status={p_resp.get('status_code')}")
+            except Exception as exc:
+                errors.append(f"score_and_permission: {exc}")
+
+        tx_data = {}
+        if include_transactions:
+            try:
+                t_resp = self._signed_post_json(
+                    base_url + "webcast/standingscore/fetch_transaction_record/",
+                    params=dict(params),
+                    payload={"page_num": 0, "page_size": int(page_size)},
+                    priority_region=eff_region,
+                )
+                if isinstance(t_resp, dict) and t_resp.get("status_code") == 0:
+                    tx_data = t_resp.get("data") or {}
+                elif isinstance(t_resp, dict):
+                    errors.append(f"transaction_record status={t_resp.get('status_code')}")
+            except Exception as exc:
+                errors.append(f"transaction_record: {exc}")
+
+        raw_score = user_data.get("user_score")
+        if raw_score is None:
+            raw_score = perm_data.get("user_score")
+        score = int(raw_score) if isinstance(raw_score, (int, float)) else None
+
+        revoked = perm_data.get("revoked_permissions_list")
+        if not isinstance(revoked, list):
+            revoked = []
+
+        tx_list = tx_data.get("transaction_record_list")
+        if not isinstance(tx_list, list):
+            tx_list = []
+
+        return {
+            "user_score": score,
+            "alarm_type": int(user_data.get("alarm_type") or 0),
+            "alarm_end_time": int(user_data.get("alarm_end_time") or 0),
+            "latest_updated_time": int(user_data.get("latest_updated_time") or 0),
+            "perception_list": user_data.get("perception_list") if isinstance(user_data.get("perception_list"), list) else [],
+            "revoked_permissions": revoked,
+            "transactions_total": int(tx_data.get("total_num") or len(tx_list)),
+            "transactions": tx_list,
+            "errors": errors,
+        }
+
     def getServerUrl(self):
         return resolve_webcast_base_url(self.s)
 
-    def getAccountInfo(self, device_id="", install_id="", priority_region="", last_time_hashtag_id="5"):
+    def getAccountInfo(self, device_id="", install_id="", priority_region="", last_time_hashtag_id="5", include_dual=True):
         base_url = self.getServerUrl()
-        version = self.getLiveStudioLatestVersion()
-        browser_version = build_live_studio_browser_version(version)
-        self.s.headers.update(
-            {
-                "user-agent": f"Mozilla/{browser_version}",
-                "accept": "application/json, text/plain, */*",
-                "accept-language": "en-US",
-                "content-type": "application/x-www-form-urlencoded; charset=UTF-8",
-                "sec-fetch-dest": "empty",
-                "sec-fetch-mode": "cors",
-                "sec-fetch-site": "cross-site",
-                "sec-fetch-storage-access": "active",
-                "X-SS-DP": "",
-                "sdk_aid": "8311",
-                "sec-ch-ua": '"Not.A/Brand";v="99", "Chromium";v="136"',
-                "sec-ch-ua-mobile": "?0",
-                "sec-ch-ua-platform": '"Windows"',
-            }
-        )
+        self._apply_live_studio_headers()
 
         verify_fp = f"verify_{device_id}" if device_id else "verify_0"
         account_params = _apply_passport_sdk_signature(
@@ -1743,12 +2019,53 @@ class Stream:
                 "verifyFp": verify_fp,
             }
         )
-        account_payload = self._signed_get_json(
-            build_endpoint("api.tiktokv.com", "passport/account/info/v2/", self.s),
-            params=account_params,
-            priority_region=priority_region,
-        )
+        primary_passport_url = build_endpoint("api.tiktokv.com", "passport/account/info/v2/", self.s)
+        account_payload = {}
+        primary_exc = None
+        try:
+            account_payload = self._signed_get_json(
+                primary_passport_url,
+                params=account_params,
+                priority_region=priority_region,
+            )
+        except Exception as exc:
+            primary_exc = exc
+
+        def _has_account_identity(data_obj):
+            if not isinstance(data_obj, dict):
+                return False
+            uid_val = str(data_obj.get("user_id_str") or data_obj.get("user_id") or "").strip()
+            return bool(data_obj.get("username") or data_obj.get("screen_name") or (uid_val and uid_val != "0"))
+
         account_data = account_payload.get("data", {}) if isinstance(account_payload, dict) else {}
+        idc_mismatch = bool(primary_exc) or (
+            isinstance(account_data, dict)
+            and bool(account_data.get("error_code"))
+            and not _has_account_identity(account_data)
+        )
+        if idc_mismatch:
+            tried_urls = {primary_passport_url}
+            for api_host in resolve_api_host_candidates(self.s):
+                cand_url = f"https://{api_host}/passport/account/info/v2/"
+                if cand_url in tried_urls:
+                    continue
+                tried_urls.add(cand_url)
+                try:
+                    cand_payload = self._signed_get_json(
+                        cand_url,
+                        params=account_params,
+                        priority_region=priority_region,
+                    )
+                    cand_data = cand_payload.get("data", {}) if isinstance(cand_payload, dict) else {}
+                    if _has_account_identity(cand_data):
+                        account_payload = cand_payload
+                        account_data = cand_data
+                        primary_exc = None
+                        break
+                except Exception:
+                    continue
+            if primary_exc is not None and not account_data:
+                raise primary_exc
         common_params = self._studio_params(
             device_id=device_id,
             install_id=install_id,
@@ -1776,41 +2093,50 @@ class Stream:
             priority_region=priority_region,
         )
 
-        # Scene=1 is what TikTok LIVE Studio queries to decide whether the
-        # dual layout button is shown at all; verified against Charles
-        # captures: accounts with dual access return allow_multi_stream=true
-        # here, accounts without return false.
-        dual_params = dict(common_params)
-        dual_params["scene"] = "1"
-        dual_create_info = self._signed_get_json(
-            base_url + "webcast/game/basic/create_info/",
-            params=dual_params,
-            priority_region=priority_region,
-        )
+        dual_data = {}
+        if include_dual:
+            # Scene=1 is what TikTok LIVE Studio queries to decide whether the
+            # dual layout button is shown at all; verified against Charles
+            # captures: accounts with dual access return allow_multi_stream=true
+            # here, accounts without return false.
+            dual_params = dict(common_params)
+            dual_params["scene"] = "1"
+            dual_create_info = self._signed_get_json(
+                base_url + "webcast/game/basic/create_info/",
+                params=dual_params,
+                priority_region=priority_region,
+            )
+            dual_data = dual_create_info.get("data", {}) if isinstance(dual_create_info, dict) else {}
 
         create_data = create_info.get("data", {}) if isinstance(create_info, dict) else {}
         game_data = game_create_info.get("data", {}) if isinstance(game_create_info, dict) else {}
-        dual_data = dual_create_info.get("data", {}) if isinstance(dual_create_info, dict) else {}
 
         # New-user sensitive-feature restriction: dual layout stays locked
         # until the account has gone LIVE enough 25-minute sessions.
         # /webcast/anchor_tool/threshold/check/ -> {allowed, dual_canvas_used,
         # days_to_reach}. Trailing slash avoids a 301 redirect.
         threshold = {}
-        try:
-            threshold_payload = self._signed_get_json(
-                base_url + "webcast/anchor_tool/threshold/check/",
-                params=dict(common_params),
-                priority_region=priority_region,
-            )
-            if isinstance(threshold_payload, dict):
-                threshold = threshold_payload.get("data") or {}
-        except Exception:
-            threshold = {}
+        if include_dual:
+            try:
+                threshold_payload = self._signed_get_json(
+                    base_url + "webcast/anchor_tool/threshold/check/",
+                    params=dict(common_params),
+                    priority_region=priority_region,
+                )
+                if isinstance(threshold_payload, dict):
+                    threshold = threshold_payload.get("data") or {}
+            except Exception:
+                threshold = {}
 
         ban_status = create_data.get("ban_status") or {}
         advanced_ban_status = create_data.get("advanced_live_ban_status") or {}
         block_status = create_data.get("block_status", 0)
+        live_scenario = create_data.get("live_scenario") or {}
+        has_studio_perm = bool(
+            live_scenario.get("enable_live_studio", False)
+            or live_scenario.get("enable_live_video", False)
+            or game_data.get("is_game_anchor", False)
+        )
         can_go_live = all(
             [
                 not create_data.get("golive_locale_restricted", False),
@@ -1818,6 +2144,7 @@ class Stream:
                 not advanced_ban_status.get("is_ban", False),
                 block_status in (0, "0", None),
                 game_data.get("has_live_studio_login", False),
+                has_studio_perm,
             ]
         )
 
@@ -1832,6 +2159,8 @@ class Stream:
             status_parts.append(f"Blocked {block_status}")
         if create_data.get("golive_locale_restricted"):
             status_parts.append("Locale restricted")
+        if not can_go_live and (not game_data.get("has_live_studio_login", False) or not has_studio_perm):
+            status_parts.append("Sin permiso LIVE Studio")
 
         return {
             "account": account_data,
@@ -1881,7 +2210,6 @@ class Stream:
             "pragma": "no-cache",
             "cache-control": "no-cache",
         }
-        priority_region = params.get("priority_region")
         if params.get("priority_region"):
             request_headers["x-tt-store-region"] = params["priority_region"]
 
@@ -1894,15 +2222,6 @@ class Stream:
         )
 
         return thumbnailInfo.get("data", {}).get("uri", "")
-
-
-def _build_ticket_guard_headers():
-    return {
-        "tt-ticket-guard-public-key": TT_TICKET_GUARD_PUBLIC_KEY,
-        "tt-ticket-guard-version": TT_TICKET_GUARD_VERSION,
-        "tt-ticket-guard-web-version": TT_TICKET_GUARD_WEB_VERSION,
-        "tt-ticket-guard-iteration-version": TT_TICKET_GUARD_ITERATION_VERSION,
-    }
 
 
 def _passport_xor5_qs(keys):
@@ -1965,67 +2284,6 @@ def _apply_passport_sdk_signature(params, data=None):
     signed.pop("qs", None)
     signed.update(_passport_sdk_signature(signed, data=data))
     return signed
-
-
-def _random_qr_client_secret(length=8):
-    alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-    return "".join(secrets.choice(alphabet) for _ in range(length))
-
-
-def _inject_qr_client_secret(qrcode_index_url, client_secret):
-    if not qrcode_index_url or not client_secret:
-        return qrcode_index_url
-
-    decoded = urllib.parse.unquote(str(qrcode_index_url))
-    base, separator, query = decoded.partition("?")
-    if not separator:
-        return qrcode_index_url
-
-    values = urllib.parse.parse_qs(query, keep_blank_values=True)
-    next_url = (values.get("next_url") or [""])[0]
-    if not next_url:
-        return qrcode_index_url
-
-    joiner = "&" if "?" in next_url else "?"
-    values["next_url"] = [f"{next_url}{joiner}client_secret={urllib.parse.quote(client_secret)}"]
-    return base + "?" + urllib.parse.urlencode(values, doseq=True)
-
-
-def _qrcode_png_base64(value):
-    if not value:
-        return ""
-    try:
-        import io
-        import qrcode
-
-        image = qrcode.make(value)
-        buffer = io.BytesIO()
-        image.save(buffer, format="PNG")
-        return base64.b64encode(buffer.getvalue()).decode("ascii")
-    except Exception:
-        return ""
-
-
-def _dedupe_hosts(hosts):
-    seen = set()
-    out = []
-    for host in hosts:
-        host = str(host or "").strip()
-        if host and host not in seen:
-            seen.add(host)
-            out.append(host)
-    return out
-
-
-def _build_onetap_auth_url(state, nonce, ticket):
-    params = {
-        "state": state,
-        "nonce": nonce,
-        "ticket": ticket,
-        "client_id": LIVE_STUDIO_CLIENT_ID,
-        "redirect_uri": LIVE_STUDIO_REDIRECT_URI,
-    }
-    return "https://www.tiktok.com/ucenter_web/onetap_auth?" + urlencode(params)
 
 
 def _export_cookie_jar(cookie_jar):

@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Projecto 9x — Overlay de Alertas GIF</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: transparent;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    body.bg-dark {
+      background: radial-gradient(circle at 50% 25%, #16213e 0%, #090d16 100%);
+    }
+    .stage {
+      position: relative;
+      width: 100%;
+      height: 100%;
+      padding: 24px;
+      display: flex;
+      pointer-events: none;
+    }
+    .stage.pos-top_center { align-items: flex-start; justify-content: center; }
+    .stage.pos-top_left { align-items: flex-start; justify-content: flex-start; }
+    .stage.pos-top_right { align-items: flex-start; justify-content: flex-end; }
+    .stage.pos-center { align-items: center; justify-content: center; }
+    .stage.pos-bottom_center { align-items: flex-end; justify-content: center; }
+
+    .alert-card {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+      opacity: 0;
+      transform: translateY(-16px) scale(0.82);
+      transition: opacity 0.28s ease, transform 0.34s cubic-bezier(0.22, 1.28, 0.36, 1);
+      max-width: 92vw;
+    }
+    .stage.pos-bottom_center .alert-card {
+      flex-direction: column-reverse;
+      transform: translateY(16px) scale(0.82);
+    }
+    .alert-card.visible {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+    .gif-wrap {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      filter: drop-shadow(0 8px 24px rgba(0, 0, 0, 0.65));
+    }
+    .gif-wrap img {
+      display: block;
+      object-fit: contain;
+      border-radius: 12px;
+    }
+    .caption-pill {
+      background: rgba(12, 18, 32, 0.88);
+      border: 2px solid rgba(0, 242, 254, 0.72);
+      box-shadow: 0 6px 24px rgba(0, 0, 0, 0.6), 0 0 18px rgba(254, 44, 85, 0.28);
+      color: #ffffff;
+      font-weight: 800;
+      font-size: 1.15rem;
+      line-height: 1.3;
+      text-align: center;
+      padding: 8px 16px;
+      border-radius: 12px;
+      max-width: 520px;
+      word-break: break-word;
+      text-shadow: 0 2px 6px rgba(0, 0, 0, 0.85);
+    }
+    .embed-status {
+      position: fixed;
+      bottom: 8px;
+      right: 10px;
+      font-size: 11px;
+      color: rgba(255, 255, 255, 0.55);
+      background: rgba(0, 0, 0, 0.45);
+      padding: 3px 8px;
+      border-radius: 999px;
+      display: none;
+    }
+    body.show-status .embed-status { display: block; }
+  </style>
+</head>
+<body>
+  <div id="stage" class="stage pos-top_center">
+    <div id="alertCard" class="alert-card">
+      <div class="gif-wrap">
+        <img id="alertGif" alt="" style="display: none;" />
+      </div>
+      <div id="alertCaption" class="caption-pill" style="display: none;"></div>
+    </div>
+  </div>
+  <div id="statusBadge" class="embed-status">Conectando...</div>
+
+  <script>
+    (function () {
+      const params = new URLSearchParams(window.location.search);
+      const pathParts = window.location.pathname.split('/').filter(Boolean);
+      const pathStream = pathParts[0] === 'overlay' && pathParts[1] ? pathParts[1] : '';
+      const targetStream = params.get('stream') || pathStream || 'all';
+      const key = params.get('key') || '';
+      const isEmbed = params.get('embed') === '1';
+
+      if (params.get('bg') === 'dark' || isEmbed) {
+        document.body.classList.add('bg-dark');
+      }
+      if (isEmbed || params.get('debug') === '1') {
+        document.body.classList.add('show-status');
+      }
+
+      const stage = document.getElementById('stage');
+      const card = document.getElementById('alertCard');
+      const gifEl = document.getElementById('alertGif');
+      const captionEl = document.getElementById('alertCaption');
+      const statusBadge = document.getElementById('statusBadge');
+
+      let overlayCfg = {
+        position: 'top_center',
+        sizePx: 200,
+        showText: true,
+        soundEnabled: true,
+        defaultSoundUrl: ''
+      };
+      let hideTimer = null;
+      let audioCtx = null;
+      let audioPlayer = null;
+
+      function resolveStageSize(rawSizePx) {
+        const base = Number(rawSizePx) || Number(overlayCfg.sizePx) || 200;
+        return isEmbed ? Math.round(Math.max(76, Math.min(180, base * 0.6))) : base;
+      }
+
+      function applyStageLayout(pos, sizePx) {
+        const cleanPos = ['top_left', 'top_center', 'top_right', 'center', 'bottom_center'].includes(pos)
+          ? pos
+          : 'top_center';
+        stage.className = 'stage pos-' + cleanPos;
+        const sz = isEmbed
+          ? Math.max(72, Math.min(200, resolveStageSize(sizePx)))
+          : Math.max(96, Math.min(360, resolveStageSize(sizePx)));
+        gifEl.style.width = sz + 'px';
+        gifEl.style.height = sz + 'px';
+      }
+
+      function playChime(soundUrl) {
+        if (overlayCfg.soundEnabled === false || params.get('mute') === '1') return;
+        const chosenUrl = soundUrl || overlayCfg.defaultSoundUrl || '';
+        if (chosenUrl) {
+          try {
+            if (audioPlayer) {
+              audioPlayer.pause();
+              audioPlayer.currentTime = 0;
+            }
+            audioPlayer = new Audio(chosenUrl);
+            audioPlayer.volume = 0.75;
+            audioPlayer.play().catch(function () {});
+            return;
+          } catch {}
+        }
+        try {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (!Ctx) return;
+          if (!audioCtx) audioCtx = new Ctx();
+          if (audioCtx.state === 'suspended') audioCtx.resume().catch(function () {});
+          const now = audioCtx.currentTime;
+          [587.33, 880].forEach(function (freq, idx) {
+            const osc = audioCtx.createOscillator();
+            const gain = audioCtx.createGain();
+            osc.type = 'triangle';
+            osc.frequency.setValueAtTime(freq, now + idx * 0.08);
+            gain.gain.setValueAtTime(0.001, now + idx * 0.08);
+            gain.gain.exponentialRampToValueAtTime(0.11, now + idx * 0.08 + 0.02);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now + idx * 0.08 + 0.24);
+            osc.connect(gain);
+            gain.connect(audioCtx.destination);
+            osc.start(now + idx * 0.08);
+            osc.stop(now + idx * 0.08 + 0.26);
+          });
+        } catch {}
+      }
+
+      function matchesTarget(alertStreamId) {
+        if (!targetStream || targetStream === 'all') return true;
+        return alertStreamId === targetStream || alertStreamId === 'preview';
+      }
+
+      function showAlert(alertObj) {
+        if (!alertObj || !matchesTarget(alertObj.streamId)) return;
+        if (hideTimer) {
+          clearTimeout(hideTimer);
+          hideTimer = null;
+        }
+        const pos = alertObj.position || overlayCfg.position || 'top_center';
+        applyStageLayout(pos, alertObj.sizePx || overlayCfg.sizePx);
+
+        const gifUrl = alertObj.gif?.url || '';
+        if (gifUrl) {
+          // Cache-buster suave para reiniciar animación GIF desde frame 0 en cada alerta
+          const sep = gifUrl.includes('?') ? '&' : '?';
+          gifEl.src = gifUrl + sep + 't=' + Date.now();
+          gifEl.style.display = 'block';
+        } else {
+          gifEl.style.display = 'none';
+        }
+
+        const text = alertObj.singleLineCaption || alertObj.captionText || '';
+        const shouldShowText = alertObj.showText !== undefined ? alertObj.showText !== false : overlayCfg.showText !== false;
+        if (text && shouldShowText) {
+          captionEl.textContent = text;
+          captionEl.style.display = 'block';
+        } else {
+          captionEl.textContent = '';
+          captionEl.style.display = 'none';
+        }
+
+        card.classList.add('visible');
+        playChime(alertObj.soundUrl);
+
+        const ms = Math.max(1500, (Number(alertObj.durationSec) || 4) * 1000);
+        hideTimer = setTimeout(function () {
+          card.classList.remove('visible');
+        }, ms);
+      }
+
+      function clearAlert(payload) {
+        if (payload && !matchesTarget(payload.streamId)) return;
+        if (hideTimer) {
+          clearTimeout(hideTimer);
+          hideTimer = null;
+        }
+        card.classList.remove('visible');
+      }
+
+      function connect() {
+        const qs = key ? ('?key=' + encodeURIComponent(key)) : '';
+        const es = new EventSource('/api/overlay/events' + qs);
+
+        es.onopen = function () {
+          statusBadge.textContent = 'Overlay listo (' + targetStream + ')';
+        };
+        es.onerror = function () {
+          statusBadge.textContent = 'Reconectando overlay...';
+        };
+        es.addEventListener('overlay_init', function (ev) {
+          try {
+            const data = JSON.parse(ev.data);
+            if (data.config) {
+              overlayCfg = Object.assign({}, overlayCfg, data.config);
+              applyStageLayout(overlayCfg.position, overlayCfg.sizePx);
+            }
+            if (data.active && typeof data.active === 'object') {
+              const vals = Object.values(data.active);
+              const hit = vals.find(function (a) { return matchesTarget(a.streamId); });
+              if (hit) showAlert(hit);
+            }
+          } catch {}
+        });
+        es.addEventListener('alerts_overlay_config', function (ev) {
+          try {
+            overlayCfg = Object.assign({}, overlayCfg, JSON.parse(ev.data));
+            applyStageLayout(overlayCfg.position, overlayCfg.sizePx);
+            if (overlayCfg.showText === false) {
+              captionEl.style.display = 'none';
+            }
+          } catch {}
+        });
+        es.addEventListener('alert_trigger', function (ev) {
+          try {
+            showAlert(JSON.parse(ev.data));
+          } catch {}
+        });
+        es.addEventListener('alert_clear', function (ev) {
+          try {
+            clearAlert(JSON.parse(ev.data));
+          } catch {}
+        });
+
+        const ttsQueue = [];
+        let ttsPlaying = false;
+        function playNextTts() {
+          if (ttsPlaying || !ttsQueue.length) return;
+          if (params.get('mute') === '1' || params.get('notts') === '1') {
+            ttsQueue.length = 0;
+            return;
+          }
+          const item = ttsQueue.shift();
+          if (!item || !item.audioUrl) return;
+          ttsPlaying = true;
+          try {
+            const a = new Audio(item.audioUrl);
+            a.volume = Math.max(0.1, Math.min(1, (Number(item.volumePct) || 90) / 100));
+            const done = function () {
+              ttsPlaying = false;
+              playNextTts();
+            };
+            a.onended = done;
+            a.onerror = done;
+            a.play().catch(done);
+          } catch {
+            ttsPlaying = false;
+            playNextTts();
+          }
+        }
+        es.addEventListener('tts_speak', function (ev) {
+          try {
+            const payload = JSON.parse(ev.data);
+            if (!payload || !payload.audioUrl) return;
+            if (!matchesTarget(payload.streamId) && payload.streamId !== 'all') return;
+            ttsQueue.push(payload);
+            if (ttsQueue.length > 8) ttsQueue.shift();
+            playNextTts();
+          } catch {}
+        });
+      }
+
+      applyStageLayout(overlayCfg.position, overlayCfg.sizePx);
+      connect();
+    })();
+  </script>
+</body>
+</html>

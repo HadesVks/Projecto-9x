@@ -1,14 +1,16 @@
 import { execFile } from 'child_process';
 import { EventEmitter } from 'events';
 import util from 'util';
+import { extractYouTubeTarget } from './youtube_scraper.js';
 
 const execFileAsync = util.promisify(execFile);
 
 export class ChannelMonitor extends EventEmitter {
-  constructor(store, manager) {
+  constructor(store, manager, discovery = null) {
     super();
     this.store = store;
     this.manager = manager;
+    this.discovery = discovery;
     this.runtime = new Map(); // monitorId -> { state, lastCheckedAt, lastMessage, activeStreamId, lastTitle }
     this.timers = new Map();
     this.inFlight = new Set();
@@ -35,7 +37,7 @@ export class ChannelMonitor extends EventEmitter {
     let changed = false;
     for (const [monId, rt] of this.runtime.entries()) {
       if (rt.activeStreamId === summary.id) {
-        if (['idle', 'finished', 'error'].includes(summary.status)) {
+        if (['idle', 'stopped', 'finished', 'error'].includes(summary.status)) {
           rt.activeStreamId = null;
           rt.state = 'idle';
           rt.lastMessage = summary.status === 'finished'
@@ -62,7 +64,12 @@ export class ChannelMonitor extends EventEmitter {
   }
 
   listWithStatus() {
-    return this.store.listMonitors().map((m) => {
+    const monitors = this.store.listMonitors();
+    const validIds = new Set(monitors.map((m) => m.id));
+    for (const rtId of this.runtime.keys()) {
+      if (!validIds.has(rtId)) this.runtime.delete(rtId);
+    }
+    return monitors.map((m) => {
       const rt = this._getRt(m.id);
       return {
         ...m,
@@ -80,9 +87,12 @@ export class ChannelMonitor extends EventEmitter {
 
   startAll() {
     this.stopped = false;
-    for (const mon of this.store.listMonitors()) {
-      this._scheduleMonitor(mon);
-    }
+    const monitors = this.store.listMonitors();
+    monitors.forEach((mon, idx) => {
+      const baseMs = Math.max(30, Number(mon.checkIntervalSec) || 60) * 1000;
+      const staggerMs = Math.min(6000, idx * 750);
+      this._scheduleMonitor(mon, baseMs + staggerMs);
+    });
   }
 
   stop() {
@@ -125,12 +135,18 @@ export class ChannelMonitor extends EventEmitter {
       : Math.max(30, Number(mon.checkIntervalSec) || 60) * 1000;
 
     const timer = setTimeout(async () => {
-      if (this.stopped) return;
-      const latest = this.store.listMonitors().find((m) => m.id === mon.id);
-      if (!latest || !latest.enabled) return;
-      await this.checkNow(mon.id, false);
-      this._scheduleMonitor(latest);
+      if (this.stopped || this.timers.get(mon.id) !== timer) return;
+      const before = this.store.listMonitors().find((m) => m.id === mon.id);
+      if (!before || !before.enabled) return;
+      try {
+        await this.checkNow(mon.id, false);
+      } catch {}
+      if (this.stopped || this.timers.get(mon.id) !== timer) return;
+      const after = this.store.listMonitors().find((m) => m.id === mon.id);
+      if (!after || !after.enabled) return;
+      this._scheduleMonitor(after);
     }, waitMs);
+    timer.unref?.();
 
     this.timers.set(mon.id, timer);
   }
@@ -142,14 +158,21 @@ export class ChannelMonitor extends EventEmitter {
 
     const rt = this._getRt(id);
     if (rt.activeStreamId) {
-      rt.state = 'live';
-      rt.lastMessage = `Emitiendo en slot #${rt.activeStreamId}`;
-      this.emitUpdate();
-      return rt;
+      const activeStream = typeof this.manager.listStreams === 'function'
+        ? this.manager.listStreams().find((s) => s.id === rt.activeStreamId)
+        : null;
+      if (activeStream && ['checking', 'starting', 'running', 'reconnecting', 'stopping'].includes(activeStream.status)) {
+        rt.state = 'live';
+        rt.lastMessage = `Emitiendo en slot #${rt.activeStreamId}`;
+        this.emitUpdate();
+        return rt;
+      }
+      // Recovers if stream vanished without delivering a terminal event
+      rt.activeStreamId = null;
     }
 
     if (forceResetTriggered) {
-      this.store.updateMonitor(id, { lastTriggeredVideoId: '' });
+      this.store.setMonitorLastTriggeredVideoId(id, '');
     }
 
     const account = this.store.getAccountRaw(mon.accountId);
@@ -157,6 +180,18 @@ export class ChannelMonitor extends EventEmitter {
       rt.state = 'error';
       rt.lastCheckedAt = new Date().toISOString();
       rt.lastMessage = 'Cuenta destino no existe';
+      this.emitUpdate();
+      return rt;
+    }
+
+    if (
+      account.platform === 'tiktok' &&
+      account.verified === false &&
+      /Sin permiso/i.test(String(account.statusText || ''))
+    ) {
+      rt.state = 'error';
+      rt.lastCheckedAt = new Date().toISOString();
+      rt.lastMessage = `Cuenta @${account.username || account.name} sin permiso LIVE (pausa o cambia de cuenta)`;
       this.emitUpdate();
       return rt;
     }
@@ -175,22 +210,48 @@ export class ChannelMonitor extends EventEmitter {
     this.emitUpdate();
 
     try {
-      const { stdout } = await execFileAsync('yt-dlp', [
-        '--no-playlist',
-        '--js-runtimes', 'node',
-        '--extractor-args', 'youtube:player_client=ios,android,tv,mweb',
-        '--print', 'live_status',
-        '--print', 'id',
-        '--print', 'title',
-        '--print', 'webpage_url',
-        mon.channelUrl
-      ], { timeout: 20000 });
+      let liveStatus = '';
+      let videoId = '';
+      let title = mon.name;
+      let resolvedUrl = mon.channelUrl;
 
-      const lines = stdout.trim().split('\n').map((l) => l.trim());
-      const liveStatus = lines[0] || '';
-      const videoId = lines[1] || '';
-      const title = lines[2] || mon.name;
-      const resolvedUrl = lines[3] || mon.channelUrl;
+      // Vía rápida HTTP (curl_cffi) para canales de YouTube; evita spawnear yt-dlp cuando está offline
+      let fastHandled = false;
+      if (this.discovery && extractYouTubeTarget(mon.channelUrl)) {
+        try {
+          const probe = await this.discovery.lookupChannel(mon.channelUrl, { forceRefresh: true });
+          if (probe && probe.success && !probe.blocked) {
+            fastHandled = true;
+            liveStatus = probe.is_live ? 'is_live' : 'not_live';
+            videoId = probe.video_id || '';
+            title = probe.title || mon.name;
+            resolvedUrl = probe.live_url || mon.channelUrl;
+          }
+        } catch {}
+      }
+
+      if (!fastHandled) {
+        if (!/^https?:\/\/[^\s]+$/i.test(String(mon.channelUrl || '').trim())) {
+          throw new Error('URL de canal inválida.');
+        }
+        const { stdout } = await execFileAsync('yt-dlp', [
+          '--no-playlist',
+          '--js-runtimes', 'node',
+          '--extractor-args', 'youtube:player_client=ios,android,tv,mweb',
+          '--print', 'live_status',
+          '--print', 'id',
+          '--print', 'title',
+          '--print', 'webpage_url',
+          '--',
+          mon.channelUrl
+        ], { timeout: 20000 });
+
+        const lines = stdout.trim().split('\n').map((l) => l.trim());
+        liveStatus = lines[0] || '';
+        videoId = lines[1] || '';
+        title = lines[2] || mon.name;
+        resolvedUrl = lines[3] || mon.channelUrl;
+      }
 
       rt.lastCheckedAt = new Date().toISOString();
       rt.lastTitle = title;
@@ -199,7 +260,7 @@ export class ChannelMonitor extends EventEmitter {
         rt.state = 'offline';
         rt.lastMessage = `Offline (${liveStatus || 'sin directo'})`;
         if (mon.lastTriggeredVideoId && (!videoId || videoId !== mon.lastTriggeredVideoId)) {
-          this.store.updateMonitor(id, { lastTriggeredVideoId: '' });
+          this.store.setMonitorLastTriggeredVideoId(id, '');
         }
         this.emitUpdate();
         return rt;
@@ -212,9 +273,18 @@ export class ChannelMonitor extends EventEmitter {
         return rt;
       }
 
+      const sanitizedSourceTitle = String(title || mon.name || '')
+        .replace(/\b24\s*\/\s*7\b/gi, '')
+        .replace(/\b(en\s+vivo|live|directo)\b[!¡?¿]*/gi, '')
+        .replace(/[!¡]{2,}/g, '!')
+        .replace(/\s{2,}/g, ' ')
+        .trim() || mon.name || 'Directo Gaming';
+
       const cleanTitle = (mon.tiktokTitle || '{title}')
-        .replace(/\{title\}/g, title)
-        .slice(0, 80);
+        .replace(/\{title\}/g, () => sanitizedSourceTitle)
+        .replace(/\s{2,}/g, ' ')
+        .trim()
+        .slice(0, 72);
 
       rt.state = 'live';
       rt.lastMessage = `En vivo detectado: "${title.slice(0, 40)}" — iniciando...`;
@@ -224,16 +294,28 @@ export class ChannelMonitor extends EventEmitter {
         sourceUrl: resolvedUrl,
         mode: mon.mode,
         quality: mon.quality,
+        encoder: mon.encoder || 'auto',
         topicId: mon.topicId || '5',
         tiktokTitle: cleanTitle,
         autoReconnect: true,
         reconnectDelay: 5,
-        donation: mon.donation
+        antiRestriction: account.platform === 'tiktok' ? true : Boolean(mon.antiRestriction),
+        donation: mon.donation,
+        alertsTarget: mon.alertsTarget || '',
+        alerts: { enabled: mon.alertsEnabled !== false && mon.alerts?.enabled !== false }
       }, account);
+
+      if (['idle', 'finished', 'error'].includes(summary.status)) {
+        rt.activeStreamId = null;
+        rt.state = summary.status === 'error' ? 'error' : 'offline';
+        rt.lastMessage = summary.lastError || `No pudo iniciar (${summary.status})`;
+        this.emitUpdate();
+        return rt;
+      }
 
       rt.activeStreamId = summary.id;
       rt.lastMessage = `Transmitiendo en slot #${summary.id}`;
-      this.store.updateMonitor(id, { lastTriggeredVideoId: videoId || resolvedUrl });
+      this.store.setMonitorLastTriggeredVideoId(id, videoId || resolvedUrl);
       this.emitUpdate();
       return rt;
     } catch (err) {
@@ -243,7 +325,7 @@ export class ChannelMonitor extends EventEmitter {
         rt.state = 'offline';
         rt.lastMessage = 'Canal sin directo activo';
         if (mon.lastTriggeredVideoId) {
-          this.store.updateMonitor(id, { lastTriggeredVideoId: '' });
+          this.store.setMonitorLastTriggeredVideoId(id, '');
         }
       } else {
         rt.state = 'error';

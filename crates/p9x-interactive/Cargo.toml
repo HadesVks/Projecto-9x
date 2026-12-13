@@ -1,0 +1,22 @@
+[package]
+name = "p9x-interactive"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+p9x-core.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+base64.workspace = true
+percent-encoding.workspace = true
+image.workspace = true
+regex.workspace = true
+url.workspace = true
+rand.workspace = true
+tracing.workspace = true

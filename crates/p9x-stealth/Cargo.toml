@@ -1,0 +1,22 @@
+[package]
+name = "p9x-stealth"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+p9x-core.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+tokio-tungstenite.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+rand.workspace = true
+regex.workspace = true
+base64.workspace = true
+percent-encoding.workspace = true
+uuid.workspace = true
+clap.workspace = true
