@@ -34,6 +34,7 @@ async fn repaired_routes_persist_state_emit_alert_events_and_report_unavailable_
     let mut paths = AppPaths::new(&root);
     paths.kids_shorts_base_dir = root.join("kids");
     let mut state = AppState::bootstrap(paths.clone()).unwrap();
+    state.vpn = std::sync::Arc::new(p9x_core::VpnManager::new(Some(root.join("no-daemon.sock"))));
     let llm = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let mock_url = format!("http://{}", llm.local_addr().unwrap());
     state.llm = p9x_core::LlmClient::new(Some(mock_url.clone()), None);
@@ -150,10 +151,15 @@ async fn repaired_routes_persist_state_emit_alert_events_and_report_unavailable_
     );
 
     for (route, code) in [
-        ("/api/alerts/connect", 501),
-        ("/api/growth/clips/render", 501),
-        ("/api/vpn/reset-traffic", 501),
-        ("/api/streams/fixture/live-goal", 501),
+        ("/api/alerts/connect", 400),
+        ("/api/kids-shorts/trending-characters/sync", 424),
+        ("/api/growth/targets/missing/autopilot/run-now", 404),
+        ("/api/growth/targets/missing/verify", 404),
+        ("/api/growth/targets/missing/sync-followers", 404),
+        ("/api/growth/targets/missing/check-upload-session", 404),
+        ("/api/growth/targets/missing/audit-fyp", 404),
+        ("/api/vpn/reset-traffic", 503),
+        ("/api/streams/fixture/live-goal", 404),
         ("/api/roblox/connect", 503),
     ] {
         let (actual, error) = post(addr, route, json!({})).await;
@@ -161,6 +167,12 @@ async fn repaired_routes_persist_state_emit_alert_events_and_report_unavailable_
         assert_eq!(error["success"], false);
         assert!(!error["error"].as_str().unwrap().is_empty());
     }
+
+    let (code, _) = post(addr, "/api/growth/clips/render", json!({"sourceUrl":"http://127.0.0.1/media.mp4"})).await;
+    assert_eq!(code, 400);
+    let (code, tick) = post(addr, "/api/schedules/tick", json!({})).await;
+    assert_eq!(code, 200);
+    assert_eq!(tick["startedStreamIds"], json!([]));
 
     server.abort();
     llm_task.abort();
@@ -358,5 +370,133 @@ async fn a_rejected_growth_upload_leaves_clip_unposted() {
         std::fs::read_to_string(clips.join("clips_index.json")).unwrap(),
         index
     );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn phase_one_uses_fixture_workers_and_persists_results() {
+    let root = std::env::temp_dir().join(p9x_core::short_id("p9x-phase-one"));
+    let mut paths = AppPaths::new(&root);
+    paths.kids_shorts_base_dir = root.join("kids");
+    let mut state = AppState::bootstrap(paths.clone()).unwrap();
+    let socket = root.join("vpn-fixture.sock");
+    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    state.vpn = std::sync::Arc::new(p9x_core::VpnManager::new(Some(socket)));
+    state.use_vpn = true;
+    let vpn = state.vpn.clone();
+    let counters = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(500));
+    let daemon_task = tokio::spawn(async move {
+        let app = axum::Router::new()
+            .route("/tiktok", axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(body["args"], json!(["--public-stats", "--handle", "fixture"]));
+                axum::Json(json!({
+                    "success":true, "exitCode":0,
+                    "stdout":json!({"valid":true,"followers_count":55,"videos_count":3}).to_string()
+                }))
+            }))
+            .route("/netdev", axum::routing::get(move || {
+                let bytes = counters.fetch_add(100, std::sync::atomic::Ordering::Relaxed);
+                async move { axum::Json(json!({"ifacePresent":true,"rxBytes":bytes,"txBytes":60})) }
+            }));
+        axum::serve(daemon, app).await.unwrap();
+    });
+    state.store.update_config(|cfg| {
+        cfg.growth_targets.push(p9x_core::GrowthTarget {
+            id: "fixture".into(), handle: "fixture".into(), current_followers: 50,
+            extra: [("promoteInLive".into(), json!(true))].into(), ..Default::default()
+        });
+        Ok(())
+    }).unwrap();
+    let scripts = paths.kids_shorts_base_dir.join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    std::fs::write(scripts.join("trending_characters.py"), r#"
+import json, sys
+from pathlib import Path
+catalog = Path('data/trending_characters.json')
+if sys.argv[1:] == ['--weekly-sync', '--download-top', '3']:
+    catalog.write_text(json.dumps({'characters':[{'id':'demo','installed':False}]}))
+elif sys.argv[1:] == ['--download', 'demo']:
+    Path('data/demo.png').write_bytes(b'fixture sprite')
+else:
+    raise SystemExit(2)
+print(json.dumps({'ok':True}))
+"#).unwrap();
+    std::fs::write(root.join("tiktok_cdrama_engine.py"), r#"
+import json, sys
+from pathlib import Path
+if sys.argv[1] == '--ingest-series':
+    Path('data/cdrama_series_queue.json').write_text(json.dumps({
+        'series':[{'id':'demo','title':'Fixture','status':'active','next_part':1,
+        'total_parts':1,'parts':[{'part':1,'start_sec':0,'end_sec':2}]}]}))
+else:
+    assert '--preview' in sys.argv and '--series-id=demo' in sys.argv
+    Path(sys.argv[sys.argv.index('--out') + 1]).write_bytes(b'fixture media')
+print(json.dumps({'ok':True,'part':1,'total_parts':1}))
+"#).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, build_app(state)).await.unwrap(); });
+
+    let (status, result) = post(addr, "/api/growth/targets/fixture/sync-followers", json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(result["sync"]["delta"], 5);
+    let persisted = p9x_core::AccountStore::load(paths.clone()).unwrap().snapshot();
+    assert_eq!(persisted.growth_targets[0].current_followers, 55);
+    assert_eq!(persisted.growth_targets[0].extra["followerHistory"][0]["followers"], 55);
+    let (status, _) = post(addr, "/api/growth/funnel/apply-live", json!({"enabled": true})).await;
+    assert_eq!(status, 200);
+    assert!(p9x_core::AccountStore::load(paths.clone()).unwrap().snapshot().growth_funnel.enabled);
+
+    let (status, reset) = post(addr, "/api/vpn/reset-traffic", json!({})).await;
+    assert_eq!(status, 200);
+    assert_eq!(reset["network"]["totalBytes"], 0);
+    assert_eq!(reset["network"]["ifaceTotalBytes"], 560);
+    assert_eq!(vpn.sample_traffic(false).await.unwrap()["rxBytes"], 100);
+
+    assert_eq!(post(addr, "/api/kids-shorts/trending-characters/sync", json!({})).await.0, 200);
+    let (status, kids) = post(addr, "/api/kids-shorts/characters/download", json!({"id":"demo"})).await;
+    assert_eq!(status, 200);
+    assert_eq!(kids["trendingCharacters"]["characters"][0]["installed"], true);
+    assert!(paths.kids_shorts_base_dir.join("data/demo.png").is_file());
+
+    let (status, queued) = post(addr, "/api/growth/cdrama/series", json!({"url":"https://youtu.be/abcdefghijk"})).await;
+    assert_eq!(status, 202);
+    assert_eq!(queued["ingesting"]["running"], true);
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let (_, current) = request(addr, "GET", "/api/growth/cdrama/series", "").await;
+            if current["ingesting"]["running"] == false {
+                assert_eq!(current["series"][0]["id"], "demo");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    let (status, preview) = post(addr, "/api/growth/cdrama/series/demo/preview", json!({"part":1})).await;
+    assert_eq!(status, 200);
+    assert_eq!(std::fs::read(root.join("growth_clips").join(preview["filename"].as_str().unwrap())).unwrap(), b"fixture media");
+    let (_, current) = request(addr, "GET", "/api/growth/cdrama/series", "").await;
+    assert_eq!(current["series"][0]["next_part"], 1);
+
+    let (status, _) = post(addr, "/api/growth/targets/fixture/autopilot/run-now", json!({"dryRun":true})).await;
+    assert_eq!(status, 202);
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let persisted = p9x_core::AccountStore::load(paths.clone()).unwrap().snapshot();
+            let run = &persisted.growth_targets[0].autopilot;
+            if run["status"] != "running" {
+                assert_eq!(run["status"], "waiting", "{run}");
+                let (_, snapshot) = request(addr, "GET", "/api/growth/state", "").await;
+                assert!(snapshot["clips"].as_array().unwrap().iter().any(|clip| clip["id"] == run["lastClipId"] && clip["posted"] == false));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+
+    server.abort();
+    daemon_task.abort();
+    let _ = server.await;
+    let _ = daemon_task.await;
     std::fs::remove_dir_all(root).unwrap();
 }

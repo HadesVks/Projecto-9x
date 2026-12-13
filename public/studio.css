@@ -1,0 +1,104 @@
+/* Workspace theme. The independent OBS document keeps its own styles. */
+:root {
+  color-scheme: dark;
+  --studio-canvas: #0e1520;
+  --studio-surface: #172230;
+  --studio-raised: #203043;
+  --studio-border: #40546a;
+  --studio-text: #f3f7fb;
+  --studio-muted: #adbed1;
+  --studio-accent: #83e5ce;
+  --studio-focus: #a3f6e2;
+  --studio-gutter: clamp(.875rem, 2.2vw, 2rem);
+  --studio-radius: .875rem;
+  --studio-shadow: 0 12px 30px rgb(2 8 15 / 25%);
+  --p9x-surface: var(--studio-surface);
+  --p9x-border: var(--studio-border);
+  --p9x-muted: var(--studio-muted);
+  --p9x-text: var(--studio-text);
+}
+
+html, body { background: var(--studio-canvas); color: var(--studio-text); }
+:where(button, a, input, select, textarea, summary):focus-visible {
+  outline: 2px solid var(--studio-focus);
+  outline-offset: 3px;
+}
+:where(.studio-main, .card, .streams-column, .tab-panel, .ks-subpanel) { min-inline-size: 0; }
+.studio-main :where(img, video, canvas, iframe) { max-inline-size: 100%; }
+.studio-main :where(input, select, textarea, button) { min-inline-size: 0; max-inline-size: 100%; }
+.studio-main :where(.card-title, .card-subtitle, .stream-card, .wu-account-card) { overflow-wrap: anywhere; }
+
+.app-container .header { border-color: var(--studio-border); }
+.app-container .logo-badge { background: var(--studio-accent); color: var(--studio-canvas); }
+#studioSidebar.nav-tabs, .studio-main .card, .studio-main .wu-account-card {
+  background: var(--studio-surface);
+  border-color: var(--studio-border);
+  border-radius: var(--studio-radius);
+}
+#studioSidebar .nav-group + .nav-group {
+  border-top: 1px solid var(--studio-border);
+  padding-block-start: .65rem;
+}
+#studioSidebar .nav-group-label { letter-spacing: .045em; }
+#studioSidebar .tab-btn.active {
+  color: var(--studio-accent);
+  background: #193b3b;
+  border-color: #4c897f;
+}
+#studioSidebar .tab-label { white-space: normal; }
+.studio-main .card-header { border-color: var(--studio-border); }
+.studio-main .card-title { letter-spacing: -.018em; }
+.studio-main .btn-primary {
+  color: #09241f;
+  background: var(--studio-accent);
+  border-color: var(--studio-accent);
+}
+.studio-main .btn-primary:hover { background: var(--studio-focus); }
+
+.hub-view .dashboard-heading { gap: 1rem; }
+.hub-view .dashboard-heading p, .hub-view .studio-tile-content > span:not(.studio-tile-action) {
+  color: var(--studio-muted);
+}
+.hub-view .studio-tile {
+  min-height: 0;
+  padding: clamp(1.1rem, 2vw, 1.75rem);
+  background: var(--studio-surface);
+  border-color: var(--studio-border);
+  border-radius: var(--studio-radius);
+  box-shadow: var(--studio-shadow);
+}
+.hub-view .studio-tile:hover { background: var(--studio-raised); border-color: var(--studio-accent); }
+.hub-view .studio-tile-icon { inline-size: 1.7rem; block-size: 1.7rem; margin-block-end: .5rem; color: var(--studio-accent); }
+.hub-view .studio-yt .studio-tile-icon { color: #ffa4a1; }
+.hub-view .studio-fb .studio-tile-icon { color: #a8c7ff; }
+.hub-view .studio-tile-action { color: var(--studio-accent); }
+.studio-operation-note {
+  margin-block: .6rem;
+  color: var(--studio-muted);
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 760px) {
+  .app-container .platform-context-bar, .app-container .pcb-left { flex-wrap: wrap; }
+  .app-container .pcb-pills { max-inline-size: 100%; }
+  .studio-shell .studio-main { min-inline-size: 0; }
+  .studio-main .card, .studio-main .streams-column { max-inline-size: 100%; }
+  .studio-main .ks-subnav { flex-wrap: wrap; }
+  .studio-main :where(.ks-subtab, .btn) { min-block-size: 44px; }
+  .studio-main :where(.form-row, .input-row, .actions-row) { flex-wrap: wrap; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #studioSidebar.nav-tabs, #studioSidebar .tab-btn, .hub-view .studio-tile { transition: none; }
+}
+
+.wu-run-summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: .65rem 1rem;
+  padding: .85rem;
+  background: var(--studio-raised);
+  border-radius: .65rem;
+}
+.wu-run-summary dt { font-size: .75rem; color: var(--studio-muted); }
+.wu-run-summary dd { margin: .2rem 0 0; color: var(--studio-text); }

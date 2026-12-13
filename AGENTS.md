@@ -4,18 +4,20 @@
 
 - `Cargo.toml` define el workspace Rust. `crates/p9x-server/src/main.rs` configura el router Axum, SSE y los estáticos de `public/`.
 - Las rutas de dominio están en `crates/p9x-server/src/routes_core.rs`, `crates/p9x-server/src/routes_content.rs` y `crates/p9x-server/src/routes_interactive.rs`.
+- Mantén acíclicas las dependencias entre crates. Define los contratos en el crate consumidor y conecta sus implementaciones en `crates/p9x-server/src/state.rs`.
+- Conserva las claves existentes y los campos desconocidos al cambiar modelos persistidos. Usa las escrituras atómicas de `p9x-core`.
 - `public/app.js` coordina la sesión y los módulos web. `public/overlay.html` contiene el cliente OBS.
 - `crates/p9x-dance/src/worker.rs` implementa los estilos. `tests/` contiene las pruebas Node del código legado.
 
 ## Servicio y Git
 
-- `p9x-app` es el servicio systemd. Sirve `public/` desde el árbol activo. Guarda un respaldo y obtén confirmación explícita antes de reiniciarlo.
+- `p9x-app` es el servicio systemd. Sirve `public/` desde el árbol activo. Guarda un respaldo y obtén confirmación explícita antes de reiniciar producción o rotar la VPN. Conserva la compatibilidad con las operaciones y flags permitidos por `p9x-vpnd`.
 - Mantén `hades:hades` en los archivos modificados. El corte de Warmup dejó el PID 241027 y el respaldo local en `target/p9x-pre-warmup-20261212T114906/`.
 - Revisa el índice y la procedencia de los cambios antes de preparar commits. El árbol contiene trabajo anterior, archivos nuevos y artefactos de compilación en `target/`.
 
 ## Verificación
 
-Ejecuta las comprobaciones como `hades` en una copia aislada. Incluye los assets de `dance_party/assets/sfx/` para la suite Node. Mantén las pruebas que cargan datos reales fuera de la ejecución aislada.
+Ejecuta las comprobaciones como `hades` en una copia aislada. Para compilar fuera del checkout, usa un directorio propio bajo `/var/tmp`. Usa las dependencias de `package-lock.json` para Node. Incluye los assets de `dance_party/assets/sfx/` para la suite Node. Mantén las pruebas que cargan datos reales fuera de la ejecución aislada.
 
 ```bash
 export RUSTUP_HOME=/usr/local/rustup
@@ -46,26 +48,11 @@ Los filtros excluyen siete pruebas `test_load_real_*` y una que construye el rou
 - `crates/p9x-stealth/src/cdp.rs` usa perfiles persistentes de Chromium por ruta canónica de sesión. Cada directorio tiene permisos `0700` y un lock exclusivo impide el uso simultáneo.
 - `public/warmup_ui.js` muestra acciones encontradas, intentadas y confirmadas. Las confirmaciones se basan en efectos observables en el DOM. La UI muestra la ruta solicitada y la efectiva de la última ejecución.
 
-## 17 rutas pendientes con HTTP 501
+## Contratos de la rama de desarrollo
 
-Mantén visibles y operables sus controles. La UI muestra «Función pendiente de migración» y el detalle del servidor.
-
-| Método y ruta | Operación |
-| --- | --- |
-| `POST /api/growth/cdrama/series` | Ingesta de series |
-| `POST /api/growth/cdrama/series/{id}/preview` | Vista previa de C-Drama |
-| `POST /api/growth/targets/{id}/verify` | Verificar perfil |
-| `POST /api/growth/targets/sync-all-followers` | Sincronizar seguidores de todas las campañas |
-| `POST /api/growth/targets/{id}/sync-followers` | Sincronizar seguidores de una campaña |
-| `POST /api/growth/targets/{id}/autopilot/run-now` | Ejecutar autopilot de inmediato |
-| `POST /api/growth/targets/{id}/check-upload-session` | Comprobar sesión de publicación |
-| `POST /api/growth/targets/{id}/audit-fyp` | Auditar FYP |
-| `POST /api/growth/funnel/apply-live` | Aplicar funnel a directos activos |
-| `POST /api/growth/clips/render` | Encolar render de clips |
-| `GET /api/kids-shorts/trending-characters` | Listar personajes en tendencia |
-| `POST /api/kids-shorts/trending-characters/sync` | Sincronizar personajes |
-| `POST /api/kids-shorts/characters/download` | Descargar personajes |
-| `POST /api/alerts/connect` | Conectar chat manualmente |
-| `POST /api/streams/{id}/live-goal` | Actualizar meta nativa de TikTok LIVE |
-| `POST /api/vpn/reset-traffic` | Reiniciar contadores VPN |
-| `POST /api/schedules/tick` | Ejecutar planificador manualmente |
+- C-Drama devuelve `202` al iniciar la ingesta. Consulta el progreso y el resultado en `GET /api/growth/cdrama/series`. La vista previa produce un MP4 sin marcar la parte como publicada.
+- Growth encola el render y el ciclo manual con `202`. Consulta `growth_clip_job` y el estado de la campaña. Un ciclo seco produce un clip sin publicar. La comprobación de sesión y la auditoría necesitan una respuesta verificable de TikTok Studio.
+- Kids Shorts usa el motor externo de tendencias para actualizar el catálogo y descargar personajes. La UI consume el catálogo persistido y el estado de instalación.
+- Alertas manuales requiere abrir un WebSocket de TikTok LIVE. Las metas LIVE requieren un directo TikTok activo, una sesión válida y confirmación del servicio remoto.
+- El tick manual usa el mismo planificador que el tick periódico. El reinicio de tráfico VPN establece una nueva referencia de los contadores del túnel sin reiniciar el servicio.
+- Conserva los controles de la UI y presenta el mensaje de la API ante dependencias ausentes, errores de servicios externos o conflictos. Las pruebas aisladas usan archivos y sockets de fixtures.

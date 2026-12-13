@@ -9,6 +9,7 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css?v=20261212-vpn-ip">
+  <link rel="stylesheet" href="studio.css?v=2">
 </head>
 <body>
   <div id="statusNotice" class="panel-notice" role="status"></div>
@@ -55,7 +56,7 @@
       <div class="brand" role="button" tabindex="0" aria-label="Projecto 9x — Volver al inicio">
         <div class="logo-badge" aria-hidden="true">9X</div>
         <div class="brand-text">
-          <h1>Projecto 9x <span class="brand-v3-pill">v3.0</span></h1>
+          <h1>Projecto 9x</h1>
           <p>Emisión y publicación</p>
         </div>
       </div>
@@ -118,11 +119,11 @@
         <span id="startupMessage">Conectando con el servidor…</span>
         <button id="startupRetry" type="button" class="btn btn-secondary" hidden>Reintentar</button>
       </div>
-      <div class="dashboard-heading"><div><span class="dashboard-kicker">CENTRO DE CONTROL</span><h2>Elige tu plataforma</h2><p>Gestiona los directos, las cuentas y el contenido de cada plataforma.</p></div><button type="button" class="dashboard-all-live" data-open-platform="system" data-open-tab="streams"><svg class="ico" aria-hidden="true"><use href="#ico-radio"/></svg> Ver directos</button></div>
+      <div class="dashboard-heading"><div><h2>Elige tu plataforma</h2><p>Gestiona los directos, las cuentas y el contenido de cada plataforma.</p></div><button type="button" class="dashboard-all-live" data-open-platform="system" data-open-tab="streams"><svg class="ico" aria-hidden="true"><use href="#ico-radio"/></svg> Ver directos</button></div>
       <div class="studio-tiles">
-        <button type="button" class="studio-tile studio-tt" data-open-platform="tiktok"><span class="studio-tile-mark">TikTok</span><span class="studio-tile-content"><strong>TikTok</strong><span>Directos, Roblox y comunidad</span><span class="studio-tile-action">Abrir estudio <span aria-hidden="true">↗</span></span></span></button>
-        <button type="button" class="studio-tile studio-yt" data-open-platform="youtube"><span class="studio-tile-mark">YouTube</span><span class="studio-tile-content"><strong>YouTube</strong><span>Shorts, canales y transmisiones</span><span class="studio-tile-action">Abrir estudio <span aria-hidden="true">↗</span></span></span></button>
-        <button type="button" class="studio-tile studio-fb" data-open-platform="facebook"><span class="studio-tile-mark">Facebook</span><span class="studio-tile-content"><strong>Facebook</strong><span>Reels, páginas y campañas</span><span class="studio-tile-action">Abrir estudio <span aria-hidden="true">↗</span></span></span></button>
+        <button type="button" class="studio-tile studio-tt" data-open-platform="tiktok"><span class="studio-tile-content"><svg class="ico studio-tile-icon" aria-hidden="true"><use href="#ico-radio"/></svg><strong>TikTok</strong><span>Directos, Roblox y comunidad</span><span class="studio-tile-action">Abrir estudio <span aria-hidden="true">↗</span></span></span></button>
+        <button type="button" class="studio-tile studio-yt" data-open-platform="youtube"><span class="studio-tile-content"><svg class="ico studio-tile-icon" aria-hidden="true"><use href="#ico-video"/></svg><strong>YouTube</strong><span>Shorts, canales y transmisiones</span><span class="studio-tile-action">Abrir estudio <span aria-hidden="true">↗</span></span></span></button>
+        <button type="button" class="studio-tile studio-fb" data-open-platform="facebook"><span class="studio-tile-content"><svg class="ico studio-tile-icon" aria-hidden="true"><use href="#ico-users"/></svg><strong>Facebook</strong><span>Reels, páginas y campañas</span><span class="studio-tile-action">Abrir estudio <span aria-hidden="true">↗</span></span></span></button>
       </div>
       <section class="dashboard-utilities" aria-label="Herramientas compartidas"><div><h3>Herramientas compartidas</h3><p>Configuración y recursos disponibles para tus plataformas.</p></div><div class="dashboard-utility-links">
         <button type="button" data-open-platform="system" data-open-tab="accounts"><svg class="ico" aria-hidden="true"><use href="#ico-users"/></svg> Cuentas</button>
@@ -336,103 +337,103 @@
 
         <div class="nav-group">
           <div class="nav-group-label">Inicio</div>
-          <button type="button" class="tab-btn" data-tab="platform-home">
+        <button type="button" class="tab-btn" data-tab="platform-home">
             <svg class="ico" aria-hidden="true"><use href="#ico-compass"/></svg>
             <span class="tab-label">Resumen</span>
           </button>
         </div>
-
-        <div class="nav-group">
-          <div class="nav-group-label">Contenido</div>
-          <button type="button" class="tab-btn" data-tab="growth-autopilot">
-            <svg class="ico" aria-hidden="true"><use href="#ico-trending"/></svg>
-            <span class="tab-label">Campañas de TikTok</span>
-            <span id="growthCount" class="nav-badge">0</span>
-          </button>
-          <button type="button" class="tab-btn" data-tab="warmup">
-            <svg class="ico" aria-hidden="true"><use href="#ico-activity"/></svg>
-            <span class="tab-label">Warm-Up / Revivir</span>
-            <span id="warmupCount" class="nav-badge">0</span>
-          </button>
-          <button type="button" class="tab-btn" data-tab="growth-series">
-            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
-            <span class="tab-label">Novelas &amp; Momentos</span>
-          </button>
-          <button type="button" class="tab-btn" data-tab="growth-clips">
-            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
-            <span class="tab-label">Buscar vídeos y ver clips</span>
-          </button>
-          <button type="button" class="tab-btn" data-tab="kids-shorts">
-            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
-            <span class="tab-label">Kids Shorts</span>
-            <span id="kidsShortsCount" class="nav-badge">0</span>
-          </button>
-          <button type="button" class="tab-btn" data-tab="facebook-reels">
-            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
-            <span class="tab-label">Reels de Facebook</span>
-            <span id="fbReelsCount" class="nav-badge">0</span>
-          </button>
-          <button type="button" class="tab-btn" data-tab="voice-studio">
-            <svg class="ico" aria-hidden="true"><use href="#ico-mic"/></svg>
-            <span class="tab-label">Estudio de Voz IA</span>
-          </button>
-        </div>
-
         <div class="nav-group">
           <div class="nav-group-label">Directos</div>
-          <button type="button" class="tab-btn active" data-tab="streams">
+        <button type="button" class="tab-btn active" data-tab="streams">
             <svg class="ico" aria-hidden="true"><use href="#ico-radio"/></svg>
-            <span class="tab-label">Iniciar directo</span>
+            <span class="tab-label">Directos y LIVE Goal</span>
           </button>
-          <button type="button" class="tab-btn" data-tab="war3d">
+        <button type="button" class="tab-btn" data-tab="war3d">
             <svg class="ico" aria-hidden="true"><use href="#ico-sparkles"/></svg>
-            <span class="tab-label">Juegos de Guerra 3D</span>
+            <span class="tab-label">Dance Party</span>
           </button>
-          <button type="button" class="tab-btn" data-tab="roblox">
+        <button type="button" class="tab-btn" data-tab="roblox">
             <svg class="ico" aria-hidden="true"><use href="#ico-sparkles"/></svg>
             <span class="tab-label">Roblox Dance Live</span>
             <span id="robloxLinksCount" class="nav-badge">0</span>
           </button>
-          <button type="button" class="tab-btn" data-tab="monitors">
+        <button type="button" class="tab-btn" data-tab="monitors">
             <svg class="ico" aria-hidden="true"><use href="#ico-activity"/></svg>
-            <span class="tab-label">Retransmitir 24/7</span>
+            <span class="tab-label">Retransmisiones 24/7</span>
             <span id="monitorsCount" class="nav-badge">0</span>
           </button>
-          <button type="button" class="tab-btn" data-tab="discover">
+        <button type="button" class="tab-btn" data-tab="discover">
             <svg class="ico" aria-hidden="true"><use href="#ico-search"/></svg>
             <span class="tab-label">Buscar en YouTube</span>
             <span id="radarCount" class="nav-badge">0</span>
           </button>
-          <button type="button" class="tab-btn" data-tab="alerts-core">
+        </div>
+        <div class="nav-group">
+          <div class="nav-group-label">Growth y producción</div>
+        <button type="button" class="tab-btn" data-tab="growth-autopilot">
+            <svg class="ico" aria-hidden="true"><use href="#ico-trending"/></svg>
+            <span class="tab-label">Campañas de Growth</span>
+            <span id="growthCount" class="nav-badge">0</span>
+          </button>
+        <button type="button" class="tab-btn" data-tab="growth-series">
+            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
+            <span class="tab-label">C-Drama y momentos</span>
+          </button>
+        <button type="button" class="tab-btn" data-tab="growth-clips">
+            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
+            <span class="tab-label">Clips de Growth</span>
+          </button>
+        <button type="button" class="tab-btn" data-tab="kids-shorts">
+            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
+            <span class="tab-label">Kids Shorts</span>
+            <span id="kidsShortsCount" class="nav-badge">0</span>
+          </button>
+        <button type="button" class="tab-btn" data-tab="facebook-reels">
+            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
+            <span class="tab-label">Reels de Facebook</span>
+            <span id="fbReelsCount" class="nav-badge">0</span>
+          </button>
+        </div>
+        <div class="nav-group">
+          <div class="nav-group-label">Alertas y Overlay</div>
+        <button type="button" class="tab-btn" data-tab="alerts-core">
             <svg class="ico" aria-hidden="true"><use href="#ico-bell"/></svg>
             <span class="tab-label">Alertas y OBS</span>
             <span id="alertsGifsCount" class="nav-badge">0</span>
           </button>
-          <button type="button" class="tab-btn" data-tab="alerts-rules">
+        <button type="button" class="tab-btn" data-tab="alerts-rules">
             <svg class="ico" aria-hidden="true"><use href="#ico-sliders"/></svg>
-            <span class="tab-label">GIFs y Reglas</span>
+            <span class="tab-label">GIFs y reglas</span>
           </button>
-          <button type="button" class="tab-btn" data-tab="alerts-tts">
+        <button type="button" class="tab-btn" data-tab="alerts-tts">
             <svg class="ico" aria-hidden="true"><use href="#ico-mic"/></svg>
-            <span class="tab-label">Co-Host y Voz en Vivo</span>
+            <span class="tab-label">Co-Host y voz en vivo</span>
+          </button>
+        <button type="button" class="tab-btn" data-tab="voice-studio">
+            <svg class="ico" aria-hidden="true"><use href="#ico-mic"/></svg>
+            <span class="tab-label">Estudio de voz</span>
           </button>
         </div>
-
         <div class="nav-group">
           <div class="nav-group-label">Cuentas y sistema</div>
-          <button type="button" class="tab-btn" data-tab="accounts">
+        <button type="button" class="tab-btn" data-tab="accounts">
             <svg class="ico" aria-hidden="true"><use href="#ico-users"/></svg>
-            <span class="tab-label">Mis Cuentas</span>
+            <span class="tab-label">Cuentas</span>
             <span id="accountsCount" class="nav-badge">0</span>
           </button>
-          <button type="button" class="tab-btn" data-tab="analytics">
+        <button type="button" class="tab-btn" data-tab="warmup">
+            <svg class="ico" aria-hidden="true"><use href="#ico-activity"/></svg>
+            <span class="tab-label">Warmup</span>
+            <span id="warmupCount" class="nav-badge">0</span>
+          </button>
+        <button type="button" class="tab-btn" data-tab="analytics">
             <svg class="ico" aria-hidden="true"><use href="#ico-chart"/></svg>
-            <span class="tab-label">Ganancias y Horarios</span>
+            <span class="tab-label">Planificador y ganancias</span>
             <span id="schedulesCount" class="nav-badge">0</span>
           </button>
-          <button type="button" class="tab-btn" data-tab="vpn">
+        <button type="button" class="tab-btn" data-tab="vpn">
             <svg class="ico" aria-hidden="true"><use href="#ico-shield"/></svg>
-            <span class="tab-label">VPN y Red</span>
+            <span class="tab-label">VPN y red</span>
           </button>
         </div>
       </nav>
@@ -1966,7 +1967,6 @@
 
         <!-- TAB 6: GROWTH 0->1K -->
         <section id="tab-growth" class="tab-panel" tabindex="-1">
-          <p class="rust-availability">Las acciones pendientes de migración muestran un aviso al ejecutarlas.</p>
           <div id="growthSubtabs" class="subtab-bar" data-subtab-scope="tab-growth" role="tablist" aria-label="Secciones de Videos y Series">
             <button type="button" class="subtab-btn active" data-subtab="autopilot" role="tab" aria-selected="true">Campañas de TikTok</button>
             <button type="button" class="subtab-btn" data-subtab="series" role="tab" aria-selected="false">Novelas &amp; Momentos</button>
@@ -3792,7 +3792,7 @@
               <div class="card-header">
                 <div>
                   <h2>Radar Semanal de Personajes &amp; Descargador PNG</h2>
-                  <small class="hint" id="ksTrendingMeta">Actualización semanal automática — detecta personajes virales en YouTube Shorts</small>
+                  <small class="hint" id="ksTrendingMeta" role="status">Consulta y actualiza el catálogo de personajes.</small>
                 </div>
                 <div class="inline-actions-row" style="gap:6px;flex-wrap:wrap;">
                   <select id="ksTrendingChannelFilter" aria-label="Filtrar por canal" class="ks-mini-select">
@@ -4246,16 +4246,16 @@
   <script defer src="/vendor/gsap.min.js"></script>
   <script defer src="/vendor/lucide.min.js"></script>
   <script defer src="cookie_parser.js"></script>
-  <script defer src="growth_ui.js?v=20261205v2"></script>
-  <script defer src="pro_ui.js?v=20261119v6"></script>
+  <script defer src="growth_ui.js?v=20261212-studio"></script>
+  <script defer src="pro_ui.js?v=20261212-studio"></script>
   <script defer src="roblox_ui.js?v=20261208v4"></script>
-  <script defer src="kids_shorts_ui.js?v=20261212-estudio"></script>
+  <script defer src="kids_shorts_ui.js?v=20261212-studio"></script>
   <script defer src="facebook_ui.js?v=20261212-estudio"></script>
   <script defer src="safety_ui.js?v=20261205v1"></script>
-  <script defer src="warmup_ui.js?v=20261212-captcha"></script>
+  <script defer src="warmup_ui.js?v=20261212-studio"></script>
   <script defer src="voice_studio_ui.js?v=20261205v1"></script>
   <script defer src="vtuber_ui.js?v=20261212-sesion"></script>
-  <script defer src="hub_ui.js?v=20261212-estudio"></script>
-  <script defer src="app.js?v=20261212-sesion"></script>
+  <script defer src="hub_ui.js?v=20261212-studio"></script>
+  <script defer src="app.js?v=20261212-studio"></script>
 </body>
 </html>

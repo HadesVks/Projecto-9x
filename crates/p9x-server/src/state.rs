@@ -479,13 +479,12 @@ impl ClipSearchProvider for ServerClipSearch {
     fn search_clips<'a>(
         &'a self,
         query: &'a str,
-        _short_only: bool,
+        short_only: bool,
         limit: usize,
     ) -> Pin<Box<dyn Future<Output = P9xResult<Vec<serde_json::Value>>> + Send + 'a>> {
         Box::pin(async move {
-            let resp = self.discovery.search_live(query, limit, 0, false).await?;
-            Ok(resp
-                .items
+            let items = self.discovery.search_recordings(query, limit, short_only).await?;
+            Ok(items
                 .into_iter()
                 .filter_map(|i| serde_json::to_value(i).ok())
                 .collect())
@@ -603,13 +602,18 @@ pub struct AppState {
     pub dailymotion: DailymotionScraper,
     pub yt_analytics: Arc<YouTubeAnalyticsStore>,
     pub alerts: Arc<AlertEngine>,
+    pub manual_chats: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<p9x_tiktok::WebcastConnection>>>>,
     pub roblox: Arc<RobloxBridge>,
     pub roblox_ingest: Arc<RobloxIngestHub>,
     pub tts_cohost: Arc<LiveTtsCoHost>,
     pub warmup: Arc<WarmupEngine>,
     pub growth: Arc<GrowthStudio>,
+    pub live_goal_lock: Arc<tokio::sync::Mutex<()>>,
+    pub schedule_tick: Arc<tokio::sync::Mutex<()>>,
     pub growth_upload_lock: Arc<tokio::sync::Mutex<()>>,
     pub cdrama: Arc<CdramaEngine>,
+    pub cdrama_operation: Arc<tokio::sync::Mutex<()>>,
+    pub cdrama_ingest: Arc<std::sync::Mutex<serde_json::Value>>,
     pub facebook: Arc<FacebookReelsStudio>,
     pub kids_shorts: Arc<KidsShortsBridge>,
     pub remotion: Arc<RemotionStudioBridge>,
@@ -736,13 +740,18 @@ impl AppState {
             dailymotion,
             yt_analytics,
             alerts,
+            manual_chats: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
             roblox,
             roblox_ingest,
             tts_cohost,
             warmup,
             growth,
+            live_goal_lock: Arc::new(tokio::sync::Mutex::new(())),
+            schedule_tick: Arc::new(tokio::sync::Mutex::new(())),
             growth_upload_lock: Arc::new(tokio::sync::Mutex::new(())),
             cdrama,
+            cdrama_operation: Arc::new(tokio::sync::Mutex::new(())),
+            cdrama_ingest: Arc::new(std::sync::Mutex::new(serde_json::json!({ "running": false }))),
             facebook,
             kids_shorts,
             remotion,

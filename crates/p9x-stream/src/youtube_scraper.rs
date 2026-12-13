@@ -245,7 +245,10 @@ fn collect_video_renderers(val: &serde_json::Value, out: &mut Vec<YouTubeLiveIte
                             thumbnail_url: thumb,
                             viewers: parse_viewers_text(view_text),
                             is_live,
-                            duration_sec: 0,
+                            duration_sec: vr.get("lengthText").and_then(|text| text["simpleText"].as_str())
+                                .and_then(|text| text.split(':').try_fold(0_u64, |sum, part| {
+                                    sum.checked_mul(60)?.checked_add(part.parse().ok()?)
+                                })).unwrap_or(0),
                         });
                     }
                 }
@@ -364,6 +367,32 @@ impl YouTubeDiscoveryService {
         };
         self.put_cached(key, self.cache_ttl, resp.clone());
         Ok(resp)
+    }
+
+    pub async fn search_recordings(&self, query: &str, limit: usize, short_only: bool) -> P9xResult<Vec<YouTubeLiveItem>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Err(p9x_core::P9xError::BadRequest("Indica un tema para buscar clips.".into()));
+        }
+        let limit = limit.clamp(1, 40);
+        let key = format!("recordings:{}:{limit}:{short_only}", query.to_lowercase());
+        if let Some(hit) = self.get_cached(&key) {
+            return Ok(hit.items);
+        }
+        let mut url = Url::parse("https://www.youtube.com/results")?;
+        url.query_pairs_mut().append_pair("search_query", query);
+        let html = self.http.get(url).send().await?.error_for_status()?.text().await?;
+        let data = extract_json_assignment(&html, "var ytInitialData =")
+            .or_else(|| extract_json_assignment(&html, "ytInitialData ="))
+            .ok_or_else(|| p9x_core::P9xError::BadGateway("YouTube no devolvió resultados de búsqueda válidos.".into()))?;
+        let mut items = Vec::new();
+        collect_video_renderers(&data, &mut items, false);
+        let mut ids = std::collections::HashSet::new();
+        items.retain(|item| !item.is_live && item.duration_sec > 0
+            && (!short_only || item.duration_sec <= 240) && ids.insert(item.id.clone()));
+        items.truncate(limit);
+        self.put_cached(key, self.cache_ttl, DiscoveryResponse { success: true, items: items.clone(), ..Default::default() });
+        Ok(items)
     }
 
     pub async fn lookup_target(&self, raw_target: &str) -> P9xResult<Option<YouTubeLiveItem>> {

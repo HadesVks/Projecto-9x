@@ -22,11 +22,11 @@
       ],
       labels: {
         'platform-home': 'Resumen TikTok',
-        'growth-autopilot': 'Campañas de TikTok',
-        warmup: 'Mantenimiento de cuentas',
-        'growth-series': 'Novelas y Series',
-        'growth-clips': 'Vídeos y clips guardados',
-        war3d: 'Juegos de Guerra 3D',
+        'growth-autopilot': 'Campañas de Growth',
+        warmup: 'Warmup',
+        'growth-series': 'C-Drama y momentos',
+        'growth-clips': 'Clips de Growth',
+        war3d: 'Dance Party',
         streams: 'Directos',
         roblox: 'Roblox Dance Live',
         monitors: 'Retransmitir 24/7',
@@ -49,7 +49,7 @@
       labels: {
         'platform-home': 'Resumen YouTube',
         'kids-shorts': 'YouTube Shorts',
-        'growth-clips': 'Vídeos y clips guardados',
+        'growth-clips': 'Clips de Growth',
         streams: 'YouTube Live',
         roblox: 'Roblox Dance Live',
         monitors: 'Retransmitir 24/7',
@@ -68,7 +68,7 @@
       labels: {
         'platform-home': 'Resumen Facebook',
         'facebook-reels': 'Campañas de Reels',
-        'growth-clips': 'Vídeos y clips guardados',
+        'growth-clips': 'Clips de Growth',
         streams: 'Facebook Live',
         monitors: 'Retransmitir 24/7',
         analytics: 'Horarios 24/7',
@@ -85,7 +85,7 @@
       labels: {
         accounts: 'Todas mis cuentas',
         streams: 'Todos los directos',
-        warmup: 'Mantenimiento de cuentas',
+        warmup: 'Warmup',
         analytics: 'Ganancias y Horarios',
         vpn: 'VPN y Red'
       }
@@ -110,12 +110,12 @@
       steps: ['Elige o crea tu campaña abajo', 'Escoge cuántos videos al día y el tema', 'Activa "Piloto Automático" y guarda']
     },
     'tiktok:warmup': {
-      title: 'Mantenimiento de cuentas TikTok',
+      title: 'Warmup TikTok',
       summary: 'Simula comportamiento humano orgánico (FYP, likes, favoritos, comentarios y búsquedas) para calentar cuentas nuevas o revivir cuentas con 0 vistas.',
       steps: ['Activa Warm-Up Global y define la ventana horaria', 'Ajusta intensidad (Revive / Normal / Light), sesiones/día y VPN por cuenta', 'Lanza un Dry-Run o sesión manual cuando necesites probar']
     },
     'tiktok:war3d': {
-      title: 'Estudio Juegos de Guerra 3D (GPU + SFX + TikTok LIVE Goal)',
+      title: 'Estudio Dance Party (GPU + SFX + TikTok LIVE Goal)',
       summary: 'Configura el modo 3D, facciones VS, posición y acciones de la ventanita de regalos y el widget nativo TikTok LIVE Goal con vista previa real.',
       steps: ['Elige tu cuenta TikTok y modo de guerra 3D', 'Personaliza la ventanita de regalos y el LIVE Goal nativo', 'Revisa la Vista Previa 3D y pulsa Iniciar Transmisión']
     },
@@ -433,7 +433,7 @@
           done: false,
           title: 'Activa tu Piloto Automático para subir videos y llegar a 1,000 seguidores',
           desc: 'Configura tema, meta y frecuencia para que la cuenta crezca sola.',
-          btnLabel: 'Abrir Campañas de TikTok',
+          btnLabel: 'Abrir Campañas de Growth',
           tab: 'growth'
         });
       } else {
@@ -470,7 +470,7 @@
             {
               tab: 'warmup',
               icon: 'activity',
-              title: 'Mantenimiento de cuentas',
+              title: 'Warmup',
               desc: 'Calienta cuentas nuevas y revive cuentas en 0 vistas con navegación orgánica programada.',
               badge: hubState.warmup?.activeSession
                 ? `En curso @${hubState.warmup.activeSession.handle}`
@@ -484,7 +484,7 @@
             {
               tab: 'growth-series',
               icon: 'clapperboard',
-              title: 'Novelas y Series (C-Drama)',
+              title: 'C-Drama y momentos (C-Drama)',
               desc: 'Divide episodios completos en partes verticales con auto-doblaje y subtítulos.',
               badge: 'Series IA',
               badgeClass: ''
@@ -492,7 +492,7 @@
             {
               tab: 'growth-clips',
               icon: 'scissors',
-              title: 'Vídeos y clips guardados 9:16',
+              title: 'Clips de Growth 9:16',
               desc: 'Busca videos virales, recórtalos con gancho y publícalos en 1 clic.',
               badge: `${growthClips.length} clips`,
               badgeClass: ''
@@ -505,7 +505,7 @@
             {
               tab: 'war3d',
               icon: 'swords',
-              title: 'Juegos de Guerra 3D (GPU)',
+              title: 'Dance Party (GPU)',
               desc: 'Guerra de Bases, Tanques PvP, Fortaleza Rey y Trompos 3D con ventanita de regalos configurable, SFX y LIVE Goal nativo.',
               badge: '4 Modos 3D · GPU',
               badgeClass: 'is-ok'
@@ -967,10 +967,10 @@
   }
 
   function applyContextualVisibility(platformId, tabKey) {
-    // Expandir área principal y ocultar menú lateral en Resumen de plataforma y en Estudio de Voz IA (pantalla completa)
+    // El estudio de voz conserva su área de trabajo a pantalla completa.
     const shellEl = el('studioShell');
     if (shellEl) {
-      const fullWidthMode = hubState.view === 'platform' && (tabKey === 'platform-home' || platformId === 'voice');
+      const fullWidthMode = hubState.view === 'platform' && platformId === 'voice';
       shellEl.classList.toggle('is-platform-home', fullWidthMode);
     }
 

@@ -240,8 +240,7 @@ pub fn save_story_history(history_path: &Path, entries: &[StoryHistoryEntry]) ->
 
 pub async fn generate_llm_story(llm: &LlmClient, used_titles: &[String]) -> Option<StoryItem> {
     let games = ["roblox", "gta", "minecraft"];
-    let mut rng = rand::thread_rng();
-    let game = *games.choose(&mut rng)?;
+    let game = *games.choose(&mut rand::thread_rng())?;
     let game_label = match game {
         "roblox" => "Roblox",
         "gta" => "GTA 5 / GTA San Andreas",

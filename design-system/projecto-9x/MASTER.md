@@ -219,3 +219,12 @@ Before delivering any UI code, verify:
 - [ ] Responsive: 375px, 768px, 1024px, 1440px
 - [ ] No content hidden behind fixed navbars
 - [ ] No horizontal scroll on mobile
+
+## Panel operativo
+
+`public/studio.css` define los tokens del panel. El fondo y las superficies usan azul pizarra. El acento menta identifica acciones principales, selección y foco. IBM Plex Sans se usa para lectura y JetBrains Mono para telemetría.
+
+- Inicio organiza las entradas de TikTok, YouTube y Facebook. La navegación lateral agrupa Directos, Growth y producción, Alertas y Overlay, y Cuentas y sistema.
+- La navegación móvil usa el mismo conjunto de controles en un menú lateral. Los formularios ajustan sus filas al ancho disponible y mantienen objetivos táctiles de 44 px.
+- Los estados de carga, error y ausencia de datos aparecen junto a la operación. Warmup presenta la ruta solicitada, la verificada y los contadores en una lista de definición.
+- El documento OBS se sirve con su propia hoja de estilos.

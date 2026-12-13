@@ -553,8 +553,48 @@ async fn patch_dance_config(
     Ok(Json(serde_json::json!({ "ok": true, "success": true, "id": id, "danceConfig": updated, "danceParty": updated })))
 }
 
-async fn set_live_goal() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La actualización de metas nativas de TikTok LIVE aún no está integrada en el servidor Rust.".into()).into())
+async fn set_live_goal(
+    State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let slot = state.streams.list_streams().into_iter().find(|slot| slot.id == id)
+        .ok_or_else(|| P9xError::NotFound("Directo no encontrado.".into()))?;
+    if slot.status != "running" || slot.platform != "tiktok" {
+        return Err(P9xError::Conflict("La meta requiere un directo TikTok activo.".into()).into());
+    }
+    let account = state.store.get_account_raw(&slot.account_id).filter(|account| account.auth_type == "cookies")
+        .ok_or_else(|| P9xError::FailedDependency("La meta requiere una cuenta TikTok con cookies.".into()))?;
+    let cookies = state.store.account_cookies_abs_path(&account);
+    if !cookies.is_file() {
+        return Err(P9xError::FailedDependency("Archivo de sesión TikTok no disponible.".into()).into());
+    }
+    let _guard = state.live_goal_lock.try_lock()
+        .map_err(|_| P9xError::Conflict("Ya hay una actualización LIVE Goal en curso.".into()))?;
+    let enabled = body["enabled"].as_bool().unwrap_or(true);
+    let description = body["description"].as_str().filter(|text| !text.trim().is_empty()).unwrap_or("Meta de la comunidad");
+    let description: String = description.trim().chars().take(80).collect();
+    let mut args = vec![
+        (if enabled { "--set-live-goal" } else { "--cancel-live-goal" }).into(),
+        "--session-id".into(), id.clone(), "--cookies".into(), cookies.to_string_lossy().into_owned(),
+    ];
+    if enabled {
+        args.extend(["--live-goal-desc".into(), description.clone()]);
+    }
+    let session = crate::state::run_tiktok_command(&state.tiktok, &state.vpn, state.use_vpn, args, 50).await
+        .map_err(|err| match err {
+            P9xError::ServiceUnavailable(_) => err,
+            _ => P9xError::BadGateway("TikTok no confirmó la modificación de LIVE Goal.".into()),
+        })?;
+    if session["ok"] != true || (enabled && session["liveGoalPinned"] != true)
+        || (!enabled && session["liveGoalCancelled"] != true)
+    {
+        return Err(P9xError::BadGateway("TikTok no confirmó la modificación de LIVE Goal.".into()).into());
+    }
+    let live_goal = serde_json::json!({ "enabled": enabled, "description": description });
+    let mut snapshot = serde_json::to_value(slot).map_err(P9xError::from)?;
+    snapshot["tiktokSession"] = session.clone();
+    snapshot["config"] = serde_json::json!({ "liveGoal": live_goal });
+    state.bus.emit("stream_status", snapshot);
+    Ok(Json(serde_json::json!({ "success": true, "tiktokSession": session, "liveGoal": live_goal })))
 }
 
 async fn dance_test(
@@ -938,8 +978,12 @@ async fn vpn_credentials(
     Ok(Json(state.vpn.set_credentials(body).await?))
 }
 
-async fn vpn_reset_traffic() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("El reinicio de contadores VPN aún no está integrado en el servidor Rust.".into()).into())
+async fn vpn_reset_traffic(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    let network = state.vpn.sample_traffic(true).await?;
+    let mut telemetry = crate::sse::read_system_telemetry();
+    telemetry["network"] = network.clone();
+    state.bus.emit("system", telemetry);
+    Ok(Json(serde_json::json!({ "success": true, "network": network })))
 }
 
 async fn vpn_logs(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
@@ -1034,8 +1078,11 @@ async fn delete_schedule(
     Ok(Json(serde_json::json!({ "ok": true, "deleted": deleted })))
 }
 
-async fn tick_schedules() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La ejecución manual del planificador aún no está integrada en el servidor Rust.".into()).into())
+async fn tick_schedules(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    let started = crate::sse::tick_live_schedules(&state).await?;
+    Ok(Json(serde_json::json!({
+        "success": true, "startedStreamIds": started, "schedules": state.store.list_live_schedules()
+    })))
 }
 
 #[cfg(test)]

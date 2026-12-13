@@ -186,8 +186,70 @@ async fn alerts_test(
     Ok(Json(serde_json::json!({ "ok": true, "outcome": outcome })))
 }
 
-async fn alerts_connect() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La conexión manual al chat de TikTok aún no está integrada en el servidor Rust.".into()).into())
+async fn alerts_connect(
+    State(state): State<AppState>, Json(body): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    use p9x_tiktok::{WebcastConnectOptions, WebcastEvent, connect_webcast};
+
+    let key = body["key"].as_str().unwrap_or("manual").trim().to_string();
+    let target = body["target"].as_str().unwrap_or_default().trim().trim_start_matches('@').to_string();
+    let room = body["roomId"].as_str().filter(|room| !room.trim().is_empty()).map(|room| room.trim().to_string());
+    if key.is_empty() || key.len() > 64 || !key.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        || target.len() > 64 || !target.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || room.as_ref().is_some_and(|id| id.len() > 22 || !id.bytes().all(|b| b.is_ascii_digit()))
+        || (target.is_empty() && room.is_none())
+    {
+        return Err(P9xError::BadRequest("Indica un usuario TikTok o un roomId válido.".into()).into());
+    }
+    let mut chats = state.manual_chats.try_lock()
+        .map_err(|_| P9xError::Conflict("Ya hay una operación de chat en curso.".into()))?;
+    if chats.len() >= 8 || chats.contains_key(&key)
+        || state.alerts.get_status_snapshot().listeners.iter().any(|item| item.key == key)
+    {
+        return Err(P9xError::Conflict("La clave está en uso o se alcanzó el límite de chats manuales.".into()).into());
+    }
+    let options = WebcastConnectOptions { unique_id: target.clone(), room_id: room, cookie_header: None, sign_server_url: None };
+    let connection = tokio::time::timeout(std::time::Duration::from_secs(20), connect_webcast(options)).await
+        .map_err(|_| P9xError::ServiceUnavailable("TikTok LIVE no respondió a tiempo.".into()))?
+        .map_err(|_| P9xError::BadGateway("TikTok LIVE no abrió el chat de la sala.".into()))?;
+    let mut events = connection.subscribe();
+    state.alerts.register_listener(&key, &target, &connection.room_id, false, true)?;
+    state.alerts.update_listener_state(&key, "connected", Some(&connection.room_id), None);
+    let connection = std::sync::Arc::new(connection);
+    chats.insert(key.clone(), connection.clone());
+    drop(chats);
+    let status = state.alerts.get_status_snapshot();
+    let listener = status.listeners.iter().find(|listener| listener.key == key).cloned();
+    tokio::spawn(async move {
+        let mut disconnected = false;
+        while !disconnected {
+            match events.recv().await {
+                Ok(WebcastEvent::Chat { msg_id, user, comment }) => {
+                    let chats = state.manual_chats.lock().await;
+                    if !chats.get(&key).is_some_and(|current| std::sync::Arc::ptr_eq(current, &connection)) {
+                        break;
+                    }
+                    state.alerts.ingest_tiktok_event(p9x_interactive::TikTokLiveEvent {
+                        stream_id: key.clone(), target: target.clone(), event_type: "chat".into(),
+                        user: user.unique_id, nickname: user.nickname, avatar_url: user.profile_picture_url,
+                        following_count: 0, follower_count: 0, count: 0, text: comment,
+                        gift_id: String::new(), gift_name: String::new(), coins: 0, repeat_count: 0,
+                        source: "tiktok_webcast".into(),
+                    }, Some(&msg_id));
+                }
+                Ok(WebcastEvent::Disconnected { .. } | WebcastEvent::StreamEnd { .. } | WebcastEvent::Error { .. })
+                | Err(tokio::sync::broadcast::error::RecvError::Closed) => disconnected = true,
+                _ => {}
+            }
+        }
+        connection.disconnect();
+        let mut chats = state.manual_chats.lock().await;
+        if chats.get(&key).is_some_and(|current| std::sync::Arc::ptr_eq(current, &connection)) {
+            chats.remove(&key);
+            state.alerts.disconnect_chat(&key);
+        }
+    });
+    Ok(Json(serde_json::json!({ "success": true, "listener": listener, "status": status })))
 }
 
 async fn alerts_disconnect(
@@ -198,6 +260,10 @@ async fn alerts_disconnect(
         .and_then(|Json(body)| body.get("key"))
         .and_then(|value| value.as_str())
         .unwrap_or("manual");
+    let mut chats = state.manual_chats.lock().await;
+    if let Some(connection) = chats.remove(key) {
+        connection.disconnect();
+    }
     let disconnected = state.alerts.disconnect_chat(key);
     Json(serde_json::json!({
         "ok": true, "success": true, "disconnected": disconnected,

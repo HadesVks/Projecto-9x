@@ -45,12 +45,23 @@ impl Default for VpnWatchdogState {
     }
 }
 
+#[derive(Default)]
+struct TrafficSample {
+    previous: Option<(u64, u64, std::time::Instant)>,
+    rx: u64,
+    tx: u64,
+    peak_rx: f64,
+    peak_tx: f64,
+    started_at: Option<String>,
+}
+
 /// Client for the privileged `p9x-vpnd` daemon over Unix domain socket `/run/p9x-vpnd/ctl.sock`.
 pub struct VpnManager {
     socket_path: PathBuf,
     watchdog_state: RwLock<VpnWatchdogState>,
     manual_off: RwLock<bool>,
     failover_lock: tokio::sync::Mutex<()>,
+    traffic: tokio::sync::Mutex<TrafficSample>,
 }
 
 impl VpnManager {
@@ -60,6 +71,7 @@ impl VpnManager {
             watchdog_state: RwLock::new(VpnWatchdogState::default()),
             manual_off: RwLock::new(false),
             failover_lock: tokio::sync::Mutex::new(()),
+            traffic: tokio::sync::Mutex::new(TrafficSample::default()),
         }
     }
 
@@ -177,6 +189,10 @@ impl VpnManager {
 
     pub async fn get_status_with_exit_ip(&self, check: bool) -> P9xResult<serde_json::Value> {
         let mut status = self.get_status().await?;
+        if status["netdev"].is_object() {
+            let mut traffic = self.traffic.lock().await;
+            status["network"] = Self::update_traffic(&mut traffic, &status["netdev"], false)?;
+        }
         if check {
             status["exitIp"] = self.get_exit_ip().await?;
         }
@@ -198,6 +214,49 @@ impl VpnManager {
 
     pub async fn get_netdev(&self) -> P9xResult<serde_json::Value> {
         self.request_daemon(Method::GET, "/netdev", None, 10).await
+    }
+
+    pub async fn sample_traffic(&self, reset: bool) -> P9xResult<serde_json::Value> {
+        let mut traffic = self.traffic.lock().await;
+        let counters = self.get_netdev().await?;
+        Self::update_traffic(&mut traffic, &counters, reset)
+    }
+
+    fn update_traffic(traffic: &mut TrafficSample, counters: &serde_json::Value, reset: bool) -> P9xResult<serde_json::Value> {
+        let present = counters["ifacePresent"].as_bool()
+            .ok_or_else(|| P9xError::BadGateway("Respuesta de contadores VPN inválida.".into()))?;
+        let bytes = |key: &str| counters[key].as_u64()
+            .ok_or_else(|| P9xError::BadGateway("Contador VPN inválido.".into()));
+        let (rx, tx) = if present { (bytes("rxBytes")?, bytes("txBytes")?) } else { (0, 0) };
+        if reset && !present {
+            return Err(P9xError::ServiceUnavailable("El túnel VPN no tiene contadores disponibles.".into()));
+        }
+        if reset {
+            *traffic = TrafficSample::default();
+        }
+        let now = std::time::Instant::now();
+        let (mut rx_bps, mut tx_bps) = (0.0, 0.0);
+        if present && let Some((last_rx, last_tx, last_seen)) = traffic.previous {
+            let drx = rx.checked_sub(last_rx).unwrap_or(rx);
+            let dtx = tx.checked_sub(last_tx).unwrap_or(tx);
+            traffic.rx = traffic.rx.saturating_add(drx);
+            traffic.tx = traffic.tx.saturating_add(dtx);
+            if rx >= last_rx && tx >= last_tx {
+                let elapsed = now.duration_since(last_seen).as_secs_f64().max(0.25);
+                rx_bps = drx as f64 / elapsed;
+                tx_bps = dtx as f64 / elapsed;
+            }
+            traffic.peak_rx = traffic.peak_rx.max(rx_bps);
+            traffic.peak_tx = traffic.peak_tx.max(tx_bps);
+        }
+        traffic.previous = present.then_some((rx, tx, now));
+        let started = traffic.started_at.get_or_insert_with(|| Utc::now().to_rfc3339()).clone();
+        Ok(serde_json::json!({
+            "iface": "tun-p9x", "ifacePresent": present, "rxBps": rx_bps, "txBps": tx_bps,
+            "totalBps": rx_bps + tx_bps, "peakRxBps": traffic.peak_rx, "peakTxBps": traffic.peak_tx,
+            "rxBytes": traffic.rx, "txBytes": traffic.tx, "totalBytes": traffic.rx.saturating_add(traffic.tx),
+            "ifaceTotalBytes": rx.saturating_add(tx), "sessionStartedAt": started
+        }))
     }
 
     pub async fn get_exit_ip(&self) -> P9xResult<serde_json::Value> {

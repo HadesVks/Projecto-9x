@@ -300,6 +300,7 @@ pub struct KidsShortsBridge {
     pub base_dir: PathBuf,
     worker_path: PathBuf,
     worker_gate: Arc<tokio::sync::Mutex<()>>,
+    trending_gate: Arc<tokio::sync::Mutex<()>>,
     pub zendriver_data_dir: PathBuf,
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
@@ -341,6 +342,7 @@ impl KidsShortsBridge {
             base_dir,
             worker_path: paths.root.join("kids_shorts_worker.mjs"),
             worker_gate: Arc::new(tokio::sync::Mutex::new(())),
+            trending_gate: Arc::new(tokio::sync::Mutex::new(())),
             zendriver_data_dir: paths.data_dir.clone(),
             config_dir,
             data_dir,
@@ -1323,6 +1325,109 @@ impl KidsShortsBridge {
         None
     }
 
+    fn read_trending_characters(&self) -> Option<serde_json::Value> {
+        std::fs::read(&self.trending_file).ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .filter(|value| value["characters"].is_array())
+    }
+
+    pub fn trending_characters(&self) -> serde_json::Value {
+        let catalog = self.read_trending_characters();
+        let available = catalog.is_some();
+        let mut state = catalog.unwrap_or_else(|| serde_json::json!({ "characters": [] }));
+        state["available"] = serde_json::json!(available);
+        state["isSyncing"] = serde_json::json!(self.trending_gate.try_lock().is_err());
+        state
+    }
+
+    pub async fn sync_trending(&self, limit: u64) -> P9xResult<serde_json::Value> {
+        let guard = self.lock_trending()?;
+        let result = self.run_trending_worker(&["--weekly-sync".into(), "--download-top".into(), limit.min(8).to_string()], 240).await?;
+        if self.read_trending_characters().is_none() {
+            return Err(P9xError::BadGateway("El radar no guardó el catálogo de personajes.".into()));
+        }
+        drop(guard);
+        self.emit_state();
+        Ok(result)
+    }
+
+    pub async fn download_character(&self, body: &serde_json::Value) -> P9xResult<serde_json::Value> {
+        let id = body["id"].as_str().unwrap_or_default().trim().to_ascii_lowercase()
+            .replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
+        if id.is_empty() || id.len() > 100 {
+            return Err(P9xError::BadRequest("Indica un ID de personaje válido.".into()));
+        }
+        let mut args = vec!["--download".into(), id.clone()];
+        if let Some(raw) = body["url"].as_str().filter(|s| !s.trim().is_empty()) {
+            let url = p9x_core::assert_safe_media_source_url(raw)?;
+            if url.scheme() != "https" || url.port().is_some() || !url.username().is_empty()
+                || url.password().is_some() || !url.host_str().is_some_and(|host| {
+                    host == "static.wikia.nocookie.net" || host.ends_with(".rbxcdn.com") || host == "images.unsplash.com"
+                })
+            {
+                return Err(P9xError::BadRequest("Usa una URL HTTPS de un CDN de imágenes admitido.".into()));
+            }
+            args.push(format!("--url={url}"));
+        }
+        for field in ["name", "game", "channel", "role"] {
+            if let Some(value) = body[field].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                if (field == "channel" && !is_valid_channel(value)) || (field == "role" && !matches!(value, "hero" | "monster")) {
+                    return Err(P9xError::BadRequest(format!("{field} inválido.")));
+                }
+                args.push(format!("--{field}={value}"));
+            }
+        }
+        if body["force"] == true {
+            args.push("--force".into());
+        }
+        let guard = self.lock_trending()?;
+        let result = self.run_trending_worker(&args, 90).await?;
+        if result["ok"] != true {
+            return Err(P9xError::BadGateway("El motor de Shorts no confirmó el sprite.".into()));
+        }
+        if let Ok(bytes) = std::fs::read(&self.trending_file) {
+            let mut catalog: serde_json::Value = serde_json::from_slice(&bytes)?;
+            if let Some(characters) = catalog["characters"].as_array_mut() {
+                for character in characters.iter_mut().filter(|character| character["id"] == id) {
+                    character["installed"] = serde_json::json!(true);
+                }
+                catalog["installedCount"] = serde_json::json!(characters.iter().filter(|character| character["installed"] == true).count());
+                atomic_write_json(&self.trending_file, &catalog, None)?;
+            }
+        }
+        drop(guard);
+        self.emit_state();
+        Ok(result)
+    }
+
+    fn lock_trending(&self) -> P9xResult<tokio::sync::MutexGuard<'_, ()>> {
+        self.trending_gate.try_lock().map_err(|_| P9xError::Conflict("Ya hay una operación de personajes en curso.".into()))
+    }
+
+    async fn run_trending_worker(&self, args: &[String], seconds: u64) -> P9xResult<serde_json::Value> {
+        let scripts = self.base_dir.join("scripts");
+        let script = scripts.join("trending_characters.py");
+        if !script.is_file() {
+            return Err(P9xError::FailedDependency("Falta el motor externo de tendencias de Shorts.".into()));
+        }
+        std::fs::create_dir_all(&self.data_dir)?;
+        let output = tokio::time::timeout(Duration::from_secs(seconds),
+            tokio::process::Command::new("/usr/bin/python3").kill_on_drop(true)
+                .arg(script).args(args).current_dir(&self.base_dir).env("PYTHONPATH", scripts).output()
+        ).await.map_err(|_| P9xError::ServiceUnavailable("El motor de tendencias excedió el tiempo permitido.".into()))?
+            .map_err(|_| P9xError::ServiceUnavailable("No se pudo iniciar Python para el motor de tendencias.".into()))?;
+        if !output.status.success() {
+            return Err(P9xError::BadGateway("El motor de tendencias terminó con error.".into()));
+        }
+        let result: serde_json::Value = String::from_utf8_lossy(&output.stdout).lines().rev()
+            .find_map(|line| serde_json::from_str(line).ok())
+            .ok_or_else(|| P9xError::BadGateway("El motor de tendencias devolvió una respuesta inválida.".into()))?;
+        if result["ok"] == false {
+            return Err(P9xError::BadGateway("El motor de tendencias no completó la operación.".into()));
+        }
+        Ok(result)
+    }
+
     pub fn get_state_snapshot(&self) -> serde_json::Value {
         let g = self.inner.lock().unwrap();
         let videos = self.list_output_videos();
@@ -1336,6 +1441,7 @@ impl KidsShortsBridge {
             "googleApp": self.get_google_app_summary(),
             "channels": self.get_oauth_summary(),
             "templates": KIDS_SHORTS_TEMPLATES,
+            "trendingCharacters": self.trending_characters(),
             "videos": videos,
             "logs": g.logs.iter().rev().take(40).rev().collect::<Vec<_>>(),
         })

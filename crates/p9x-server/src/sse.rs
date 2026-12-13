@@ -163,6 +163,53 @@ pub async fn sse_overlay(
     Sse::new(combined).keep_alive(KeepAlive::new().interval(Duration::from_secs(20)))
 }
 
+pub async fn tick_live_schedules(state: &AppState) -> p9x_core::P9xResult<Vec<String>> {
+    let _guard = state.schedule_tick.try_lock()
+        .map_err(|_| p9x_core::P9xError::Conflict("Ya se está evaluando la programación.".into()))?;
+    let mut started = Vec::new();
+    let now = chrono::Utc::now();
+    for sched in state.store.list_live_schedules() {
+        if !sched.enabled {
+            continue;
+        }
+        let in_win = is_within_schedule_window(
+            &sched.start_time,
+            &sched.end_time,
+            &sched.days_of_week,
+            now,
+        );
+        if in_win && !state.streams.is_account_in_use(&sched.account_id)
+            && let Some(acc) = state.store.get_account_raw(&sched.account_id)
+        {
+            let cfg = p9x_stream::StreamConfig {
+                account_id: acc.id.clone(),
+                source_url: sched.source_url.clone(),
+                tiktok_title: if sched.tiktok_title.is_empty() {
+                    "Directo Interactivo | Projecto 9x".into()
+                } else {
+                    sched.tiktok_title.clone()
+                },
+                topic_id: sched.topic_id.clone(),
+                mode: if sched.mode.is_empty() {
+                    "dance_party".into()
+                } else {
+                    sched.mode.clone()
+                },
+                quality: if sched.quality.is_empty() {
+                    "1080p30".into()
+                } else {
+                    sched.quality.clone()
+                },
+                ..Default::default()
+            };
+            let stream = state.streams.create_and_start_stream(cfg, acc).await?;
+            started.push(stream.id);
+        }
+    }
+    state.bus.emit("schedules_updated", serde_json::json!(state.store.list_live_schedules()));
+    Ok(started)
+}
+
 /// Spawns all background Tokio schedulers (system telemetry, schedules, analytics flush, warmup/growth/facebook/kids-shorts).
 pub fn spawn_background_tasks(state: AppState) {
     // 1. System telemetry tick every 3s
@@ -191,43 +238,8 @@ pub fn spawn_background_tasks(state: AppState) {
         let mut tick = tokio::time::interval(Duration::from_secs(30));
         loop {
             tick.tick().await;
-            let now = chrono::Utc::now();
-            for sched in st_sched.store.list_live_schedules() {
-                if !sched.enabled {
-                    continue;
-                }
-                let in_win = is_within_schedule_window(
-                    &sched.start_time,
-                    &sched.end_time,
-                    &sched.days_of_week,
-                    now,
-                );
-                if in_win && !st_sched.streams.is_account_in_use(&sched.account_id)
-                    && let Some(acc) = st_sched.store.get_account_raw(&sched.account_id)
-                {
-                    let cfg = p9x_stream::StreamConfig {
-                        account_id: acc.id.clone(),
-                        source_url: sched.source_url.clone(),
-                        tiktok_title: if sched.tiktok_title.is_empty() {
-                            "Directo Interactivo | Projecto 9x".into()
-                        } else {
-                            sched.tiktok_title.clone()
-                        },
-                        topic_id: sched.topic_id.clone(),
-                        mode: if sched.mode.is_empty() {
-                            "dance_party".into()
-                        } else {
-                            sched.mode.clone()
-                        },
-                        quality: if sched.quality.is_empty() {
-                            "1080p30".into()
-                        } else {
-                            sched.quality.clone()
-                        },
-                        ..Default::default()
-                    };
-                    let _ = st_sched.streams.create_and_start_stream(cfg, acc).await;
-                }
+            if let Err(err) = tick_live_schedules(&st_sched).await {
+                tracing::warn!("Tick de programación: {err}");
             }
         }
     });
@@ -252,7 +264,7 @@ pub fn spawn_background_tasks(state: AppState) {
         let mut tick = tokio::time::interval(Duration::from_secs(45));
         loop {
             tick.tick().await;
-            if let Ok(status) = st_vpn.vpn.get_status().await {
+            if let Ok(status) = st_vpn.vpn.get_status_with_exit_ip(false).await {
                 st_vpn.bus.emit("vpn_status", status);
             }
         }

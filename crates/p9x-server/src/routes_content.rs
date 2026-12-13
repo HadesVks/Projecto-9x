@@ -102,11 +102,85 @@ async fn cdrama_dm_search(
 
 async fn cdrama_list_series(State(state): State<AppState>) -> Json<serde_json::Value> {
     let series = state.cdrama.list_series();
-    Json(serde_json::json!({ "ok": true, "series": series }))
+    let ingesting = state.cdrama_ingest.lock().unwrap().clone();
+    Json(serde_json::json!({ "ok": true, "series": series, "ingesting": ingesting }))
 }
 
-async fn cdrama_add_series() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La ingesta de series C-Drama aún no está integrada en el servidor Rust.".into()).into())
+type CdramaCommand = tokio::process::Command;
+
+fn cdrama_worker(state: &AppState) -> Result<CdramaCommand, P9xError> {
+    let script = state.paths.root.join("tiktok_cdrama_engine.py");
+    if !script.is_file() {
+        return Err(P9xError::FailedDependency("Motor C-Drama no disponible.".into()));
+    }
+    let venv = state.paths.root.join("venv/bin/python3");
+    let interpreter = if venv.is_file() { venv } else { "/usr/bin/python3".into() };
+    let mut command = CdramaCommand::new(interpreter);
+    command.kill_on_drop(true).arg(script).current_dir(&state.paths.root);
+    Ok(command)
+}
+
+async fn run_cdrama_worker(mut command: CdramaCommand, seconds: u64) -> Result<serde_json::Value, P9xError> {
+    let output = tokio::time::timeout(std::time::Duration::from_secs(seconds), command.output()).await
+        .map_err(|_| P9xError::ServiceUnavailable("El motor C-Drama excedió el tiempo permitido.".into()))?
+        .map_err(|_| P9xError::ServiceUnavailable("No se pudo iniciar el motor C-Drama.".into()))?;
+    let result: serde_json::Value = String::from_utf8_lossy(&output.stdout).lines().rev()
+        .find_map(|line| serde_json::from_str(line).ok())
+        .ok_or_else(|| P9xError::BadGateway("El motor C-Drama no devolvió un resultado válido.".into()))?;
+    if !output.status.success() || result["ok"] != true {
+        return Err(P9xError::BadGateway("El motor C-Drama no completó la operación.".into()));
+    }
+    Ok(result)
+}
+
+fn configure_cdrama_worker(command: &mut CdramaCommand, body: &serde_json::Value) -> Result<(), P9xError> {
+    for (key, flag, allowed) in [
+        ("mode", "--mode", &["story_arc", "epic_moments"][..]),
+        ("suspenseLevel", "--suspense-level", &["normal", "high", "extreme"][..]),
+        ("renderEngine", "--render-engine", &["hybrid_remotion", "ffmpeg_fast"][..]),
+    ] {
+        if let Some(value) = body[key].as_str() {
+            if !allowed.contains(&value) {
+                return Err(P9xError::BadRequest(format!("{key} inválido.")));
+            }
+            command.arg(flag).arg(value);
+        }
+    }
+    Ok(())
+}
+
+async fn cdrama_add_series(
+    State(state): State<AppState>, Json(body): Json<serde_json::Value>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let url = p9x_core::assert_safe_media_source_url(body["url"].as_str().unwrap_or_default())?;
+    if !matches!(url.host_str(), Some("www.youtube.com" | "youtube.com" | "youtu.be" | "www.dailymotion.com" | "dailymotion.com" | "dai.ly"))
+        || url.port().is_some() || !url.username().is_empty() || url.password().is_some()
+    {
+        return Err(P9xError::BadRequest("Usa una URL de YouTube o Dailymotion.".into()).into());
+    }
+    let guard = state.cdrama_operation.clone().try_lock_owned()
+        .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
+    let mut command = cdrama_worker(&state)?;
+    let title: String = body["title"].as_str().unwrap_or_default().chars().take(62).collect();
+    configure_cdrama_worker(&mut command, &body)?;
+    command.args(["--ingest-series", "--url", url.as_str(), "--clip-sec"])
+        .arg(body["clipSec"].as_u64().unwrap_or(66).clamp(35, 115).to_string())
+        .arg("--max-moments").arg(body["maxMoments"].as_u64().unwrap_or(12).clamp(3, 40).to_string())
+        .arg(format!("--title={title}"))
+        .arg(format!("--target-handle={}", p9x_core::clean_handle(body["targetHandle"].as_str().unwrap_or_default())));
+    let ingesting = serde_json::json!({
+        "running": true, "url": url.as_str(), "title": title,
+        "startedAt": chrono::Utc::now().to_rfc3339()
+    });
+    *state.cdrama_ingest.lock().unwrap() = ingesting.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let result = run_cdrama_worker(command, 1_600).await;
+        *state.cdrama_ingest.lock().unwrap() = serde_json::json!({
+            "running": false, "lastError": result.err().map(|err| err.to_string()).unwrap_or_default()
+        });
+    });
+    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "success": true, "started": true, "ingesting": ingesting }))))
 }
 
 async fn cdrama_list_parts(
@@ -122,6 +196,8 @@ async fn cdrama_reanalyze(
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let _guard = state.cdrama_operation.try_lock()
+        .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
     let mode = body.get("mode").and_then(|v| v.as_str());
     let suspense = body.get("suspenseLevel").and_then(|v| v.as_str());
     let series = state.cdrama.reanalyze_series(&id, mode, suspense).await?;
@@ -133,6 +209,8 @@ async fn cdrama_settings(
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let _guard = state.cdrama_operation.try_lock()
+        .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
     let clip_sec = body.get("clipSec").and_then(|v| v.as_u64()).map(|n| n as u32);
     let speed = body.get("speed").and_then(|v| v.as_f64());
     let mode = body.get("mode").and_then(|v| v.as_str());
@@ -150,6 +228,8 @@ async fn cdrama_assign(
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let _guard = state.cdrama_operation.try_lock()
+        .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
     let handle = body.get("targetHandle").and_then(|v| v.as_str()).unwrap_or("");
     let series = state.cdrama.assign_series(&id, handle)?;
     Ok(Json(serde_json::json!({ "ok": true, "series": series })))
@@ -160,19 +240,55 @@ async fn cdrama_set_part(
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let _guard = state.cdrama_operation.try_lock()
+        .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
     let part = body.get("part").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
     let series = state.cdrama.set_next_part(&id, part)?;
     Ok(Json(serde_json::json!({ "ok": true, "series": series })))
 }
 
-async fn cdrama_preview() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La generación de avances C-Drama aún no está integrada en el servidor Rust.".into()).into())
+async fn cdrama_preview(
+    State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let parts = state.cdrama.list_parts(&id)?;
+    let part = body["part"].as_u64().filter(|part| *part > 0);
+    if part.is_some_and(|part| !parts.iter().any(|item| item.part as u64 == part)) {
+        return Err(P9xError::NotFound("Parte C-Drama no encontrada.".into()).into());
+    }
+    let _guard = state.cdrama_operation.try_lock()
+        .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
+    let filename = format!("{}.mp4", short_id("preview"));
+    let path = state.growth.clips_dir.join(&filename);
+    let mut command = cdrama_worker(&state)?;
+    command.arg("--out").arg(&path).arg(format!("--series-id={id}")).arg("--preview");
+    configure_cdrama_worker(&mut command, &body)?;
+    if let Some(part) = part {
+        command.arg("--part").arg(part.to_string());
+    }
+    let result = run_cdrama_worker(command, 420).await;
+    if result.is_err() || !std::fs::metadata(&path).is_ok_and(|file| file.is_file() && file.len() > 0) {
+        let _ = std::fs::remove_file(path);
+        result?;
+        return Err(P9xError::BadGateway("El motor C-Drama no produjo un avance válido.".into()).into());
+    }
+    let result = result?;
+    let url = format!("/clips-assets/{filename}");
+    Ok(Json(serde_json::json!({
+        "success": true, "videoUrl": url, "previewUrl": url, "filename": filename,
+        "part": result["part"], "totalParts": result["total_parts"], "title": result["title"],
+        "duration": result["duration"], "caption": result["caption"], "hookText": result["hook_text"],
+        "hashtags": result["hashtags"], "suspenseScore": result["suspense_score"],
+        "momentType": result["moment_type"], "storyBeat": result["story_beat"],
+        "remotionUsed": result["remotion_used"], "mode": result["mode"], "renderEngine": result["render_engine"]
+    })))
 }
 
 async fn cdrama_activate(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let _guard = state.cdrama_operation.try_lock()
+        .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
     let series = state.cdrama.activate_series(&id)?;
     Ok(Json(serde_json::json!({ "ok": true, "series": series })))
 }
@@ -181,6 +297,8 @@ async fn cdrama_delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let _guard = state.cdrama_operation.try_lock()
+        .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
     state.cdrama.delete_series(&id)?;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
@@ -261,16 +379,90 @@ async fn growth_delete_target(
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-async fn growth_verify_target() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La verificación de perfiles de Growth aún no está integrada en el servidor Rust.".into()).into())
+fn growth_target(state: &AppState, id: &str) -> Result<GrowthTarget, P9xError> {
+    state.store.snapshot().growth_targets.into_iter().find(|target| target.id == id)
+        .ok_or_else(|| P9xError::NotFound("Campaña no encontrada.".into()))
 }
 
-async fn growth_sync_all() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La sincronización masiva de seguidores aún no está integrada en el servidor Rust.".into()).into())
+async fn sync_growth_profile(state: &AppState, id: &str, verify: bool) -> Result<serde_json::Value, P9xError> {
+    let target = growth_target(state, id)?;
+    let mut args = vec!["--public-stats".into(), "--handle".into(), target.handle.clone()];
+    let account = verify.then(|| state.store.get_account_raw(&target.account_id)).flatten();
+    if let Some(account) = account.filter(|account| account.platform == "tiktok" && account.auth_type == "cookies") {
+        let cookies = state.store.account_cookies_abs_path(&account);
+        if !cookies.is_file() {
+            return Err(P9xError::FailedDependency("La cuenta de la campaña no tiene sesión disponible.".into()));
+        }
+        args[0] = "--verify".into();
+        args.extend(["--cookies".into(), cookies.to_string_lossy().into_owned()]);
+    }
+    let stats = tokio::time::timeout(
+        std::time::Duration::from_secs(45),
+        crate::state::run_tiktok_command(&state.tiktok, &state.vpn, state.use_vpn, args, 40),
+    ).await.map_err(|_| P9xError::ServiceUnavailable("TikTok no respondió a tiempo.".into()))??;
+    if stats["valid"].as_bool() != Some(true) {
+        return Err(P9xError::BadGateway("TikTok no confirmó el perfil de la campaña.".into()));
+    }
+    let (saved, delta) = state.store.update_config(|cfg| {
+        let saved = cfg.growth_targets.iter_mut().find(|item| item.id == id && item.handle == target.handle && item.account_id == target.account_id)
+            .ok_or_else(|| P9xError::Conflict("La campaña cambió durante la consulta.".into()))?;
+        let previous = saved.current_followers;
+        for (source, key) in [("following_count", "followingCount"), ("likes_count", "likesCount"), ("videos_count", "videosCount")] {
+            if let Some(count) = stats[source].as_u64() {
+                saved.extra.insert(key.into(), serde_json::json!(count));
+            }
+        }
+        let now = chrono::Utc::now().to_rfc3339();
+        saved.extra.insert("lastCheckedAt".into(), serde_json::json!(now));
+        if let Some(followers) = stats["followers_count"].as_u64() {
+            saved.current_followers = followers;
+            let videos = saved.extra.get("videosCount").and_then(|v| v.as_u64()).unwrap_or(0);
+            let history = saved.extra.entry("followerHistory".into()).or_insert_with(|| serde_json::json!([]));
+            if let Some(history) = history.as_array_mut() {
+                history.push(serde_json::json!({ "ts": now, "followers": followers, "videos": videos }));
+                let overflow = history.len().saturating_sub(480);
+                history.drain(..overflow);
+            }
+        } else if !verify {
+            return Err(P9xError::BadGateway("TikTok no devolvió un contador de seguidores.".into()));
+        }
+        let delta = i128::from(saved.current_followers) - i128::from(previous);
+        Ok((saved.clone(), delta.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64))
+    })?;
+    Ok(serde_json::json!({ "ok": true, "target": saved, "delta": delta, "stats": stats }))
 }
 
-async fn growth_sync_one() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La sincronización de seguidores aún no está integrada en el servidor Rust.".into()).into())
+fn growth_profile_response(state: &AppState, key: &str, value: serde_json::Value) -> Json<serde_json::Value> {
+    state.growth.emit_state();
+    let mut result = state.growth.get_state_snapshot();
+    result["success"] = serde_json::json!(true);
+    result["accounts"] = serde_json::json!(state.store.list_accounts_safe());
+    result[key] = value;
+    Json(result)
+}
+
+async fn growth_verify_target(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    let sync = sync_growth_profile(&state, &id, true).await?;
+    Ok(growth_profile_response(&state, "verify", sync["stats"].clone()))
+}
+
+async fn growth_sync_all(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    let mut results = Vec::new();
+    for target in state.store.snapshot().growth_targets {
+        results.push(match sync_growth_profile(&state, &target.id, false).await {
+            Ok(sync) => sync,
+            Err(err) => serde_json::json!({ "ok": false, "id": target.id, "error": err.to_string() }),
+        });
+    }
+    if !results.is_empty() && !results.iter().any(|result| result["ok"] == true) {
+        return Err(P9xError::BadGateway("No se pudo sincronizar ninguna campaña.".into()).into());
+    }
+    Ok(growth_profile_response(&state, "results", serde_json::json!(results)))
+}
+
+async fn growth_sync_one(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    let sync = sync_growth_profile(&state, &id, false).await?;
+    Ok(growth_profile_response(&state, "sync", sync))
 }
 
 async fn growth_patch_autopilot(
@@ -291,16 +483,257 @@ async fn growth_patch_autopilot(
     Ok(Json(serde_json::json!({ "ok": true, "target": updated })))
 }
 
-async fn growth_run_now() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La ejecución manual de Growth Autopilot aún no está integrada en el servidor Rust.".into()).into())
+async fn growth_run_now(
+    State(state): State<AppState>, Path(id): Path<String>, body: Option<Json<serde_json::Value>>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let target = growth_target(&state, &id)?;
+    if state.growth.is_global_paused() {
+        return Err(P9xError::Conflict("Growth está en pausa global.".into()).into());
+    }
+    let dry_run = body.is_some_and(|Json(body)| body["dryRun"] == true);
+    let upload = !dry_run && target.autopilot["reviewOnly"] != true && target.autopilot["autoUpload"] == true;
+    if upload {
+        let account = state.store.get_account_raw(&target.account_id)
+            .filter(|account| account.platform == "tiktok" && account.auth_type == "cookies")
+            .ok_or_else(|| P9xError::FailedDependency("La campaña necesita una cuenta TikTok con sesión.".into()))?;
+        if !state.store.account_cookies_abs_path(&account).is_file() {
+            return Err(P9xError::FailedDependency("Archivo de sesión TikTok no disponible.".into()).into());
+        }
+    }
+    let guard = state.growth_upload_lock.clone().try_lock_owned()
+        .map_err(|_| P9xError::Conflict("Ya hay una operación de Growth en curso.".into()))?;
+    set_growth_run_state(&state, &id, "running", None, "")?;
+    let mut response = state.growth.get_state_snapshot();
+    response["success"] = serde_json::json!(true);
+    response["started"] = serde_json::json!(true);
+    response["dryRun"] = serde_json::json!(dry_run);
+    tokio::spawn(async move {
+        let _guard = guard;
+        let result = execute_growth_run(&state, &target, upload).await;
+        match result {
+            Ok(clip) => { let _ = set_growth_run_state(&state, &id, "waiting", Some(&clip.id), ""); }
+            Err(err) => { let _ = set_growth_run_state(&state, &id, "error", None, &err.to_string()); }
+        }
+    });
+    Ok((StatusCode::ACCEPTED, Json(response)))
 }
 
-async fn growth_check_session() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La comprobación de sesiones de publicación de Growth aún no está integrada en el servidor Rust.".into()).into())
+fn set_growth_run_state(state: &AppState, id: &str, status: &str, clip: Option<&str>, error: &str) -> Result<(), P9xError> {
+    state.store.update_config(|cfg| {
+        let target = cfg.growth_targets.iter_mut().find(|target| target.id == id)
+            .ok_or_else(|| P9xError::NotFound("Campaña no encontrada.".into()))?;
+        if target.autopilot.is_null() {
+            target.autopilot = serde_json::json!({});
+        }
+        let autopilot = target.autopilot.as_object_mut()
+            .ok_or_else(|| P9xError::BadRequest("Configuración de autopilot inválida.".into()))?;
+        autopilot.insert("status".into(), serde_json::json!(status));
+        autopilot.insert("lastError".into(), serde_json::json!(error));
+        autopilot.insert("lastRunAt".into(), serde_json::json!(chrono::Utc::now().to_rfc3339()));
+        if let Some(clip) = clip {
+            autopilot.insert("lastClipId".into(), serde_json::json!(clip));
+        }
+        Ok(())
+    })?;
+    state.growth.emit_state();
+    Ok(())
 }
 
-async fn growth_audit_fyp() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La auditoría FYP aún no está integrada en el servidor Rust.".into()).into())
+async fn execute_growth_run(state: &AppState, target: &GrowthTarget, upload: bool) -> Result<p9x_content::growth::GrowthClip, P9xError> {
+    use p9x_content::growth::{ClipRenderRequest, GrowthClip, GrowthUploadOptions};
+    let options = &target.autopilot;
+    let mode = options["sourceMode"].as_str().unwrap_or("cdrama_narrated");
+    let mode = if mode == "hybrid" {
+        if target.extra.get("clipsPosted").and_then(|value| value.as_u64()).unwrap_or(0).is_multiple_of(2) {
+            "original_v5"
+        } else {
+            "youtube_clips"
+        }
+    } else {
+        mode
+    };
+    let mut episode = None;
+    let clip = match mode {
+        "tiktok_stories" => state.growth.produce_story_clip(&target.niche, &target.handle).await?,
+        "cdrama_narrated" | "epic_moments" => {
+            let guard = state.cdrama_operation.clone().try_lock_owned()
+                .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
+            let series = state.cdrama.list_series().into_iter()
+                .filter(|series| series.status == "active" && series.next_part <= series.total_parts)
+                .filter(|series| series.target_handle.is_empty() || series.target_handle.eq_ignore_ascii_case(&target.handle))
+                .max_by_key(|series| !series.target_handle.is_empty())
+                .ok_or_else(|| P9xError::FailedDependency("La campaña no tiene una serie C-Drama activa con partes pendientes.".into()))?;
+            let id = short_id("clip");
+            let filename = format!("{id}.mp4");
+            let path = state.growth.clips_dir.join(&filename);
+            let mut command = cdrama_worker(state)?;
+            let content_mode = if mode == "epic_moments" { "epic_moments" } else { "story_arc" };
+            command.arg("--out").arg(&path).arg(format!("--series-id={}", series.id))
+                .args(["--preview", "--mode", content_mode, "--part"]).arg(series.next_part.to_string());
+            let result = run_cdrama_worker(command, 420).await;
+            let result = match result {
+                Ok(result) => result,
+                Err(err) => { let _ = std::fs::remove_file(path); return Err(err); }
+            };
+            episode = Some((guard, series.id, series.next_part));
+            state.growth.register_rendered_clip(GrowthClip {
+                id, url: format!("/clips-assets/{filename}"), filename,
+                target_id: target.id.clone(), target_handle: target.handle.clone(),
+                source_mode: mode.into(), content_mode: content_mode.into(), source_title: series.title,
+                caption: result["caption"].as_str().unwrap_or_default().into(),
+                hook_text: result["hook_text"].as_str().unwrap_or_default().into(),
+                hashtags: serde_json::from_value(result["hashtags"].clone()).unwrap_or_default(),
+                duration_sec: result["duration"].as_f64().unwrap_or_default(),
+                auto_generated: true, created_at: chrono::Utc::now().to_rfc3339(),
+                ..GrowthClip::default()
+            })?
+        }
+        "original_v5" => {
+            let job = state.remotion.start_production(&target.niche, None, options["dubVoice"].as_str(), None, None)?;
+            let result = loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let snapshot = state.remotion.get_state();
+                let current = snapshot.job.filter(|current| current.started_at == job.started_at)
+                    .ok_or_else(|| P9xError::Conflict("Cambió el trabajo de Remotion.".into()))?;
+                if !snapshot.running {
+                    if current.status != "done" {
+                        return Err(P9xError::BadGateway("Remotion no completó el clip original.".into()));
+                    }
+                    break snapshot.last_result.ok_or_else(|| P9xError::BadGateway("Remotion no produjo un clip.".into()))?;
+                }
+            };
+            let filename = format!("{}.mp4", short_id("clip"));
+            let source = state.kids_shorts.output_dir.join(&result.filename);
+            let destination = state.growth.clips_dir.join(&filename);
+            std::fs::copy(source, &destination)
+                .map_err(|_| P9xError::BadGateway("No se pudo importar el clip renderizado por Remotion.".into()))?;
+            state.growth.register_rendered_clip(GrowthClip {
+                id: filename.trim_end_matches(".mp4").into(), url: format!("/clips-assets/{filename}"), filename,
+                target_id: target.id.clone(), target_handle: target.handle.clone(),
+                source_mode: "original_v5".into(), source_title: result.title.clone(),
+                caption: result.title, duration_sec: result.duration,
+                auto_generated: true, created_at: chrono::Utc::now().to_rfc3339(),
+                ..GrowthClip::default()
+            })?
+        }
+        "youtube_clips" => {
+            let found = state.growth.search_clips(&target.niche, true, 12).await?;
+            let previous = state.growth.list_clips();
+            let item = found.iter().find(|item| item["isLive"] != true && item["url"].as_str().is_some()
+                && !previous.iter().any(|clip| clip.target_id == target.id && item["id"].as_str() == Some(clip.source_video_id.as_str())))
+                .ok_or_else(|| P9xError::BadGateway("La búsqueda no devolvió un video grabado para renderizar.".into()))?;
+            let title = item["title"].as_str().unwrap_or_default();
+            let request: ClipRenderRequest = serde_json::from_value(serde_json::json!({
+                "sourceUrl": item["url"], "sourceTitle": title, "targetId": target.id,
+                "targetHandle": target.handle, "niche": target.niche, "caption": title,
+                "durationSec": options["clipDurationSec"].as_u64().unwrap_or(22).clamp(8, 60)
+            }))?;
+            state.growth.render_clip_sync(request).await?
+        }
+        _ => return Err(P9xError::BadRequest("Modo de Growth Autopilot inválido.".into())),
+    };
+    if upload {
+        let options = GrowthUploadOptions {
+            target_id: target.id.clone(),
+            visibility: options["visibility"].as_str().unwrap_or("public").into(),
+            ..GrowthUploadOptions::default()
+        };
+        let result = state.growth.upload_clip_to_tiktok(&clip.id, &options).await?;
+        if !p9x_content::growth::publication_confirmed(&result) {
+            return Err(upload_failure(&result));
+        }
+        state.growth.record_published_item(&clip, &options.visibility, Some(target.current_followers));
+        state.store.update_config(|cfg| {
+            let target = cfg.growth_targets.iter_mut().find(|item| item.id == target.id)
+                .ok_or_else(|| P9xError::NotFound("Campaña no encontrada después de la publicación.".into()))?;
+            let count = target.extra.get("clipsPosted").and_then(|value| value.as_u64()).unwrap_or(0);
+            target.extra.insert("clipsPosted".into(), serde_json::json!(count.saturating_add(1)));
+            Ok(())
+        })?;
+        if let Some((_guard, series, part)) = episode {
+            state.cdrama.record_published_part(&series, part)?;
+        }
+    }
+    Ok(clip)
+}
+
+async fn growth_studio_check(
+    state: &AppState, target: &GrowthTarget, account_id: &str, audit: bool,
+) -> Result<serde_json::Value, P9xError> {
+    let account = state.store.get_account_raw(account_id)
+        .filter(|account| account.platform == "tiktok" && account.auth_type == "cookies")
+        .ok_or_else(|| P9xError::FailedDependency("Selecciona una cuenta TikTok con sesión.".into()))?;
+    if !account.username.is_empty() && !p9x_core::clean_handle(&account.username).eq_ignore_ascii_case(&p9x_core::clean_handle(&target.handle)) {
+        return Err(P9xError::BadRequest("La sesión seleccionada pertenece a otra campaña.".into()));
+    }
+    let cookies = state.store.account_cookies_abs_path(&account);
+    if !cookies.is_file() {
+        return Err(P9xError::FailedDependency("Archivo de sesión TikTok no disponible.".into()));
+    }
+    let _guard = state.growth_upload_lock.try_lock()
+        .map_err(|_| P9xError::Conflict("Ya hay una operación de TikTok Studio en curso.".into()))?;
+    let use_vpn = target.autopilot.get("useVpn").and_then(|v| v.as_bool()).unwrap_or(state.use_vpn);
+    let mut report = if use_vpn {
+        let mode = if audit { "--inspect-studio-posts" } else { "--check-upload-session" };
+        let response = state.vpn.run_tiktok(vec![
+            mode.into(), "--cookies".into(), cookies.to_string_lossy().into_owned(),
+            "--handle".into(), target.handle.clone(),
+        ], 110).await?;
+        if response["exitCode"].as_i64() != Some(0) {
+            return Err(P9xError::BadGateway("TikTok Studio terminó con error en la VPN.".into()));
+        }
+        response["stdout"].as_str().unwrap_or_default().lines().rev()
+            .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .ok_or_else(|| P9xError::BadGateway("TikTok Studio devolvió una respuesta inválida.".into()))?
+    } else if audit {
+        serde_json::to_value(p9x_stealth::inspect_studio_posts(&cookies, &target.handle).await)?
+    } else {
+        serde_json::to_value(p9x_stealth::check_upload_session(&cookies, &target.handle, None).await)?
+    };
+    if report["ok"].as_bool() != Some(true) || (!audit && report["authenticated"].as_bool() != Some(true)) {
+        return Err(P9xError::FailedDependency("TikTok Studio no confirmó la sesión. Comprueba las cookies y el acceso desde el navegador.".into()));
+    }
+    if audit {
+        for (raw, ui) in [("fyp_checked", "fypChecked"), ("fyp_blocked_count", "fypBlockedCount"), ("avg_views", "avgViews")] {
+            report[ui] = report.get(raw).or_else(|| report.get(ui)).cloned().unwrap_or_default();
+        }
+        if report["fypChecked"].as_u64().unwrap_or_default() == 0 {
+            return Err(P9xError::FailedDependency("TikTok Studio no devolvió publicaciones auditables.".into()));
+        }
+    }
+    let mut public = serde_json::json!({
+        "ok": true, "authenticated": !audit, "status_text": "Sesión TikTok Studio confirmada."
+    });
+    if audit {
+        public = serde_json::json!({
+            "ok": true, "checkedAt": chrono::Utc::now().to_rfc3339(),
+            "fypChecked": report["fypChecked"], "fypBlockedCount": report["fypBlockedCount"],
+            "avgViews": report["avgViews"]
+        });
+    }
+    state.store.update_config(|cfg| {
+        let saved = cfg.growth_targets.iter_mut().find(|item| item.id == target.id && item.account_id == target.account_id && item.handle == target.handle)
+            .ok_or_else(|| P9xError::Conflict("La campaña cambió durante la consulta.".into()))?;
+        let key = if audit { "lastFypAudit" } else { "lastUploadSessionCheck" };
+        saved.extra.insert(key.into(), public.clone());
+        Ok(())
+    })?;
+    Ok(public)
+}
+
+async fn growth_check_session(
+    State(state): State<AppState>, Path(id): Path<String>, body: Option<Json<serde_json::Value>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let target = growth_target(&state, &id)?;
+    let override_id = body.as_ref().and_then(|Json(body)| body["accountId"].as_str()).filter(|id| !id.is_empty());
+    let report = growth_studio_check(&state, &target, override_id.unwrap_or(&target.account_id), false).await?;
+    Ok(growth_profile_response(&state, "session", report))
+}
+
+async fn growth_audit_fyp(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Json<serde_json::Value>> {
+    let target = growth_target(&state, &id)?;
+    let report = growth_studio_check(&state, &target, &target.account_id, true).await?;
+    Ok(growth_profile_response(&state, "audit", report))
 }
 
 async fn growth_cooldown(
@@ -340,18 +773,68 @@ async fn growth_cooldown(
 
 async fn growth_patch_funnel(
     State(state): State<AppState>,
-    Json(funnel): Json<GrowthFunnel>,
+    Json(mut funnel): Json<GrowthFunnel>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let updated = state.store.update_config(|cfg| {
-        cfg.growth_funnel = funnel.clone();
-        Ok(cfg.growth_funnel.clone())
+    let apply_now = funnel.extra.remove("applyNow").is_some_and(|value| value == true);
+    if apply_now {
+        let mut result = apply_growth_funnel(&state, funnel)?;
+        result["sync"] = serde_json::json!({
+            "appliedStreamIds": result["appliedStreamIds"],
+            "skippedStreams": result["skippedStreams"]
+        });
+        return Ok(Json(result));
+    }
+    state.store.update_config(|cfg| {
+        cfg.growth_funnel = funnel;
+        Ok(())
     })?;
     state.growth.emit_state();
-    Ok(Json(serde_json::json!({ "ok": true, "funnel": updated })))
+    let mut result = state.growth.get_state_snapshot();
+    result["success"] = serde_json::json!(true);
+    Ok(Json(result))
 }
 
-async fn growth_apply_funnel() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La aplicación del funnel a las transmisiones activas aún no está integrado en el servidor Rust.".into()).into())
+async fn growth_apply_funnel(
+    State(state): State<AppState>, body: Option<Json<serde_json::Value>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let mut funnel = state.store.snapshot().growth_funnel;
+    funnel.enabled = body.as_ref().and_then(|Json(body)| body["enabled"].as_bool()).unwrap_or(true);
+    Ok(Json(apply_growth_funnel(&state, funnel)?))
+}
+
+fn apply_growth_funnel(state: &AppState, mut funnel: GrowthFunnel) -> Result<serde_json::Value, P9xError> {
+    let cfg = state.store.snapshot();
+    let mut messages = state.growth.build_funnel_promo_messages(Some(&funnel));
+    let promoted = messages.len();
+    if funnel.enabled && promoted == 0 {
+        return Err(P9xError::BadRequest("No hay campañas activas en promoción.".into()));
+    }
+    let base = cfg.donation_defaults;
+    if (!funnel.enabled || funnel.include_existing_donation) && !base.text.trim().is_empty() {
+        messages.push(base.text);
+    }
+    let text = messages.join(" | ");
+    let mut applied = Vec::new();
+    let mut skipped = Vec::new();
+    for slot in state.streams.list_streams().into_iter().filter(|slot| matches!(slot.status.as_str(), "starting" | "running")) {
+        match state.streams.update_donation(&slot.id, Some(!(funnel.enabled || base.enabled)), Some(text.clone())) {
+            Ok(_) => applied.push(slot.id),
+            Err(err) => skipped.push(serde_json::json!({ "id": slot.id, "reason": err.to_string() })),
+        }
+    }
+    funnel.last_synced_at = Some(chrono::Utc::now().to_rfc3339());
+    state.store.update_config(|cfg| {
+        cfg.growth_funnel = funnel.clone();
+        Ok(())
+    })?;
+    state.growth.emit_state();
+    let mut result = state.growth.get_state_snapshot();
+    result["success"] = serde_json::json!(true);
+    result["activeTargetsCount"] = serde_json::json!(promoted);
+    result["appliedStreamIds"] = serde_json::json!(applied);
+    result["skippedStreams"] = serde_json::json!(skipped);
+    result["combinedText"] = serde_json::json!(text);
+    Ok(result)
 }
 
 async fn growth_search_clips(
@@ -360,8 +843,9 @@ async fn growth_search_clips(
 ) -> ApiResult<Json<serde_json::Value>> {
     let query = q.get("q").map(String::as_str).unwrap_or("gaming");
     let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(12);
-    let res = state.discovery.search_live(query, limit, 0, false).await?;
-    Ok(Json(serde_json::json!({ "ok": true, "items": res.items })))
+    let short_only = q.get("shortOnly").is_some_and(|flag| matches!(flag.as_str(), "1" | "true"));
+    let items = state.growth.search_clips(query, short_only, limit).await?;
+    Ok(Json(serde_json::json!({ "ok": true, "success": true, "items": items })))
 }
 
 async fn growth_ai_suggest(
@@ -387,8 +871,12 @@ async fn growth_ai_suggest(
     }))
 }
 
-async fn growth_render_clip() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La cola de renderizado de clips aún no está integrada en el servidor Rust.".into()).into())
+async fn growth_render_clip(
+    State(state): State<AppState>,
+    Json(request): Json<p9x_content::growth::ClipRenderRequest>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let job = state.growth.queue_clip_render(request)?;
+    Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "success": true, "job": job }))))
 }
 
 async fn growth_upload_clip(
@@ -608,16 +1096,27 @@ async fn kids_analytics(State(state): State<AppState>) -> Json<serde_json::Value
     Json(serde_json::json!({ "ok": true, "analytics": snap }))
 }
 
-async fn kids_trending_chars() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("El catálogo de personajes en tendencia aún no está integrado en el servidor Rust.".into()).into())
+async fn kids_trending_chars(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let mut result = state.kids_shorts.trending_characters();
+    result["success"] = serde_json::json!(true);
+    Json(result)
 }
 
-async fn kids_trending_sync() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La sincronización de personajes en tendencia aún no está integrada en el servidor Rust.".into()).into())
+async fn kids_trending_sync(State(state): State<AppState>, body: Option<Json<serde_json::Value>>) -> ApiResult<Json<serde_json::Value>> {
+    let limit = body.as_ref().and_then(|Json(body)| body["downloadTop"].as_u64()).unwrap_or(3);
+    let output = state.kids_shorts.sync_trending(limit).await?;
+    let mut result = state.kids_shorts.get_state_snapshot();
+    result["success"] = serde_json::json!(true);
+    result["result"] = output;
+    Ok(Json(result))
 }
 
-async fn kids_chars_download() -> ApiResult<Json<serde_json::Value>> {
-    Err(P9xError::NotImplemented("La descarga de personajes aún no está integrada en el servidor Rust.".into()).into())
+async fn kids_chars_download(State(state): State<AppState>, Json(body): Json<serde_json::Value>) -> ApiResult<Json<serde_json::Value>> {
+    let output = state.kids_shorts.download_character(&body).await?;
+    let mut result = state.kids_shorts.get_state_snapshot();
+    result["success"] = serde_json::json!(true);
+    result["result"] = output;
+    Ok(Json(result))
 }
 
 async fn kids_upload_pending(

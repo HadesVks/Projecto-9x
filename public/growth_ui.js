@@ -353,17 +353,16 @@
     const cooldownMs = ap.cooldownUntil ? (Date.parse(ap.cooldownUntil) - Date.now()) : 0;
     if (cooldownMs > 0) {
       const hrsLeft = Math.max(1, Math.ceil(cooldownMs / 3600000));
-      return `<span class="badge badge-checking">Cooldown ${hrsLeft}h</span>`;
+      return `<span class="badge badge-checking">${esc(ap.cooldownReason || 'Cooldown manual')} · vence ${esc(new Date(ap.cooldownUntil).toLocaleString('es-DO'))} (${hrsLeft} h)</span>`;
     }
     if (ap.status === 'paused_fyp') {
       return '<span class="badge badge-error">Pausado: Bloqueo FYP</span>';
     }
+    if (ap.status === 'error') return '<span class="badge badge-error">Piloto con error</span>';
+    if (ap.status === 'running') return '<span class="badge badge-running">Ciclo en curso</span>';
     if (ap.enabled) {
       const nextStr = ap.nextRunAt ? ` • Próx ${formatClockTime(ap.nextRunAt)}` : '';
       return `<span class="badge badge-running"><span class="dot"></span>Piloto ACTIVO${esc(nextStr)}</span>`;
-    }
-    if (ap.status === 'error') {
-      return '<span class="badge badge-error">Piloto con error</span>';
     }
     return '<span class="badge badge-checking">Piloto pausado</span>';
   }
@@ -723,7 +722,8 @@
     if (snapshot.funnel) localState.funnel = snapshot.funnel;
     if (Array.isArray(snapshot.clips)) localState.clips = snapshot.clips;
     if (Array.isArray(snapshot.publishHistory)) localState.publishHistory = snapshot.publishHistory;
-    if (Array.isArray(snapshot.jobs)) localState.jobs = snapshot.jobs;
+    const jobs = snapshot.activeJobs || snapshot.jobs;
+    if (Array.isArray(jobs)) localState.jobs = jobs.slice().sort((a, b) => String(b.startedAt || '').localeCompare(String(a.startedAt || ''))).slice(0, 10);
     if (Array.isArray(snapshot.activityLogs)) localState.activityLogs = snapshot.activityLogs;
     if (snapshot.busy) localState.busy = snapshot.busy;
     if (snapshot.vaapiSupported !== undefined) localState.vaapiSupported = Boolean(snapshot.vaapiSupported);

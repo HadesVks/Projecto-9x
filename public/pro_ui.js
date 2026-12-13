@@ -693,7 +693,8 @@
         state.schedules = res.schedules || [];
         renderSchedules();
         renderCommandCenter();
-        deps.notify?.('Horarios evaluados.');
+        const started = res.startedStreamIds?.length || 0;
+        deps.notify?.(started ? `Directos iniciados por el planificador: ${started}.` : 'Horarios evaluados. No se iniciaron directos.');
       } catch (err) {
         deps.notify?.(err.message, true);
       }

@@ -1297,6 +1297,83 @@ impl TikTokManager {
         })
     }
 
+    async fn update_session_live_goal(
+        &self,
+        session_id: &str,
+        cookies: &Path,
+        enabled: bool,
+        description: &str,
+        subgoals: Option<Vec<LiveGoalSubgoal>>,
+    ) -> Result<serde_json::Value, String> {
+        let file = self.session_file(&safe_session_id(session_id));
+        let load = || -> Result<serde_json::Value, String> {
+            serde_json::from_slice(&fs::read(&file).map_err(|_| "No existe sesión TikTok activa.")?)
+                .map_err(|_| "La sesión TikTok no es válida.".into())
+        };
+        let session = load()?;
+        if session["status"] != "active" || session["auth_mode"] != "cookies"
+            || session["cookies_path"].as_str().map(Path::new) != Some(cookies)
+        {
+            return Err("El LIVE Goal requiere la misma sesión TikTok activa con cookies.".into());
+        }
+        let room = session["room_id"].as_str().unwrap_or_default();
+        let room_id = room.parse::<u64>().ok().filter(|id| *id > 0)
+            .ok_or("La sesión no tiene una sala TikTok válida.")?;
+        let device = session["device_id"].as_str().filter(|value| !value.is_empty()).ok_or("Falta el dispositivo de la sesión.")?;
+        let install = session["install_id"].as_str().unwrap_or_default();
+        let owner = session["owner_user_id"].as_str().unwrap_or_default();
+        let sec_owner = session["owner_sec_uid"].as_str().unwrap_or_default();
+        let mut stream = TikTokStreamClient::new(cookies, self.paths.clone())?;
+        let current = stream.get_live_goal(room, owner, sec_owner, device, install).await
+            .map_err(|_| "TikTok no confirmó el estado actual del LIVE Goal.")?;
+        if current["status_code"].as_i64() != Some(0) {
+            return Err("TikTok rechazó la consulta de LIVE Goal.".into());
+        }
+        let object_id = |value: &serde_json::Value| {
+            value["id"].as_u64().or_else(|| value["id_str"].as_str()?.parse().ok()).filter(|id| *id > 0)
+        };
+        let existing = object_id(&current["data"]["ongoing_goal"]);
+        let subgoals = normalize_subgoals(subgoals.or_else(|| serde_json::from_value(session["live_goal_subgoals"].clone()).ok()));
+        let description: String = description.trim().chars().take(80).collect();
+        let mut goal_id = None;
+        if enabled || existing.is_some() {
+            let goals = enabled.then(|| subgoals.iter().map(|goal| serde_json::json!(goal)).collect());
+            let committed = stream.set_live_goal(&description, goals, room_id, if enabled { 2 } else { 4 }, existing, device, install)
+                .await.map_err(|_| "TikTok no confirmó la actualización de LIVE Goal.")?;
+            if committed["status_code"].as_i64() != Some(0) {
+                return Err("TikTok rechazó la actualización de LIVE Goal.".into());
+            }
+            if enabled {
+                let goal = committed["data"]["goal"].as_object().map(|_| &committed["data"]["goal"]);
+                let id = goal.and_then(object_id).or(existing).ok_or("TikTok no devolvió el ID de la meta.")?;
+                let sub_id = goal.and_then(|goal| goal["subgoals"].as_array())
+                    .and_then(|goals| goals.first()).and_then(object_id);
+                let pin = stream.pin_live_goal(room_id, id, sub_id, device, install).await
+                    .map_err(|_| "TikTok guardó la meta pero no confirmó que esté fijada.")?;
+                if pin["status_code"].as_i64() != Some(0) {
+                    return Err("TikTok guardó la meta pero rechazó fijarla.".into());
+                }
+                goal_id = Some(id.to_string());
+            }
+        }
+        let mut saved = load()?;
+        if saved["room_id"] != session["room_id"] || saved["status"] != "active" {
+            return Err("La sesión activa cambió durante la actualización.".into());
+        }
+        saved["live_goal_enabled"] = serde_json::json!(enabled);
+        saved["live_goal_ok"] = serde_json::json!(enabled);
+        saved["live_goal_pinned"] = serde_json::json!(enabled);
+        saved["live_goal_desc"] = serde_json::json!(description);
+        saved["live_goal_id"] = serde_json::json!(goal_id);
+        saved["live_goal_subgoals"] = serde_json::json!(subgoals);
+        atomic_write_json(&file, &saved, Some(0o600)).map_err(|_| "No se pudo guardar el estado de LIVE Goal.")?;
+        Ok(serde_json::json!({
+            "ok": true, "roomId": room, "liveGoalOk": enabled,
+            "liveGoalPinned": enabled, "liveGoalId": goal_id,
+            "liveGoalCancelled": !enabled
+        }))
+    }
+
     pub fn get_session_status(&self, session_id: &str) -> serde_json::Value {
         let sid = safe_session_id(session_id);
         let sfile = self.session_file(&sid);
@@ -1420,6 +1497,14 @@ impl TikTokManager {
                     token_file.as_deref(),
                 )
                 .await);
+        }
+        if has_flag("--set-live-goal") || has_flag("--cancel-live-goal") {
+            let cookies = cookies.as_deref().ok_or("Falta la sesión TikTok.")?;
+            let description = get_val("--live-goal-desc").unwrap_or_default();
+            let subgoals = get_val("--live-goal-subgoals")
+                .map(|raw| serde_json::from_str(&raw).map_err(|_| "Submetas LIVE Goal inválidas."))
+                .transpose()?;
+            return self.update_session_live_goal(&session_id, cookies, !has_flag("--cancel-live-goal"), &description, subgoals).await;
         }
         if has_flag("--check-violations") {
             let light = has_flag("--light")

@@ -186,6 +186,7 @@
         ? `<div class="wu-error-line" title="${esc(acc.lastError)}">Último aviso: ${esc(acc.lastError)}</div>`
         : '';
 
+      const metrics = acc.lastRunMetrics;
       const intensity = acc.intensity || 'light';
       const sessionsToday = Number(acc.sessionsToday) || 0;
       const sessionsPerDay = Number(acc.sessionsPerDay) || 2;
@@ -211,7 +212,12 @@
             </div>
           </div>
 
-          ${acc.lastRunMetrics ? `<div class="wu-meta">Última ruta: ${esc(acc.lastRunMetrics.requestedRoute)} → ${esc(acc.lastRunMetrics.effectiveRoute || 'sin verificar')} · encontrados ${esc(acc.lastRunMetrics.found)} · intentos ${esc(acc.lastRunMetrics.attempted)} · confirmados ${esc(acc.lastRunMetrics.confirmed)} · ${esc(acc.lastRunMetrics.durationSec)} s</div>` : ''}
+          ${metrics ? `<dl class="wu-run-summary">
+            <div><dt>Ruta solicitada</dt><dd>${esc(metrics.requestedRoute)}</dd></div>
+            <div><dt>Ruta verificada</dt><dd>${esc(metrics.effectiveRoute || 'Sin verificar')}</dd></div>
+            <div><dt>Acciones</dt><dd>${esc(metrics.found)} encontradas · ${esc(metrics.attempted)} intentos · ${esc(metrics.confirmed)} confirmadas</dd></div>
+            <div><dt>Duración</dt><dd>${esc(metrics.durationSec)} s</dd></div>
+          </dl>` : ''}
           ${cooldownInfo}
           ${errInfo}
 

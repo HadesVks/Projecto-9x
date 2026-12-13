@@ -18,11 +18,12 @@
   let lastOAuthSig = '';
   const openCallbackChannels = new Set();
 
+  let trendingRequest = null;
+  let trendingError = '';
+
   function setActiveSubView(viewName) {
     const valid = new Set(['overview', 'remotion', 'schedule', 'videos', 'channels', 'radar']);
-    const blocked = document.documentElement.dataset.backend === 'rust' &&
-      viewName === 'radar';
-    const target = !blocked && valid.has(viewName) ? viewName : 'overview';
+    const target = valid.has(viewName) ? viewName : 'overview';
     document.querySelectorAll('#ksSubNav .ks-subtab').forEach((btn) => {
       const active = btn.dataset.ksView === target;
       btn.classList.toggle('active', active);
@@ -643,6 +644,22 @@
     }
   }
 
+  async function loadTrendingCharacters() {
+    if (trendingRequest || !deps || !ksState) return;
+    trendingError = '';
+    trendingRequest = deps.apiJson('/api/kids-shorts/trending-characters');
+    renderTrendingCharacters();
+    try {
+      const catalog = await trendingRequest;
+      ksState = { ...ksState, trendingCharacters: catalog };
+    } catch (error) {
+      trendingError = error.message;
+    } finally {
+      trendingRequest = null;
+      renderTrendingCharacters();
+    }
+  }
+
   function renderTrendingCharacters() {
     const listEl = el('ksTrendingCharsList');
     const metaEl = el('ksTrendingMeta');
@@ -655,10 +672,14 @@
       syncBtn.textContent = tr.isSyncing ? 'Analizando YouTube...' : 'Actualizar Tendencias YouTube';
     }
     if (metaEl) {
-      if (tr.available && tr.updatedAt) {
-        metaEl.textContent = `Actualizado: ${fmtDateShort(tr.updatedAt)} · ${tr.scrapedVideosCount || 0} Shorts analizados · ${tr.installedCount || 0}/${tr.totalCatalogCount || 0} personajes instalados (auto-sync semanal activo)`;
+      if (trendingRequest) {
+        metaEl.textContent = 'Cargando catálogo…';
+      } else if (trendingError) {
+        metaEl.textContent = trendingError;
+      } else if (tr.available && tr.updatedAt) {
+        metaEl.textContent = `Actualizado: ${fmtDateShort(tr.updatedAt)} · ${tr.scrapedVideosCount || 0} Shorts analizados · ${tr.installedCount || 0}/${tr.totalCatalogCount || 0} personajes instalados`;
       } else {
-        metaEl.textContent = 'Actualización semanal automática — prioriza los personajes más vistos en YouTube Shorts';
+        metaEl.textContent = 'El catálogo se actualiza al consultar tendencias de YouTube.';
       }
     }
 
@@ -723,6 +744,7 @@
       const btn = e.target.closest('.ks-subtab');
       if (!btn || !btn.dataset.ksView) return;
       setActiveSubView(btn.dataset.ksView);
+      if (btn.dataset.ksView === 'radar') loadTrendingCharacters();
     });
 
     el('ksProduceAccount')?.addEventListener('change', () => renderCharacterSelect());
@@ -766,6 +788,7 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ downloadTop: 3 })
         });
+        trendingError = '';
         ksState = res;
         renderAll();
         const dlCount = (res.result?.downloaded || []).filter((d) => d && d.ok).length;

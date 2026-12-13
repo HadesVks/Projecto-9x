@@ -527,6 +527,26 @@ impl CdramaEngine {
         Ok(cloned)
     }
 
+    pub fn record_published_part(&self, id: &str, number: usize) -> P9xResult<()> {
+        let mut queue = self.load_queue();
+        let series = queue.series.iter_mut().find(|series| series.id == id)
+            .ok_or_else(|| P9xError::NotFound("Serie C-Drama no encontrada.".into()))?;
+        let part = series.parts.iter_mut().find(|part| part.part == number)
+            .ok_or_else(|| P9xError::NotFound("Parte C-Drama no encontrada.".into()))?;
+        if !part.uploaded {
+            part.uploaded = true;
+            part.uploaded_at = Some(Utc::now().to_rfc3339());
+            series.uploaded_parts += 1;
+        }
+        if series.next_part == number {
+            series.next_part = number + 1;
+        }
+        if series.next_part > series.total_parts {
+            series.status = "completed".into();
+        }
+        self.save_queue(&mut queue)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn update_settings(
         &self,

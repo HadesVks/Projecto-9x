@@ -429,15 +429,6 @@ function isRustPanel() {
 }
 
 async function apiJson(url, options = {}) {
-  const action = `${options.method || 'GET'} ${String(url).split('?')[0]}`;
-  if (isRustPanel() && /^POST \/api\/kids-shorts\/(?:produce|upload-pending|videos\/[^/]+\/upload)$/.test(action)
-      && document.documentElement.dataset.shortsPublishing !== 'ready') {
-    throw new Error('El motor de publicación de Shorts no está conectado a este servidor.');
-  }
-  if (isRustPanel() && /^(POST|PATCH|PUT) \/api\/facebook\/(?:oauth\/[^/]+|campaigns(?:\/[^/]+(?:\/run)?)?|clips\/[^/]+\/upload)$/.test(action)
-      && document.documentElement.dataset.reelsPublishing !== 'ready') {
-    throw new Error('El motor de publicación de Reels no está conectado a este servidor.');
-  }
   const res = await fetch(url, {
     credentials: 'same-origin',
     ...options
@@ -454,8 +445,14 @@ async function apiJson(url, options = {}) {
     throw new Error(data?.error ? `Función pendiente de migración. ${data.error}` : 'Función pendiente de migración.');
   }
   if (!res.ok || !data || data.ok === false || data.success === false) {
+    const dependencyErrors = {
+      424: 'Falta una dependencia para completar esta acción.',
+      502: 'El servicio externo no confirmó la operación.',
+      503: 'El servicio no está disponible en este momento.'
+    };
     const fallback = res.ok ? 'El servidor no devolvió una respuesta válida.'
-      : (res.status === 404 || res.status === 405 ? 'Esta acción no está disponible.' : `Error HTTP ${res.status}`);
+      : (dependencyErrors[res.status] || (res.status === 404 || res.status === 405
+        ? 'Esta acción no está disponible.' : `Error HTTP ${res.status}`));
     const err = new Error(data?.error || fallback);
     err.data = data;
     throw err;
@@ -4630,12 +4627,18 @@ async function handleConnectManualChat() {
   }
   dom.alConnectManualBtn.disabled = true;
   try {
-    await apiJson('/api/alerts/connect', {
+    const result = await apiJson('/api/alerts/connect', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ key: 'manual', target })
     });
-    notify(`Conectando al chat de @${target.replace(/^@+/, '')}...`);
+    if (result.status) {
+      state.alertsStatus = result.status;
+      renderAlertsActiveStatus();
+    }
+    notify(result.listener?.state === 'connected'
+      ? `Chat conectado a @${target.replace(/^@+/, '')}.`
+      : 'Solicitud de conexión enviada. Consulta el estado del chat.');
   } catch (err) {
     notify(err.message, true);
   } finally {

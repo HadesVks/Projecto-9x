@@ -88,6 +88,18 @@ pub async fn run_subcommand(cmd: Commands) -> anyhow::Result<bool> {
                 println!("{}", serde_json::to_string(&result)?);
                 return Ok(true);
             }
+            if matches!(args.first().map(String::as_str), Some("--check-upload-session" | "--inspect-studio-posts")) {
+                let value = |flag: &str| args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].as_str());
+                let cookies = value("--cookies").ok_or_else(|| anyhow::anyhow!("Falta --cookies."))?;
+                let handle = value("--handle").unwrap_or_default();
+                let response = if args[0] == "--check-upload-session" {
+                    serde_json::to_value(check_upload_session(std::path::Path::new(cookies), handle, None).await)?
+                } else {
+                    serde_json::to_value(inspect_studio_posts(std::path::Path::new(cookies), handle).await)?
+                };
+                println!("{}", serde_json::to_string(&response)?);
+                return Ok(true);
+            }
             let paths = AppPaths::from_env();
             let mgr = TikTokManager::new(paths).with_daemonize(true);
             match mgr.run_cli_args(&args).await {

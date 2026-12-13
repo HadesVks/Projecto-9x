@@ -1049,6 +1049,23 @@ impl GrowthStudio {
         let _ = atomic_write_json(&self.publish_history_path, &g.publish_history, None);
     }
 
+    pub fn register_rendered_clip(&self, clip: GrowthClip) -> P9xResult<GrowthClip> {
+        if Path::new(&clip.filename).file_name().and_then(|value| value.to_str()) != Some(&clip.filename)
+            || !std::fs::metadata(self.clips_dir.join(&clip.filename)).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+        {
+            return Err(P9xError::BadGateway("El motor no produjo un clip válido.".into()));
+        }
+        let mut state = self.inner.lock().unwrap();
+        let mut clips = state.clips.clone();
+        clips.insert(0, clip.clone());
+        clips.truncate(MAX_SAVED_CLIPS);
+        atomic_write_json(&self.clips_index_path, &clips, None)?;
+        state.clips = clips;
+        drop(state);
+        self.emit_state();
+        Ok(clip)
+    }
+
     pub fn list_clips(&self) -> Vec<GrowthClip> {
         self.inner.lock().unwrap().clips.clone()
     }
@@ -1216,15 +1233,16 @@ impl GrowthStudio {
     }
 
     /// Download via `yt-dlp`, optionally dub+SFX, and encode vertical 9:16 MP4 via FFmpeg.
-    pub async fn render_clip_sync(&self, req: ClipRenderRequest) -> P9xResult<GrowthClip> {
-        assert_safe_media_source_url(&req.source_url)?;
-        let job_id = short_id("job");
-        let clip_id = short_id("clip");
-        let out_filename = format!("{clip_id}.mp4");
-        let out_mp4 = self.clips_dir.join(&out_filename);
-
+    fn create_render_job(&self) -> P9xResult<ClipRenderJob> {
+        let mut state = self.inner.lock().unwrap();
+        if state.active_jobs.values().any(|job| job.status == "running") {
+            return Err(P9xError::Conflict("Ya hay un render de Growth en curso.".into()));
+        }
+        if state.active_jobs.len() >= 24 && let Some(oldest) = state.active_jobs.values().min_by_key(|job| &job.started_at).map(|job| job.id.clone()) {
+            state.active_jobs.remove(&oldest);
+        }
         let job = ClipRenderJob {
-            id: job_id.clone(),
+            id: short_id("job"),
             status: "running".into(),
             stage: "downloading".into(),
             progress: 10,
@@ -1232,23 +1250,75 @@ impl GrowthStudio {
             clip: None,
             started_at: Utc::now().to_rfc3339(),
         };
-        {
-            self.inner
-                .lock()
-                .unwrap()
-                .active_jobs
-                .insert(job_id.clone(), job.clone());
-        }
-        if let Ok(v) = serde_json::to_value(&job) {
-            self.bus.emit("growth_clip_job", v);
-        }
+        state.active_jobs.insert(job.id.clone(), job.clone());
+        drop(state);
+        self.bus.emit("growth_clip_job", serde_json::json!(job));
+        Ok(job)
+    }
 
+    pub fn queue_clip_render(&self, req: ClipRenderRequest) -> P9xResult<ClipRenderJob> {
+        let url = assert_safe_media_source_url(&req.source_url)?;
+        if !matches!(url.host_str(), Some("www.youtube.com" | "youtube.com" | "youtu.be" | "www.dailymotion.com" | "dailymotion.com" | "dai.ly"))
+            || url.port().is_some() || !url.username().is_empty() || url.password().is_some()
+        {
+            return Err(P9xError::BadRequest("Usa una URL de YouTube o Dailymotion.".into()));
+        }
+        let job = self.create_render_job()?;
+        let studio = self.clone();
+        let run = job.clone();
+        tokio::spawn(async move {
+            let _ = studio.run_render_job(req, run).await;
+        });
+        Ok(job)
+    }
+
+    pub async fn render_clip_sync(&self, req: ClipRenderRequest) -> P9xResult<GrowthClip> {
+        assert_safe_media_source_url(&req.source_url)?;
+        self.run_render_job(req, self.create_render_job()?).await
+    }
+
+    async fn run_render_job(&self, req: ClipRenderRequest, mut job: ClipRenderJob) -> P9xResult<GrowthClip> {
+        let clip_id = short_id("clip");
+        let out_mp4 = self.clips_dir.join(format!("{clip_id}.mp4"));
         let tmpdir = std::env::temp_dir().join(format!("p9x_clip_{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&tmpdir)?;
+        let result = self.render_clip_file(req, clip_id, &out_mp4, &tmpdir).await;
+        let _ = std::fs::remove_dir_all(tmpdir);
+        match &result {
+            Ok(clip) => {
+                job.status = "ready".into();
+                job.stage = "done".into();
+                job.progress = 100;
+                job.clip = Some(clip.clone());
+            }
+            Err(err) => {
+                let _ = std::fs::remove_file(out_mp4);
+                job.status = "error".into();
+                job.stage = "failed".into();
+                job.error = Some(err.to_string());
+            }
+        }
+        self.inner.lock().unwrap().active_jobs.insert(job.id.clone(), job.clone());
+        self.bus.emit("growth_clip_job", serde_json::json!(job));
+        self.emit_state();
+        result
+    }
+
+    async fn render_clip_file(
+        &self,
+        req: ClipRenderRequest,
+        clip_id: String,
+        out_mp4: &Path,
+        tmpdir: &Path,
+    ) -> P9xResult<GrowthClip> {
+        let out_filename = format!("{clip_id}.mp4");
+        std::fs::create_dir(tmpdir)?;
         let raw_dl = tmpdir.join("source.mp4");
 
-        let dl_status = Command::new("yt-dlp")
+        let mut downloader = Command::new("yt-dlp");
+        downloader
+            .kill_on_drop(true)
             .args([
+                "--ignore-config",
                 "-f",
                 "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best",
                 "--merge-output-format",
@@ -1258,15 +1328,14 @@ impl GrowthStudio {
                 &raw_dl.to_string_lossy(),
                 &req.source_url,
             ])
-            .status()
-            .await
-            .map_err(|e| P9xError::Internal(format!("yt-dlp spawn failed: {e}")))?;
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let dl_status = tokio::time::timeout(std::time::Duration::from_secs(300), downloader.status()).await
+            .map_err(|_| P9xError::ServiceUnavailable("La descarga del video excedió el tiempo permitido.".into()))?
+            .map_err(|_| P9xError::ServiceUnavailable("No se pudo iniciar yt-dlp.".into()))?;
 
         if !dl_status.success() || !raw_dl.exists() {
-            let _ = std::fs::remove_dir_all(&tmpdir);
-            return Err(P9xError::Internal(
-                "yt-dlp no pudo descargar el video origen.".into(),
-            ));
+            return Err(P9xError::BadGateway("yt-dlp no pudo descargar el video origen.".into()));
         }
 
         let (w, h) = if req.quality == "720p30" {
@@ -1397,19 +1466,17 @@ impl GrowthStudio {
             out_mp4.to_string_lossy().to_string(),
         ]);
 
-        let ff_status = Command::new("ffmpeg")
-            .args(&args)
-            .status()
-            .await
-            .map_err(|e| P9xError::Internal(format!("ffmpeg clip render failed: {e}")))?;
-        let _ = std::fs::remove_dir_all(&tmpdir);
-        if !ff_status.success() || !out_mp4.exists() {
-            return Err(P9xError::Internal(
-                "FFmpeg falló renderizando clip 9:16.".into(),
-            ));
+        let mut encoder = Command::new("ffmpeg");
+        encoder.kill_on_drop(true).args(&args)
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let ff_status = tokio::time::timeout(std::time::Duration::from_secs(300), encoder.status()).await
+            .map_err(|_| P9xError::ServiceUnavailable("FFmpeg excedió el tiempo permitido.".into()))?
+            .map_err(|_| P9xError::ServiceUnavailable("No se pudo iniciar FFmpeg.".into()))?;
+        if !ff_status.success() {
+            return Err(P9xError::BadGateway("FFmpeg falló renderizando clip 9:16.".into()));
         }
 
-        let size_mb = std::fs::metadata(&out_mp4)
+        let size_mb = std::fs::metadata(out_mp4)
             .map(|m| ((m.len() as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0)
             .unwrap_or(0.0);
         let tags = sanitize_tiktok_hashtags(&req.hashtags, &["#viral".into(), "#fyp".into()], 5);
@@ -1438,33 +1505,7 @@ impl GrowthStudio {
             ..GrowthClip::default()
         };
 
-        {
-            let mut g = self.inner.lock().unwrap();
-            g.clips.insert(0, clip.clone());
-            if g.clips.len() > MAX_SAVED_CLIPS {
-                g.clips.truncate(MAX_SAVED_CLIPS);
-            }
-            let _ = atomic_write_json(&self.clips_index_path, &g.clips, None);
-            if let Some(j) = g.active_jobs.get_mut(&job_id) {
-                j.status = "ready".into();
-                j.stage = "done".into();
-                j.progress = 100;
-                j.clip = Some(clip.clone());
-            }
-        }
-        if let Ok(v) = serde_json::to_value(ClipRenderJob {
-            id: job_id,
-            status: "ready".into(),
-            stage: "done".into(),
-            progress: 100,
-            error: None,
-            clip: Some(clip.clone()),
-            started_at: Utc::now().to_rfc3339(),
-        }) {
-            self.bus.emit("growth_clip_job", v);
-        }
-        self.emit_state();
-        Ok(clip)
+        self.register_rendered_clip(clip)
     }
 
     /// Generate a TikTok Gaming Story clip using `crate::story`.
@@ -1503,16 +1544,7 @@ impl GrowthStudio {
             created_at: Utc::now().to_rfc3339(),
             ..GrowthClip::default()
         };
-        {
-            let mut g = self.inner.lock().unwrap();
-            g.clips.insert(0, clip.clone());
-            if g.clips.len() > MAX_SAVED_CLIPS {
-                g.clips.truncate(MAX_SAVED_CLIPS);
-            }
-            let _ = atomic_write_json(&self.clips_index_path, &g.clips, None);
-        }
-        self.emit_state();
-        Ok(clip)
+        self.register_rendered_clip(clip)
     }
 
     pub fn get_state_snapshot(&self) -> serde_json::Value {
