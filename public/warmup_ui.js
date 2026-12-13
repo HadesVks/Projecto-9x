@@ -311,6 +311,7 @@
         </article>
       `;
     }).join('');
+    window.Projecto9xMotion?.animateListOnce?.('warmup-accounts', '#warmupAccountsGrid .wu-account-card');
   }
 
   function renderLogs() {

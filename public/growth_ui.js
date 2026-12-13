@@ -1797,6 +1797,7 @@
           </div>
         `;
       }).join('');
+      window.Projecto9xMotion?.animateListOnce?.('cdrama-series', '#cdramaSeriesList .cdrama-series-card');
     }
 
     async function loadCDramaSeries() {
@@ -1859,7 +1860,7 @@
               ? `<img src="${esc(it.thumbnail_url)}" alt="" loading="lazy" style="width:74px;height:52px;object-fit:cover;border-radius:6px;flex-shrink:0;background:#111;" />`
               : '';
             return `
-              <div style="display:flex;gap:10px;align-items:center;justify-content:space-between;padding:8px 10px;border-radius:8px;border:1px solid rgba(255,255,255,0.09);background:rgba(0,0,0,0.28);">
+              <div class="p9x-surface-box" style="display:flex;gap:10px;align-items:center;justify-content:space-between;padding:8px 10px;">
                 <div style="display:flex;gap:10px;align-items:center;min-width:0;flex:1;">
                   ${thumb}
                   <div style="min-width:0;flex:1;">

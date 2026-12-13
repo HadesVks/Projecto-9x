@@ -435,8 +435,8 @@
             : '💬 Modo libre — el siguiente usuario verificado del chat puede entrar'}</span>
           <span class="hint">${remSec > 0 ? `${remSec}s` : '0s'}</span>
         </div>
-        <div style="height:6px;border-radius:99px;background:rgba(255,255,255,0.08);overflow:hidden;">
-          <div style="height:100%;width:${pct}%;background:${remSec > 0 ? '#facc15' : '#38bdf8'};transition:width 0.35s linear;"></div>
+        <div style="height:6px;border-radius:99px;background:var(--border-subtle);overflow:hidden;">
+          <div style="height:100%;width:${pct}%;background:${remSec > 0 ? 'var(--accent-amber)' : 'var(--accent-cyan)'};transition:width 0.35s linear;"></div>
         </div>
       </div>
     `;

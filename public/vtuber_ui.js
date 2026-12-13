@@ -259,10 +259,11 @@
       for (const st of STATES) {
         const txt = data.prompts[st.key] || '';
         const box = document.createElement('div');
-        box.style.cssText = 'margin-top:6px;padding:8px;border-radius:10px;background:rgba(15,23,42,0.65);border:1px solid rgba(56,189,248,0.28);';
+        box.className = 'p9x-surface-box-accent';
+        box.style.cssText = 'margin-top:6px;padding:8px;';
         const head = document.createElement('div');
         head.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;';
-        head.innerHTML = `<strong style="font-size:12px;color:#38bdf8;">${st.label}</strong>`;
+        head.innerHTML = `<strong class="p9x-accent-title" style="font-size:12px;">${st.label}</strong>`;
         const cpBtn = document.createElement('button');
         cpBtn.type = 'button';
         cpBtn.className = 'btn btn-sm btn-neutral-sm';
@@ -274,7 +275,7 @@
         });
         head.appendChild(cpBtn);
         const body = document.createElement('div');
-        body.style.cssText = 'font-size:11px;line-height:1.35;color:#cbd5e1;word-break:break-word;';
+        body.style.cssText = 'font-size:11px;line-height:1.35;color:var(--text-secondary);word-break:break-word;';
         body.textContent = txt;
         box.appendChild(head);
         box.appendChild(body);

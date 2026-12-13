@@ -30,9 +30,15 @@
       if (active) btn.setAttribute('aria-current', 'true');
       else btn.removeAttribute('aria-current');
     });
+    let activePanelEl = null;
     document.querySelectorAll('#tab-kids-shorts .ks-subpanel').forEach((panel) => {
-      panel.classList.toggle('active', panel.dataset.ksPanel === target);
+      const isMatch = panel.dataset.ksPanel === target;
+      panel.classList.toggle('active', isMatch);
+      if (isMatch) activePanelEl = panel;
     });
+    if (activePanelEl) {
+      window.Projecto9xMotion?.animateSubpanel?.(activePanelEl, '.card');
+    }
     try { localStorage.setItem('p9x_ks_subtab', target); } catch {}
     if (target === 'overview' && channelChart) {
       setTimeout(() => { try { channelChart.resize(); } catch {} }, 40);
@@ -199,7 +205,7 @@
       const histMax = Number(ab.structuredHistoryMax || 600);
       const qb = Number(ab.quotaBlockedCount || 0);
       const qbTag = qb > 0
-        ? `<span class="tag" style="background:rgba(239,68,68,0.16);color:#f87171;border:1px solid rgba(239,68,68,0.4);">Circuit Breaker: ${qb} canal(es) en pausa</span>`
+        ? `<span class="ks-status-pill is-err">Circuit Breaker: ${qb} canal(es) en pausa</span>`
         : `<span class="tag tag-accent">Circuit Breaker: OK</span>`;
       antiStrip.innerHTML = [
         `<span class="tag">Historial largo: ${histCount}/${histMax}</span>`,
@@ -227,7 +233,7 @@
 
     list.innerHTML = slots.map((s, idx) => {
       const effBadge = (s.effectiveTime && Number(ksState.settings?.jitterMin || 0) > 0)
-        ? `<span class="hint" style="font-size:0.7rem;line-height:1.1;color:#38bdf8;" title="Hora real con jitter humano para hoy">Hoy ~${esc(s.effectiveTime)}</span>`
+        ? `<span class="hint p9x-accent-title" style="font-size:0.7rem;line-height:1.1;" title="Hora real con jitter humano para hoy">Hoy ~${esc(s.effectiveTime)}</span>`
         : '';
       return `
       <div class="ks-sched-row" data-idx="${idx}">
@@ -305,15 +311,15 @@
       const badgeStyle = isOAuthLive
         ? ''
         : (ch.hasZendriverCookies
-          ? 'background:rgba(56,189,248,0.16);color:#38bdf8;border:1px solid rgba(56,189,248,0.35);'
+          ? 'background:var(--studio-info-bg);color:var(--studio-info);border:1px solid var(--studio-info-border);'
           : (ch.oauthExpired
-            ? 'background:rgba(239,68,68,0.16);color:#f87171;border:1px solid rgba(239,68,68,0.4);'
+            ? 'background:var(--studio-danger-bg);color:var(--studio-danger);border:1px solid var(--studio-danger-border);'
             : ''));
       const errBanner = ch.oauthExpired
-        ? `<div class="hint" style="margin-top:6px;color:#fca5a5;font-size:0.76rem;">⚠️ ${esc(ch.lastOAuthError || 'Token OAuth expirado (Google Testing 7d). Reconecta con Google o guarda cookies de respaldo Zendriver.')}</div>`
+        ? `<div class="error-text" style="margin-top:6px;font-size:0.76rem;">⚠️ ${esc(ch.lastOAuthError || 'Token OAuth expirado (Google Testing 7d). Reconecta con Google o guarda cookies de respaldo Zendriver.')}</div>`
         : '';
       const quotaBanner = ch.quotaBlocked
-        ? `<div class="hint" style="margin-top:6px;color:#fbbf24;font-size:0.76rem;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        ? `<div class="hint" style="margin-top:6px;color:var(--studio-warn);font-size:0.76rem;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
             <span>🛑 Circuit Breaker de cuota activo hasta ${esc(fmtDateShort(ch.quotaBlockedUntil))} (${esc(ch.lastQuotaError || 'límite diario YouTube API')}).</span>
             <button type="button" class="btn btn-sm btn-neutral-sm ks-oa-reset-quota" data-channel="${esc(ch.id)}">Reiniciar Cuota</button>
           </div>`
@@ -353,7 +359,7 @@
             <div class="hint" style="margin-bottom:6px;font-size:0.75rem;">
               Si el token OAuth caduca cada 7 días, pega aquí las cookies exportadas de <code>studio.youtube.com</code> (JSON de Cookie-Editor o header <code>SID=...; SAPISID=...</code>) para que publique automáticamente vía Zendriver.
             </div>
-            <textarea class="ks-zd-cookies-inp" rows="3" placeholder='[{"name":"SID","value":"...","domain":".youtube.com"}, ...]' style="width:100%;font-family:monospace;font-size:11px;padding:6px;border-radius:6px;background:rgba(0,0,0,0.3);color:#e2e8f0;border:1px solid rgba(255,255,255,0.12);"></textarea>
+            <textarea class="ks-zd-cookies-inp" rows="3" placeholder='[{"name":"SID","value":"...","domain":".youtube.com"}, ...]' style="width:100%;font-family:var(--font-mono);font-size:11px;padding:6px;border-radius:6px;"></textarea>
             <div class="inline-actions-row" style="justify-content:flex-end;gap:6px;margin-top:6px;">
               ${ch.hasZendriverCookies ? `<button type="button" class="btn btn-sm btn-accent-sm ks-zd-verify" data-channel="${esc(ch.id)}">Probar Sesión</button>` : ''}
               ${ch.hasZendriverCookies ? `<button type="button" class="btn btn-sm btn-danger-sm ks-zd-del" data-channel="${esc(ch.id)}">Quitar Cookies</button>` : ''}
@@ -418,6 +424,12 @@
       return;
     }
 
+    const isLight = document.documentElement.dataset.theme === 'light';
+    const tickColor = isLight ? '#334155' : '#94a3b8';
+    const gridColor = isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(148, 163, 184, 0.1)';
+    const tipBg = isLight ? '#ffffff' : '#0f172a';
+    const tipFg = isLight ? '#0f172a' : '#f8fafc';
+
     channelChart = new window.Chart(canvas.getContext('2d'), {
       type: 'bar',
       data,
@@ -427,25 +439,35 @@
         plugins: {
           legend: { display: false },
           tooltip: {
-            backgroundColor: '#0f172a',
+            backgroundColor: tipBg,
+            titleColor: tipFg,
+            bodyColor: tickColor,
             borderColor: 'rgba(148,163,184,0.3)',
             borderWidth: 1
           }
         },
         scales: {
           x: {
-            ticks: { color: '#94a3b8', font: { size: 11 } },
+            ticks: { color: tickColor, font: { size: 11 } },
             grid: { display: false }
           },
           y: {
             beginAtZero: true,
-            ticks: { color: '#94a3b8', precision: 0 },
-            grid: { color: 'rgba(148, 163, 184, 0.1)' }
+            ticks: { color: tickColor, precision: 0 },
+            grid: { color: gridColor }
           }
         }
       }
     });
   }
+
+  window.addEventListener('p9x:themechange', () => {
+    if (channelChart) {
+      try { channelChart.destroy(); } catch {}
+      channelChart = null;
+      renderChannelChart();
+    }
+  });
 
   function _videoStatusMeta(v) {
     const raw = String(v.status || '').toLowerCase();

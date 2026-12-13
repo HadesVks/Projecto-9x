@@ -420,6 +420,7 @@ function notify(message, isError = false) {
   const bar = document.getElementById(isError ? 'errorNotice' : 'statusNotice');
   bar.textContent = message;
   bar.classList.add('is-visible');
+  window.Projecto9xMotion?.animateStatusFeedback?.(bar);
   clearTimeout(bar.dismissTimer);
   bar.dismissTimer = setTimeout(() => bar.classList.remove('is-visible'), isError ? 8500 : 4500);
 }
@@ -565,6 +566,12 @@ function openPinLockModal(msg = '') {
   if (!dom.pinLockModal) return;
   dom.pinLockModal.classList.add('open');
   document.body.classList.add('pin-modal-open');
+  const sessionBadge = document.getElementById('cmdSessionBadge');
+  if (sessionBadge) {
+    sessionBadge.textContent = 'Bloqueado por PIN';
+    sessionBadge.className = 'hub-status-pill is-warn';
+  }
+  window.Projecto9xMotion?.animateModalOpen?.(dom.pinLockModal.querySelector('.pin-modal-card'));
   setInlineError(dom.pinUnlockError, msg);
   if (dom.pinUnlockInput) {
     dom.pinUnlockInput.type = 'password';
@@ -575,6 +582,7 @@ function openPinLockModal(msg = '') {
 
 function closePinLockModal() {
   if (!dom.pinLockModal) return;
+  window.Projecto9xMotion?.cancelChannel?.('modal');
   dom.pinLockModal.classList.remove('open');
   document.body.classList.remove('pin-modal-open');
   setInlineError(dom.pinUnlockError, '');
@@ -601,6 +609,7 @@ function openPinConfigModal() {
   }
   dom.pinConfigModal.classList.add('open');
   document.body.classList.add('pin-modal-open');
+  window.Projecto9xMotion?.animateModalOpen?.(dom.pinConfigModal.querySelector('.pin-modal-card'));
   if (!state.auth.envLocked) {
     setTimeout(() => dom.pinConfigInput.focus(), 50);
   }
@@ -608,6 +617,7 @@ function openPinConfigModal() {
 
 function closePinConfigModal() {
   if (!dom.pinConfigModal) return;
+  window.Projecto9xMotion?.cancelChannel?.('modal');
   dom.pinConfigModal.classList.remove('open');
   if (!dom.pinLockModal?.classList.contains('open')) {
     document.body.classList.remove('pin-modal-open');
@@ -4766,6 +4776,10 @@ function bindEvents() {
       if (modeTile && dom.dpStyleSelect) {
         dom.dpStyleSelect.value = modeTile.dataset.warStyle || 'faction_war';
         updateLayoutPreview();
+        window.Projecto9xMotion?.pulseElement?.(modeTile);
+        if (dom.dpStyleSelect.value === 'vtuber_flow') {
+          window.Projecto9xMotion?.animateDrawer?.(document.getElementById('vtuberStudioBox'));
+        }
         return;
       }
       const posBtn = e.target.closest('.war3d-pos-btn');
@@ -4773,6 +4787,7 @@ function bindEvents() {
         dom.dpGiftHudSelect.value = posBtn.dataset.hudMode || 'floating';
         dom.dpGiftHudPos.value = posBtn.dataset.hudPos || 'top_left';
         syncWar3dVisualSelectors();
+        window.Projecto9xMotion?.pulseElement?.(posBtn);
         return;
       }
       const preset = e.target.closest('.btn-dp-preset');

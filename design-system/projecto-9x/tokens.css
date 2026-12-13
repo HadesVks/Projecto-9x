@@ -9,23 +9,24 @@
 /* === SEMANTIC === */
 :root {
   --color-primary: #B8C8FF;
-  --color-on-primary: #17254E;
+  --color-on-primary: #101B3D;
   --color-secondary: #27375D;
-  --color-on-secondary: #F1F4FF;
+  --color-on-secondary: #F1F5FF;
   --color-accent: #B8C8FF;
-  --color-on-accent: #17254E;
-  --color-background: #10131D;
-  --color-foreground: #F1F4FF;
-  --color-card: #181E2C;
-  --color-card-foreground: #F1F4FF;
-  --color-muted: #222B3E;
-  --color-muted-foreground: #BDC7DF;
-  --color-border: #475572;
+  --color-on-accent: #101B3D;
+  --color-background: #0B101B;
+  --color-foreground: #F1F5FF;
+  --color-card: #131A29;
+  --color-card-foreground: #F1F5FF;
+  --color-muted: #1B2438;
+  --color-muted-foreground: #B9C6DF;
+  --color-border: #35435E;
   --color-destructive: #EF4444;
-  --color-on-destructive: #000000;
+  --color-on-destructive: #FFFFFF;
   --color-ring: #D1DBFF;
   --font-heading: "IBM Plex Sans", sans-serif;
   --font-body: "IBM Plex Sans", sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
   --space-xs: 2px;
   --space-sm: 4px;
   --space-md: 8px;
@@ -33,6 +34,45 @@
   --space-xl: 16px;
   --space-2xl: 24px;
   --space-3xl: 32px;
+  --motion-fast: 150ms;
+  --motion-base: 240ms;
+  --motion-slow: 320ms;
+  --motion-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --status-ok: #4ADE80;
+  --status-ok-bg: rgba(34, 197, 94, 0.14);
+  --status-warn: #FBBF24;
+  --status-warn-bg: rgba(245, 158, 11, 0.14);
+  --status-danger: #FCA5A5;
+  --status-danger-bg: rgba(239, 68, 68, 0.16);
+  --status-info: #7DD3FC;
+  --status-info-bg: rgba(56, 189, 248, 0.15);
+}
+
+:root[data-theme="light"] {
+  --color-primary: #1D4ED8;
+  --color-on-primary: #FFFFFF;
+  --color-secondary: #DBEAFE;
+  --color-on-secondary: #1E3A8A;
+  --color-accent: #1D4ED8;
+  --color-on-accent: #FFFFFF;
+  --color-background: #F1F5F9;
+  --color-foreground: #0F172A;
+  --color-card: #FFFFFF;
+  --color-card-foreground: #0F172A;
+  --color-muted: #E6EDF7;
+  --color-muted-foreground: #334155;
+  --color-border: #CBD5E1;
+  --color-destructive: #B91C1C;
+  --color-on-destructive: #FFFFFF;
+  --color-ring: #1D4ED8;
+  --status-ok: #15803D;
+  --status-ok-bg: #DCFCE7;
+  --status-warn: #92400E;
+  --status-warn-bg: #FEF3C7;
+  --status-danger: #B91C1C;
+  --status-danger-bg: #FEE2E2;
+  --status-info: #0369A1;
+  --status-info-bg: #E0F2FE;
 }
 
 /* === COMPONENTS === */

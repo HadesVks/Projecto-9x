@@ -162,13 +162,54 @@
     }
   }
 
-  function animateEntrance(selector) {
-    if (!window.gsap || window.matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    const nodes = document.querySelectorAll(selector);
-    if (nodes.length) {
-      window.gsap.fromTo(nodes, { opacity: 0, y: 10 },
-        { opacity: 1, y: 0, duration: 0.24, stagger: 0.03, ease: 'power2.out',
-          overwrite: 'auto', clearProps: 'opacity,transform' });
+  function applyTheme(theme) {
+    const normalized = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = normalized;
+    const btn = el('themeToggleBtn');
+    if (btn) {
+      btn.textContent = normalized === 'light' ? 'Tema: Claro' : 'Tema: Oscuro';
+      btn.setAttribute('aria-pressed', normalized === 'light' ? 'true' : 'false');
+    }
+    try {
+      window.localStorage?.setItem('p9x_theme', normalized);
+    } catch {}
+    if (overviewChart) {
+      overviewChart.destroy();
+      overviewChart = null;
+      if (hubState.view === 'home' && el('hubChartDrawer')?.open) {
+        renderOverviewChart();
+      }
+    }
+    try {
+      window.dispatchEvent(new CustomEvent('p9x:themechange', { detail: { theme: normalized } }));
+    } catch {}
+  }
+
+  function initThemeToggle() {
+    let saved = 'dark';
+    try {
+      const stored = window.localStorage?.getItem('p9x_theme');
+      if (stored === 'light' || stored === 'dark') saved = stored;
+    } catch {}
+    applyTheme(saved);
+    const btn = el('themeToggleBtn');
+    if (btn && !btn.dataset.themeBound) {
+      btn.dataset.themeBound = '1';
+      btn.addEventListener('click', () => {
+        const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light';
+        applyTheme(next);
+        window.Projecto9xMotion?.pulseElement?.(btn);
+      });
+    }
+  }
+
+  function animateEntrance(selector, container = null) {
+    const motion = window.Projecto9xMotion;
+    if (!motion) return;
+    if (container) {
+      motion.animateViewTransition(container, selector);
+    } else {
+      motion.animateCards(selector, 'view');
     }
   }
 
@@ -255,6 +296,7 @@
     }
     if (persist) {
       try { sessionStorage.setItem(`p9x_subtab_${scopeId}`, key); } catch {}
+      window.Projecto9xMotion?.animateSubpanel?.(scope, '[data-subtab-panel]');
     }
   }
 
@@ -911,6 +953,7 @@
     hubState.view = 'home';
     hubState.platform = 'home';
 
+    window.Projecto9xMotion?.cancelChannel?.('view');
     const hubEl = el('view-hub');
     const shellEl = el('studioShell');
     if (hubEl) hubEl.style.display = '';
@@ -924,7 +967,7 @@
     renderHubMetrics();
     if (el('hubChartDrawer')?.open) renderOverviewChart();
     hydrateIcons();
-    animateEntrance('#view-hub .platform-hero-card');
+    window.Projecto9xMotion?.animateHomeOverview?.('#view-hub');
   }
 
   function openPlatform(platformId, targetTab = null, { pushHistory = true } = {}) {
@@ -957,12 +1000,16 @@
       deps.onPlatformChanged(cfg.id, chosenTab);
     }
     hydrateIcons();
+    window.Projecto9xMotion?.cancelChannel?.('home');
     const animPanel = chosenTab.startsWith('growth-') ? 'growth'
       : (chosenTab.startsWith('alerts-') ? 'alerts' : (chosenTab === 'war3d' ? 'streams' : chosenTab));
+    const animContainer = chosenTab === 'platform-home'
+      ? '#platformHomeContainer'
+      : `#tab-${animPanel}`;
     const animSel = chosenTab === 'platform-home'
       ? '#platformHomeContainer .plat-menu-card'
       : `#tab-${animPanel} .card`;
-    animateEntrance(animSel);
+    animateEntrance(animSel, animContainer);
   }
 
   function syncTabFromOutside(tabKey) {
@@ -1001,13 +1048,24 @@
       deps.onPlatformChanged(hubState.platform, tabKey);
     }
     hydrateIcons();
+    const animPanel = tabKey.startsWith('growth-') ? 'growth'
+      : (tabKey.startsWith('alerts-') ? 'alerts' : (tabKey === 'war3d' ? 'streams' : tabKey));
+    const animContainer = tabKey === 'platform-home'
+      ? '#platformHomeContainer'
+      : `#tab-${animPanel}`;
+    const animSel = tabKey === 'platform-home'
+      ? '#platformHomeContainer .plat-menu-card'
+      : `#tab-${animPanel} .card`;
+    animateEntrance(animSel, animContainer);
   }
 
   function renderHubMetrics() {
     const st = deps.getState?.() || {};
     const accounts = Array.isArray(st.accounts) ? st.accounts : [];
     const streams = Array.isArray(st.streams) ? st.streams : [];
+    const monitors = Array.isArray(st.monitors) ? st.monitors : [];
     const activeStreams = streams.filter((s) => ['checking', 'starting', 'running', 'reconnecting'].includes(s.status));
+    const activeMonitors = monitors.filter((m) => m && m.enabled !== false && m.status !== 'paused');
 
     const ttAccs = accounts.filter((a) => a.platform === 'tiktok');
     const ytAccs = accounts.filter((a) => a.platform === 'youtube');
@@ -1084,6 +1142,150 @@
     if (el('hubFbFollowers')) el('hubFbFollowers').textContent = fmtCompact(fbFollowers);
     if (el('hubFbReels')) el('hubFbReels').textContent = `${fbPublished} pub. · ${fbActiveAp} auto`;
 
+    // Command Center Overview real-time telemetry
+    const backendReady = Boolean(document.documentElement.dataset.backend);
+    const sessionBadge = el('cmdSessionBadge');
+    if (sessionBadge) {
+      sessionBadge.textContent = backendReady ? 'Sesión activa' : 'En espera';
+      sessionBadge.className = `hub-status-pill ${backendReady ? 'is-ok' : ''}`;
+    }
+    const lastSyncEl = el('cmdLastSync');
+    if (lastSyncEl && backendReady) {
+      try {
+        lastSyncEl.textContent = `Actualizado ${new Date().toLocaleTimeString('es-DO', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}`;
+      } catch {
+        lastSyncEl.textContent = 'Actualizado';
+      }
+    }
+
+    const liveBadge = el('cmdLiveBadge');
+    if (liveBadge) {
+      liveBadge.textContent = activeStreams.length > 0 ? `${activeStreams.length} al aire` : 'En espera';
+      liveBadge.className = `cmd-kpi-badge ${activeStreams.length > 0 ? 'is-live' : ''}`;
+    }
+    if (el('cmdKpiLiveSub')) {
+      el('cmdKpiLiveSub').textContent = `${activeStreams.length} directo(s) · ${activeMonitors.length} monitor(es) 24/7`;
+    }
+
+    const pipeBadge = el('cmdPipelinesBadge');
+    if (pipeBadge) {
+      const producing = Boolean(ks.isProducing);
+      pipeBadge.textContent = producing ? 'Produciendo' : `${totalAutomators} activas`;
+      pipeBadge.className = `cmd-kpi-badge ${producing || totalAutomators > 0 ? 'is-ok' : ''}`;
+    }
+
+    // Warmup & cooldown telemetry
+    const wuAccs = Array.isArray(hubState.warmup?.accounts) ? hubState.warmup.accounts : [];
+    const wuCooldowns = wuAccs.filter((a) => Boolean(a.inCooldown));
+    const wuReady = wuAccs.filter((a) => a.enabled !== false && !a.inCooldown);
+    if (el('cmdKpiWarmup')) {
+      el('cmdKpiWarmup').textContent = wuAccs.length ? `${wuReady.length} / ${wuAccs.length}` : '0 / 0';
+    }
+    if (el('cmdKpiWarmupSub')) {
+      el('cmdKpiWarmupSub').textContent = wuAccs.length
+        ? `${wuReady.length} listas · ${wuCooldowns.length} en cooldown`
+        : 'Sin cuentas Warmup configuradas';
+    }
+    const wuBadge = el('cmdWarmupBadge');
+    if (wuBadge) {
+      if (!wuAccs.length) {
+        wuBadge.textContent = 'Sin cuentas';
+        wuBadge.className = 'cmd-kpi-badge';
+      } else if (wuCooldowns.length > 0) {
+        wuBadge.textContent = `${wuCooldowns.length} cooldown`;
+        wuBadge.className = 'cmd-kpi-badge is-warn';
+      } else {
+        wuBadge.textContent = hubState.warmup?.activeSession ? 'En sesión' : 'Saludable';
+        wuBadge.className = 'cmd-kpi-badge is-ok';
+      }
+    }
+
+    // VPN badge inside Command Center
+    const vpnBadge = el('cmdVpnBadge');
+    if (vpnBadge) {
+      const vpn = hubState.vpn;
+      if (!vpn) {
+        vpnBadge.textContent = 'VPN: …';
+        vpnBadge.className = 'cmd-kpi-badge';
+      } else if (vpn.connected || vpn.active) {
+        const label = vpn.country || vpn.exitIp || 'Conectada';
+        vpnBadge.textContent = `VPN: ${label}`;
+        vpnBadge.className = 'cmd-kpi-badge is-ok';
+      } else {
+        vpnBadge.textContent = 'VPN: Directa';
+        vpnBadge.className = 'cmd-kpi-badge is-warn';
+      }
+    }
+
+    // Live Feed & Queues list
+    const liveFeed = el('cmdLiveFeedList');
+    if (liveFeed) {
+      const rows = [];
+      for (const s of activeStreams.slice(0, 4)) {
+        const acc = accById.get(s.config?.accountId);
+        const plat = s.platform || acc?.platform || s.account?.platform || 'tiktok';
+        const name = acc?.name || acc?.handle || s.config?.title || s.id || 'Directo';
+        const statusLabel = s.status === 'running' ? 'En vivo' : (s.status || 'Iniciando');
+        rows.push(`
+          <div class="cmd-ops-row">
+            <div class="cmd-ops-row-main">
+              <strong>${esc(name)}</strong>
+              <span>${esc(plat.toUpperCase())} · Modo ${esc(s.config?.mode || 'estándar')}</span>
+            </div>
+            <span class="hub-status-pill ${s.status === 'running' ? 'is-live' : 'is-warn'}">${esc(statusLabel)}</span>
+          </div>
+        `);
+      }
+      if (!rows.length) {
+        rows.push(`
+          <div class="cmd-ops-row">
+            <div class="cmd-ops-row-main">
+              <strong>Sin directos activos ahora</strong>
+              <span>${esc(accounts.length)} cuenta(s) configuradas · ${esc(activeMonitors.length)} monitor(es) 24/7 · ${esc(growthTargets.length)} campaña(s) Growth</span>
+            </div>
+            <button type="button" class="cmd-chip-btn" data-open-platform="tiktok" data-open-tab="streams">Iniciar</button>
+          </div>
+        `);
+      }
+      liveFeed.innerHTML = rows.join('');
+    }
+
+    // Warmup & Services summary list
+    const wuList = el('cmdWarmupSummaryList');
+    if (wuList) {
+      const rows = [];
+      for (const acc of wuAccs.slice(0, 4)) {
+        const handle = acc.handle ? `@${acc.handle}` : (acc.accountId || 'Cuenta');
+        const route = acc.lastRunMetrics?.effectiveRoute || (acc.useVpn ? 'p9x-vpn' : 'direct');
+        const detail = acc.inCooldown
+          ? (acc.lastError || acc.cooldownReason || 'En cooldown activo')
+          : `Ruta: ${route} · Sesiones hoy: ${Number(acc.sessionsToday || 0)}/${Number(acc.sessionsPerDay || 0)}`;
+        const badgeText = acc.inCooldown ? (acc.cooldownReason || 'Cooldown') : 'Lista';
+        const badgeCls = acc.inCooldown ? 'is-warn' : 'is-ok';
+        rows.push(`
+          <div class="cmd-ops-row">
+            <div class="cmd-ops-row-main">
+              <strong>${esc(handle)}</strong>
+              <span>${esc(detail)}</span>
+            </div>
+            <span class="hub-status-pill ${badgeCls}">${esc(badgeText)}</span>
+          </div>
+        `);
+      }
+      if (!rows.length) {
+        rows.push(`
+          <div class="cmd-ops-row">
+            <div class="cmd-ops-row-main">
+              <strong>Sin cuentas Warmup registradas</strong>
+              <span>${esc(accounts.length)} cuenta(s) totales en el panel</span>
+            </div>
+            <button type="button" class="cmd-chip-btn" data-open-platform="system" data-open-tab="warmup">Configurar</button>
+          </div>
+        `);
+      }
+      wuList.innerHTML = rows.join('');
+    }
+
     if (hubState.view === 'platform' && hubState.tab === 'platform-home') {
       renderPlatformHome(hubState.platform);
     }
@@ -1128,6 +1330,14 @@
       return;
     }
 
+    const isLight = document.documentElement.dataset.theme === 'light';
+    const legendColor = isLight ? '#334155' : '#cbd5e1';
+    const tickColor = isLight ? '#475569' : '#94a3b8';
+    const gridColor = isLight ? 'rgba(15, 23, 42, 0.08)' : 'rgba(148, 163, 184, 0.1)';
+    const tooltipBg = isLight ? '#ffffff' : '#0f172a';
+    const tooltipTitle = isLight ? '#0f172a' : '#f8fafc';
+    const tooltipBody = isLight ? '#334155' : '#cbd5e1';
+
     overviewChart = new window.Chart(canvas.getContext('2d'), {
       type: 'bar',
       data: chartData,
@@ -1138,29 +1348,29 @@
           legend: {
             position: 'bottom',
             labels: {
-              color: '#cbd5e1',
+              color: legendColor,
               font: { family: '"IBM Plex Sans", sans-serif', size: 12 },
               boxWidth: 12,
               padding: 14
             }
           },
           tooltip: {
-            backgroundColor: '#0f172a',
+            backgroundColor: tooltipBg,
             borderColor: 'rgba(148,163,184,0.3)',
             borderWidth: 1,
-            titleColor: '#f8fafc',
-            bodyColor: '#cbd5e1'
+            titleColor: tooltipTitle,
+            bodyColor: tooltipBody
           }
         },
         scales: {
           x: {
-            ticks: { color: '#cbd5e1', font: { size: 12 } },
+            ticks: { color: legendColor, font: { size: 12 } },
             grid: { display: false }
           },
           y: {
             beginAtZero: true,
-            ticks: { color: '#94a3b8', precision: 0 },
-            grid: { color: 'rgba(148, 163, 184, 0.1)' }
+            ticks: { color: tickColor, precision: 0 },
+            grid: { color: gridColor }
           }
         }
       }
@@ -1213,6 +1423,14 @@
     });
     initSubtabBars();
 
+    document.addEventListener('toggle', (e) => {
+      const det = e.target;
+      if (det?.tagName === 'DETAILS' && det.open && (det.classList.contains('adv-drawer') || det.classList.contains('hub-extra-drawer'))) {
+        const body = det.querySelector('.adv-drawer-body, .hub-drawer-body');
+        if (body) window.Projecto9xMotion?.animateDrawer?.(body);
+      }
+    }, true);
+
     document.addEventListener('click', (e) => {
       const backBtn = e.target.closest('[data-hub-home]');
       if (backBtn) {
@@ -1255,6 +1473,8 @@
   window.Projecto9xHub = {
     init(injectedDeps) {
       deps = { ...deps, ...(injectedDeps || {}) };
+      initThemeToggle();
+      window.Projecto9xMotion?.bindInteractiveFeedback?.();
       if (!bound) {
         bindHubEvents();
         bound = true;
@@ -1267,6 +1487,7 @@
       }
       hydrateIcons();
     },
+    setTheme: applyTheme,
     openHome,
     openPlatform,
     syncTabFromOutside,
@@ -1291,4 +1512,8 @@
       hydrateIcons();
     }
   };
+
+  // Inicializar tema y feedback táctil de inmediato (incluso antes del desbloqueo por PIN)
+  initThemeToggle();
+  window.Projecto9xMotion?.bindInteractiveFeedback?.();
 })();
