@@ -8,7 +8,7 @@
 //! - Strict CLI-callable args matching `p9x-vpnd` (`POST /warmup`) contract.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -21,9 +21,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::info;
 
-use crate::cdp::{CdpBrowserOptions, CdpTab, StealthBrowser};
+use crate::cdp::{CdpBrowserOptions, CdpCookieParam, CdpTab, StealthBrowser};
 use crate::tiktok_uploader::{
-    is_captcha_text, load_tiktok_cookies,
+    browser_tz_locale_for_cookies, is_captcha_text, load_tiktok_cookies,
 };
 
 pub const FORYOU_URL: &str = "https://www.tiktok.com/foryou";
@@ -738,6 +738,10 @@ pub struct WarmupResult {
     pub avg_watch_sec: f64,
     pub phases_completed: Vec<String>,
     pub captcha_hit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captcha_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_screenshot: Option<String>,
     pub auth_expired: bool,
     pub warnings: Vec<String>,
     pub actions_log: Vec<String>,
@@ -791,6 +795,8 @@ struct WarmupState {
     searches_done: usize,
     profiles_visited: usize,
     captcha_hit: bool,
+    captcha_reason: Option<String>,
+    diagnostic_screenshot: Option<String>,
     auth_expired: bool,
     watch_durations: Vec<f64>,
     phases_completed: Vec<String>,
@@ -819,6 +825,8 @@ impl WarmupState {
             searches_done: 0,
             profiles_visited: 0,
             captcha_hit: false,
+            captcha_reason: None,
+            diagnostic_screenshot: None,
             auth_expired: false,
             watch_durations: Vec::new(),
             phases_completed: Vec::new(),
@@ -867,6 +875,8 @@ impl WarmupState {
             avg_watch_sec,
             phases_completed: self.phases_completed,
             captcha_hit: self.captcha_hit,
+            captcha_reason: self.captcha_reason,
+            diagnostic_screenshot: self.diagnostic_screenshot,
             auth_expired: self.auth_expired,
             warnings: self.warnings,
             actions_log: self.actions_log,
@@ -875,33 +885,177 @@ impl WarmupState {
     }
 }
 
-async fn detect_captcha(tab: &CdpTab) -> bool {
-    let found = tab
-        .evaluate_bool(
+const MAX_DIAG_SCREENSHOTS: usize = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CaptchaDetection {
+    reason: String,
+    screenshot_path: Option<PathBuf>,
+}
+
+fn default_diag_dir() -> PathBuf {
+    std::env::temp_dir().join("p9x-warmup-diag")
+}
+
+fn rotate_diag_screenshots(dir: &Path, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut pngs: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("png") {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            Some((mtime, p))
+        })
+        .collect();
+    if pngs.len() < max_files {
+        return;
+    }
+    pngs.sort_by_key(|(mtime, _)| *mtime);
+    let remove_count = pngs.len().saturating_sub(max_files.saturating_sub(1));
+    for (_, path) in pngs.into_iter().take(remove_count) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+async fn save_captcha_screenshot(
+    tab: &CdpTab,
+    diag_dir: &Path,
+    run_id: &str,
+    stage: &str,
+) -> Option<PathBuf> {
+    if std::fs::create_dir_all(diag_dir).is_err() {
+        return None;
+    }
+    rotate_diag_screenshots(diag_dir, MAX_DIAG_SCREENSHOTS);
+    let run_prefix: String = run_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(12)
+        .collect();
+    let stage_clean: String = stage
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+        .take(24)
+        .collect();
+    let ts = chrono::Utc::now().timestamp_millis();
+    let filename = format!("captcha-{run_prefix}-{stage_clean}-{ts}.png");
+    let path = diag_dir.join(filename);
+    tab.save_screenshot(&path, false).await.ok()
+}
+
+async fn detect_captcha_with_diag(
+    tab: &CdpTab,
+    diag_dir: Option<&Path>,
+    run_id: &str,
+    stage: &str,
+) -> Option<CaptchaDetection> {
+    let probe = tab
+        .evaluate(
             r#"(() => {
-                const sels = [
+                const isVis = (el) => {
+                    if (!el) return false;
+                    const st = getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) <= 0.05) {
+                        return false;
+                    }
+                    const r = el.getBoundingClientRect();
+                    return r.width >= 4 && r.height >= 4;
+                };
+                const directSels = [
                     'iframe[src*="captcha"]',
+                    'iframe[src*="verify"]',
                     '[id*="captcha-verify"]',
                     '.captcha_verify_container',
                     '.secsdk-captcha-wrapper',
                     '[data-e2e="captcha-verify-container"]',
                     '#tiktok-verify-ele'
                 ];
-                for (const s of sels) {
-                    const el = document.querySelector(s);
-                    if (el && el.offsetParent !== null) return true;
+                for (const s of directSels) {
+                    const els = document.querySelectorAll(s);
+                    for (const el of els) {
+                        if (isVis(el)) {
+                            return { directSelector: s, modals: [], fullscreenText: '' };
+                        }
+                    }
                 }
-                return false;
+                const modalSels = [
+                    '[role="dialog"]',
+                    '[aria-modal="true"]',
+                    '[id*="captcha"]',
+                    '[class*="captcha"]',
+                    '[class*="verify"]',
+                    '[class*="Modal"]',
+                    '[class*="modal"]',
+                    '[class*="overlay"]',
+                    '[class*="Overlay"]'
+                ];
+                const seen = new Set();
+                const modals = [];
+                for (const s of modalSels) {
+                    for (const el of document.querySelectorAll(s)) {
+                        if (seen.has(el) || !isVis(el)) continue;
+                        seen.add(el);
+                        const text = (el.innerText || '').trim().slice(0, 800);
+                        if (text) modals.push({ selector: s, text });
+                    }
+                }
+                let fullscreenText = '';
+                if (document.querySelectorAll('video').length === 0 && document.body) {
+                    const bodyText = (document.body.innerText || '').trim();
+                    if (bodyText.length > 0 && bodyText.length <= 400) {
+                        fullscreenText = bodyText;
+                    }
+                }
+                return { directSelector: null, modals, fullscreenText };
             })()"#,
         )
-        .await;
-    if found {
-        return true;
+        .await
+        .ok()?;
+
+    let reason = if let Some(sel) = probe
+        .get("directSelector")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        Some(format!("selector:{sel}"))
+    } else if let Some(modals) = probe.get("modals").and_then(Value::as_array) {
+        modals.iter().find_map(|m| {
+            let text = m.get("text").and_then(Value::as_str)?;
+            if is_captcha_text(text) {
+                let sel = m.get("selector").and_then(Value::as_str).unwrap_or("modal");
+                let snippet: String = text.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect();
+                Some(format!("modal:{sel}:{snippet}"))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
     }
-    let body = tab
-        .evaluate_string("document.body ? document.body.innerText.slice(0, 2500) : ''")
-        .await;
-    !body.is_empty() && is_captcha_text(&body)
+    .or_else(|| {
+        let fs = probe.get("fullscreenText").and_then(Value::as_str).unwrap_or_default();
+        if !fs.is_empty() && is_captcha_text(fs) {
+            let snippet: String = fs.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(64).collect();
+            Some(format!("fullscreen:{snippet}"))
+        } else {
+            None
+        }
+    })?;
+
+    let dir = diag_dir.map(Path::to_path_buf).unwrap_or_else(default_diag_dir);
+    let screenshot_path = save_captcha_screenshot(tab, &dir, run_id, stage).await;
+    Some(CaptchaDetection {
+        reason,
+        screenshot_path,
+    })
 }
 
 async fn is_login_wall(tab: &CdpTab) -> bool {
@@ -993,10 +1147,10 @@ async fn dismiss_benign_overlays(tab: &CdpTab) {
     }
 }
 
-async fn ensure_video_playing(tab: &CdpTab, mouse: &mut MouseTracker) {
+async fn ensure_video_playing(tab: &CdpTab, mouse: &mut MouseTracker) -> bool {
     let state = tab
         .evaluate(
-            r#"(() => {
+            r#"(async () => {
                 const vh = window.innerHeight || 900;
                 const center = vh / 2;
                 const vids = Array.from(document.querySelectorAll('video'));
@@ -1004,18 +1158,28 @@ async fn ensure_video_playing(tab: &CdpTab, mouse: &mut MouseTracker) {
                 let bestDist = Infinity;
                 for (const v of vids) {
                     const r = v.getBoundingClientRect();
-                    if (r.height < 120 || r.width < 120) continue;
+                    if (r.height < 120 || r.width < 120 || r.bottom <= 0 || r.top >= vh) continue;
                     const d = Math.abs((r.top + r.bottom) / 2 - center);
                     if (d < bestDist) { bestDist = d; best = { v, r }; }
                 }
-                if (!best) return { found: false };
+                if (!best) return { found: false, playing: false, needsClick: false };
                 const v = best.v;
-                if (v.paused) {
-                    try { const p = v.play(); if (p && typeof p.catch === 'function') p.catch(() => {}); } catch (_) {}
+                if (!v.paused && !v.ended && v.readyState >= 2) {
+                    return { found: true, playing: true, needsClick: false };
                 }
+                if (v.paused) {
+                    try {
+                        await v.play();
+                    } catch (_) {
+                        // Autoplay policy rejection handled below via fallback click.
+                    }
+                    await new Promise((res) => setTimeout(res, 120));
+                }
+                const playing = !v.paused && !v.ended && v.readyState >= 2;
                 return {
                     found: true,
-                    paused: Boolean(v.paused),
+                    playing,
+                    needsClick: Boolean(v.paused),
                     x: best.r.left + best.r.width / 2,
                     y: best.r.top + best.r.height / 2
                 };
@@ -1024,8 +1188,12 @@ async fn ensure_video_playing(tab: &CdpTab, mouse: &mut MouseTracker) {
         .await
         .unwrap_or(Value::Null);
 
+    if state.get("playing").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+
     if state.get("found").and_then(Value::as_bool) == Some(true)
-        && state.get("paused").and_then(Value::as_bool) == Some(true)
+        && state.get("needsClick").and_then(Value::as_bool) == Some(true)
         && let (Some(x), Some(y)) = (
             state.get("x").and_then(Value::as_f64),
             state.get("y").and_then(Value::as_f64),
@@ -1033,7 +1201,19 @@ async fn ensure_video_playing(tab: &CdpTab, mouse: &mut MouseTracker) {
     {
         mouse.click_at(tab, x, y).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
+        return tab
+            .evaluate_bool(
+                r#"(() => {
+                    const vh = window.innerHeight || 900;
+                    return [...document.querySelectorAll('video')].some(v => {
+                        const r = v.getBoundingClientRect();
+                        return !v.paused && !v.ended && v.readyState >= 2 && r.height >= 120 && r.bottom > 0 && r.top < vh;
+                    });
+                })()"#,
+            )
+            .await;
     }
+    false
 }
 
 async fn advance_next_video(tab: &CdpTab, mouse: &mut MouseTracker) -> &'static str {
@@ -1561,24 +1741,40 @@ async fn submit_search_query(tab: &CdpTab, mouse: &mut MouseTracker, query: &str
     "search_url"
 }
 
+async fn active_video_current_time(tab: &CdpTab) -> Option<f64> {
+    tab.evaluate(
+        r#"(() => {
+            const vh = window.innerHeight || 900;
+            const center = vh / 2;
+            let best = null;
+            let bestDist = Infinity;
+            for (const v of document.querySelectorAll('video')) {
+                const r = v.getBoundingClientRect();
+                if (r.height < 120 || r.width < 120 || r.bottom <= 0 || r.top >= vh) continue;
+                if (v.readyState < 2) continue;
+                const d = Math.abs((r.top + r.bottom) / 2 - center);
+                if (d < bestDist) { bestDist = d; best = v; }
+            }
+            return best ? best.currentTime : null;
+        })()"#,
+    )
+    .await
+    .ok()
+    .and_then(|v| v.as_f64())
+}
+
 async fn sleep_watching(
     tab: &CdpTab,
     mouse: &mut MouseTracker,
     dwell_sec: f64,
     deadline: Instant,
 ) -> f64 {
-    let before = tab.evaluate(r#"(() => {
-        const video = [...document.querySelectorAll('video')].find(v => {
-            const r = v.getBoundingClientRect();
-            return !v.paused && !v.ended && v.readyState >= 2 && r.bottom > 0 && r.top < innerHeight;
-        });
-        window.__p9xWarmupVideo = video;
-        return video?.currentTime ?? null;
-    })()"#).await.ok().and_then(|v| v.as_f64());
+    let _ = ensure_video_playing(tab, mouse).await;
+    let mut before = active_video_current_time(tab).await;
+    let mut checked_play = before.is_some();
     let actual_start = Instant::now();
     let target_end = (actual_start + Duration::from_secs_f64(dwell_sec.max(1.0))).min(deadline);
     let mut did_jitter = false;
-    let mut checked_play = false;
 
     loop {
         let now = Instant::now();
@@ -1590,20 +1786,19 @@ async fn sleep_watching(
         tokio::time::sleep(rem.min(Duration::from_secs_f64(chunk_s))).await;
 
         let elapsed = actual_start.elapsed().as_secs_f64();
-        if !checked_play && elapsed >= 2.0 {
-            ensure_video_playing(tab, mouse).await;
+        if (!checked_play || before.is_none()) && elapsed >= 1.5 {
+            let _ = ensure_video_playing(tab, mouse).await;
             checked_play = true;
+            if before.is_none() {
+                before = active_video_current_time(tab).await;
+            }
         }
         if !did_jitter && elapsed >= 4.5 && rand::thread_rng().r#gen::<f64>() < 0.50 {
             mouse.jitter(tab).await;
             did_jitter = true;
         }
     }
-    let after = tab.evaluate(r#"(() => {
-        const video = window.__p9xWarmupVideo;
-        delete window.__p9xWarmupVideo;
-        return video?.isConnected ? video.currentTime : null;
-    })()"#).await.ok().and_then(|v| v.as_f64());
+    let after = active_video_current_time(tab).await;
     match (before, after) {
         (Some(before), Some(after)) if after > before => (after - before).min(actual_start.elapsed().as_secs_f64()),
         _ => 0.0,
@@ -1615,6 +1810,15 @@ async fn guard_abort(
     state: &mut WarmupState,
     stage: &str,
 ) -> Option<(&'static str, String)> {
+    guard_abort_with_diag(tab, state, stage, None).await
+}
+
+async fn guard_abort_with_diag(
+    tab: &CdpTab,
+    state: &mut WarmupState,
+    stage: &str,
+    diag_dir: Option<&Path>,
+) -> Option<(&'static str, String)> {
     let page = match tab.evaluate("location.protocol").await {
         Ok(page) => page,
         Err(_) => return Some(("browser_error", "Se perdió la conexión con Chromium.".into())),
@@ -1622,12 +1826,21 @@ async fn guard_abort(
     if page == "chrome-error:" {
         return Some(("network_error", "Chromium informó un error de red.".into()));
     }
-    if detect_captcha(tab).await {
+    if let Some(det) = detect_captcha_with_diag(tab, diag_dir, &state.run_id, stage).await {
         state.captcha_hit = true;
-        state.actions_log.push(format!("captcha_detected:{stage}"));
+        state.captcha_reason = Some(det.reason.clone());
+        state.actions_log.push(format!("captcha_detected:{stage}:{}", det.reason));
+        if let Some(ref shot) = det.screenshot_path {
+            let shot_str = shot.display().to_string();
+            state.diagnostic_screenshot = Some(shot_str.clone());
+            state.actions_log.push(format!("captcha_screenshot:{shot_str}"));
+        }
         return Some((
             "captcha_required",
-            format!("CAPTCHA detectado en {stage}. Abortando limpiamente sin evadir."),
+            format!(
+                "CAPTCHA detectado en {stage} ({}). Abortando limpiamente sin evadir.",
+                det.reason
+            ),
         ));
     }
     if is_login_wall(tab).await {
@@ -1687,6 +1900,39 @@ async fn verify_egress(require_vpn: bool) -> Option<()> {
     Some(())
 }
 
+fn format_browser_launch_error(err: &p9x_core::P9xError) -> (&'static str, String) {
+    let raw = err.to_string();
+    let detail: String = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(280)
+        .collect();
+    match err {
+        p9x_core::P9xError::Conflict(_) => (
+            "profile_locked",
+            format!("Perfil de Warmup en uso/bloqueado: {detail}"),
+        ),
+        _ => (
+            "browser_error",
+            format!("Chromium no pudo abrir el perfil de Warmup: {detail}"),
+        ),
+    }
+}
+
+pub(crate) fn warmup_browser_options(cookies: Vec<CdpCookieParam>) -> CdpBrowserOptions {
+    let (tz, locale) = browser_tz_locale_for_cookies(&cookies);
+    CdpBrowserOptions {
+        cookies,
+        timezone_id: Some(tz.to_string()),
+        locale: Some(locale.to_string()),
+        width: 1366,
+        height: 900,
+        ..Default::default()
+    }
+}
+
 async fn run_warmup_inner(cfg: WarmupConfig) -> WarmupResult {
     let mut state = WarmupState::new(cfg.handle.clone(), cfg.intensity);
     let prof = cfg.intensity.profile();
@@ -1724,20 +1970,17 @@ async fn run_warmup_inner(cfg: WarmupConfig) -> WarmupResult {
     let hard_deadline = soft_deadline + Duration::from_secs(45);
     let mut mouse = MouseTracker::default();
 
-    let browser = match StealthBrowser::launch_persistent(CdpBrowserOptions {
-        cookies: loaded.cookies,
-        timezone_id: None,
-        locale: None,
-        width: 1366,
-        height: 900,
-        ..Default::default()
-    }, profile)
+    let browser = match StealthBrowser::launch_persistent(
+        warmup_browser_options(loaded.cookies),
+        profile,
+    )
     .await
     {
         Ok(b) => b,
-        Err(_) => {
-            state.actions_log.push("exception:BrowserLaunch".into());
-            return state.into_result(false, "browser_error", "Chromium no pudo abrir el perfil de Warmup.");
+        Err(err) => {
+            let (code, msg) = format_browser_launch_error(&err);
+            state.actions_log.push(format!("exception:BrowserLaunch:{code}"));
+            return state.into_result(false, code, msg);
         }
     };
 
@@ -2448,12 +2691,207 @@ mod reliability_tests {
 
     #[tokio::test]
     async fn synthetic_challenge_sets_account_block_without_interaction() {
+        let diag_dir = std::env::temp_dir().join(format!("p9x-diag-test-{}", uuid::Uuid::new_v4()));
         let browser = StealthBrowser::launch(CdpBrowserOptions::default()).await.unwrap();
         browser.tab().navigate("data:text/html,%3Cdiv%20class%3D%22captcha_verify_container%22%20style%3D%22width%3A400px%3Bheight%3A200px%22%3EVerify%3C%2Fdiv%3E").await.unwrap();
         let mut state = WarmupState::new("fixture".into(), WarmupIntensity::Light);
-        assert_eq!(guard_abort(browser.tab(), &mut state, "fixture").await.unwrap().0, "captcha_required");
+        let aborted = guard_abort_with_diag(browser.tab(), &mut state, "fixture", Some(&diag_dir))
+            .await
+            .unwrap();
+        assert_eq!(aborted.0, "captcha_required");
+        assert!(aborted.1.contains("selector:.captcha_verify_container"), "msg={}", aborted.1);
         assert!(state.captcha_hit);
+        assert_eq!(state.captcha_reason.as_deref(), Some("selector:.captcha_verify_container"));
+        assert!(state.diagnostic_screenshot.as_deref().is_some_and(|p| Path::new(p).is_file()));
         assert_eq!(state.interactions.attempted, 0);
         browser.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&diag_dir);
+    }
+
+    #[tokio::test]
+    async fn detect_captcha_ignores_feed_captions_and_hidden_modals_but_captures_visible_modal() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let diag_dir = std::env::temp_dir().join(format!("p9x-diag-modal-{}", uuid::Uuid::new_v4()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let html = r#"<!doctype html><html><body>
+            <video width="320" height="480"></video>
+            <article data-e2e="recommend-list-item-container">
+                <p>Caption del feed: drag the slider to fit the puzzle and verify to continue!</p>
+            </article>
+            <div id="hidden-modal" role="dialog" style="display:none;width:400px;height:200px">
+                Verify to continue
+            </div>
+            <div id="real-modal" role="dialog" style="display:none;width:400px;height:200px">
+                Drag the slider to fit the puzzle
+            </div>
+        </body></html>"#;
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body = html.to_string();
+                tokio::spawn(async move {
+                    let mut buf = [0; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let browser = StealthBrowser::launch(CdpBrowserOptions::default()).await.unwrap();
+        browser.tab().navigate(&url).await.unwrap();
+
+        // Feed caption + hidden modal must NOT trigger captcha.
+        let none_det = detect_captcha_with_diag(browser.tab(), Some(&diag_dir), "run123", "fyp").await;
+        assert!(none_det.is_none(), "unexpected false positive: {none_det:?}");
+        assert!(!diag_dir.exists());
+
+        // Revealing a real visible challenge modal MUST trigger with reason + PNG screenshot.
+        browser
+            .tab()
+            .evaluate("document.getElementById('real-modal').style.display = 'block'")
+            .await
+            .unwrap();
+        let det = detect_captcha_with_diag(browser.tab(), Some(&diag_dir), "run123", "fyp")
+            .await
+            .expect("expected visible modal captcha detection");
+        assert!(det.reason.starts_with("modal:[role=\"dialog\"]:"), "reason={}", det.reason);
+        let shot = det.screenshot_path.expect("expected screenshot path");
+        assert!(shot.is_file());
+        assert!(std::fs::metadata(&shot).unwrap().len() > 100);
+
+        browser.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+        let _ = std::fs::remove_dir_all(&diag_dir);
+    }
+
+    #[tokio::test]
+    async fn sleep_watching_advances_current_time_without_toggling_pause() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let html = r#"<!doctype html><html><body style="margin:0">
+            <canvas id="c" width="320" height="480" style="display:none"></canvas>
+            <video id="v" muted playsinline style="width:320px;height:480px;display:block;margin:60px auto;background:#000"></video>
+            <script>
+                window.__videoClicks = 0;
+                const c = document.getElementById('c');
+                const ctx = c.getContext('2d');
+                let frame = 0;
+                setInterval(() => {
+                    ctx.fillStyle = frame++ % 2 ? '#222' : '#444';
+                    ctx.fillRect(0, 0, 320, 480);
+                }, 60);
+                const v = document.getElementById('v');
+                v.srcObject = c.captureStream(15);
+                v.addEventListener('click', () => {
+                    window.__videoClicks += 1;
+                    if (v.paused) v.play().catch(() => {});
+                    else v.pause();
+                });
+            </script>
+        </body></html>"#;
+        let server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let body = html.to_string();
+                tokio::spawn(async move {
+                    let mut buf = [0; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let browser = StealthBrowser::launch(CdpBrowserOptions::default()).await.unwrap();
+        browser.tab().navigate(&url).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let mut mouse = MouseTracker::default();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let watched = sleep_watching(browser.tab(), &mut mouse, 1.4, deadline).await;
+        let clicks = browser.tab().evaluate("window.__videoClicks").await.unwrap();
+        let paused = browser.tab().evaluate_bool("document.getElementById('v').paused").await;
+
+        assert!(watched > 0.3, "expected positive watch delta, got {watched}");
+        assert_eq!(clicks, json!(0), "ensure_video_playing must not click when v.play() succeeds");
+        assert!(!paused, "video must remain playing");
+
+        browser.close().await.unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn launch_persistent_error_propagates_real_cause() {
+        let (c_code, c_msg) = format_browser_launch_error(&p9x_core::P9xError::Conflict("profile lock busy".into()));
+        assert_eq!(c_code, "profile_locked");
+        assert!(c_msg.contains("profile lock busy"), "c_msg={c_msg}");
+
+        let (b_code, b_msg) = format_browser_launch_error(&p9x_core::P9xError::ServiceUnavailable("Timed out waiting 18s for Chromium DevTools URL".into()));
+        assert_eq!(b_code, "browser_error");
+        assert!(b_msg.contains("Timed out waiting 18s"), "b_msg={b_msg}");
+
+        // Controlled real launch_persistent lock conflict
+        let root = std::env::temp_dir().join(format!("p9x-launch-err-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let prof = root.join("prof");
+        let first = StealthBrowser::launch_persistent(CdpBrowserOptions::default(), prof.clone())
+            .await
+            .expect("first launch");
+        let err = StealthBrowser::launch_persistent(CdpBrowserOptions::default(), prof)
+            .await
+            .err()
+            .expect("second launch must fail with lock conflict");
+        let (code, msg) = format_browser_launch_error(&err);
+        assert_eq!(code, "profile_locked");
+        assert!(!msg.is_empty());
+        first.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn warmup_browser_options_derives_tz_and_locale_from_cookies() {
+        let make_cookie = |code: &str| {
+            vec![CdpCookieParam {
+                name: "store-country-code".to_string(),
+                value: code.to_string(),
+                domain: ".tiktok.com".to_string(),
+                path: "/".to_string(),
+                secure: true,
+                http_only: false,
+                same_site: Some("Lax".to_string()),
+                expires: None,
+            }]
+        };
+        if std::env::var("P9X_DIRECT_MODE").ok().as_deref() == Some("1") {
+            let opts = warmup_browser_options(make_cookie("us"));
+            assert_eq!(opts.timezone_id.as_deref(), Some("America/Santo_Domingo"));
+            assert_eq!(opts.locale.as_deref(), Some("es-DO"));
+            return;
+        }
+        for (code, exp_tz, exp_loc) in [
+            ("us", "America/Los_Angeles", "en-US"),
+            ("gb", "Europe/London", "en-GB"),
+            ("es", "Europe/Madrid", "es-ES"),
+            ("mx", "America/Mexico_City", "es-MX"),
+            ("do", "America/Santo_Domingo", "es-DO"),
+        ] {
+            let opts = warmup_browser_options(make_cookie(code));
+            assert_eq!(opts.timezone_id.as_deref(), Some(exp_tz));
+            assert_eq!(opts.locale.as_deref(), Some(exp_loc));
+        }
+        let fallback = warmup_browser_options(Vec::new());
+        assert_eq!(fallback.timezone_id.as_deref(), Some("America/Los_Angeles"));
+        assert_eq!(fallback.locale.as_deref(), Some("en-US"));
     }
 }

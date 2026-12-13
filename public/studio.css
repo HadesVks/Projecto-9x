@@ -215,3 +215,4 @@ html, body { background: var(--studio-canvas); color: var(--studio-text); }
 }
 .wu-run-summary dt { font-size: .75rem; color: var(--studio-muted); }
 .wu-run-summary dd { margin: .2rem 0 0; color: var(--studio-text); }
+.wu-metric-code { font-family: var(--font-mono, monospace); overflow-wrap: anywhere; }

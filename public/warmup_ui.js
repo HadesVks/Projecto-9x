@@ -68,6 +68,30 @@
     return reason || 'Cooldown';
   }
 
+  function fmtRemaining(iso, nowMs = Date.now()) {
+    if (!iso) return '';
+    const untilMs = Date.parse(iso);
+    if (!Number.isFinite(untilMs) || untilMs <= nowMs) return '';
+    const diffMin = Math.ceil((untilMs - nowMs) / 60000);
+    if (diffMin < 60) return `${diffMin}m`;
+    const hours = Math.floor(diffMin / 60);
+    const mins = diffMin % 60;
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+
+  function isCooldownActive(acc, nowMs = Date.now()) {
+    const untilMs = acc?.cooldownUntil ? Date.parse(acc.cooldownUntil) : Number.NaN;
+    if (Number.isFinite(untilMs)) {
+      return untilMs > nowMs;
+    }
+    return Boolean(acc?.inCooldown);
+  }
+
+  function isCaptchaCooldownActive(acc, nowMs = Date.now()) {
+    if (acc?.cooldownReason !== 'captcha_required') return false;
+    return isCooldownActive(acc, nowMs);
+  }
+
   function updateSidebarBadge() {
     const badge = el('warmupCount');
     if (!badge) return;
@@ -163,11 +187,15 @@
     }
 
     const busyGlobal = Boolean(snapshot?.activeSession || runningAccountId);
+    const nowMs = Date.now();
 
     grid.innerHTML = accs.map((acc) => {
       const status = getAccountStatusInfo(acc);
       const isRunning = status.cls === 'wu-status-running';
       const hasCooldown = Boolean(acc.inCooldown || acc.cooldownUntil);
+      const cooldownActive = hasCooldown && isCooldownActive(acc, nowMs);
+      const captchaLockActive = isCaptchaCooldownActive(acc, nowMs);
+      const remainingTxt = captchaLockActive ? fmtRemaining(acc.cooldownUntil, nowMs) : '';
       const vpnCls = acc.useVpn ? 'wu-vpn-on' : 'wu-vpn-off';
       const vpnTxt = acc.useVpn ? 'VPN' : 'Directo';
       const followersTxt = Number.isFinite(Number(acc.followersCount))
@@ -180,17 +208,28 @@
         ? `${fmtTimeShort(acc.lastRunAt)}${acc.lastDurationSec ? ` (${acc.lastDurationSec}s)` : ''}`
         : 'Sin sesiones aún';
       const cooldownInfo = hasCooldown
-        ? `<div class="wu-cooldown-alert">⚠ ${esc(reasonLabel(acc.cooldownReason))} · hasta ${esc(fmtTimeShort(acc.cooldownUntil))}</div>`
+        ? `<div class="wu-cooldown-alert">⚠ ${esc(reasonLabel(acc.cooldownReason))} · ${cooldownActive ? `hasta ${esc(fmtTimeShort(acc.cooldownUntil))}` : `vencido (${esc(fmtTimeShort(acc.cooldownUntil))})`}</div>`
         : '';
-      const errInfo = !hasCooldown && acc.lastError
-        ? `<div class="wu-error-line" title="${esc(acc.lastError)}">Último aviso: ${esc(acc.lastError)}</div>`
+      const lastErrorText = typeof acc.lastError === 'string' ? acc.lastError.trim() : '';
+      const errInfo = lastErrorText
+        ? `<div class="wu-error-line" role="status" title="${esc(lastErrorText)}"><span class="wu-error-label">Último error:</span> ${esc(lastErrorText)}</div>`
         : '';
 
       const metrics = acc.lastRunMetrics;
+      const metricCode = metrics && typeof metrics.code === 'string' ? metrics.code.trim() : '';
       const intensity = acc.intensity || 'light';
       const sessionsToday = Number(acc.sessionsToday) || 0;
       const sessionsPerDay = Number(acc.sessionsPerDay) || 2;
       const durationSec = Number(acc.durationSec) || 210;
+      const lockId = `wu-cd-lock-${String(acc.accountId || '').replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+      const lockMsg = remainingTxt
+        ? `Bloqueado por CAPTCHA · disponible en ${remainingTxt} (hasta ${fmtTimeShort(acc.cooldownUntil)})`
+        : 'Bloqueado por CAPTCHA hasta que venza el cooldown';
+      const resetCooldownControl = hasCooldown
+        ? (captchaLockActive
+          ? `<button type="button" class="btn btn-sm btn-danger-sm" data-wu-action="reset-cooldown" disabled aria-disabled="true" aria-describedby="${esc(lockId)}" title="${esc(lockMsg)}">↺ Quitar Cooldown</button><span class="wu-cooldown-lock-hint" id="${esc(lockId)}">${esc(lockMsg)}</span>`
+          : '<button type="button" class="btn btn-sm btn-danger-sm" data-wu-action="reset-cooldown">↺ Quitar Cooldown</button>')
+        : '';
 
       return `
         <article class="wu-account-card ${isRunning ? 'is-running' : ''} ${hasCooldown ? 'is-cooldown' : ''}" data-account-id="${esc(acc.accountId)}">
@@ -217,6 +256,7 @@
             <div><dt>Ruta verificada</dt><dd>${esc(metrics.effectiveRoute || 'Sin verificar')}</dd></div>
             <div><dt>Acciones</dt><dd>${esc(metrics.found)} encontradas · ${esc(metrics.attempted)} intentos · ${esc(metrics.confirmed)} confirmadas</dd></div>
             <div><dt>Duración</dt><dd>${esc(metrics.durationSec)} s</dd></div>
+            ${metricCode ? `<div><dt>Código</dt><dd class="wu-metric-code">${esc(metricCode)}</dd></div>` : ''}
           </dl>` : ''}
           ${cooldownInfo}
           ${errInfo}
@@ -266,7 +306,7 @@
             <button type="button" class="btn btn-sm btn-accent-sm" data-wu-action="save">Guardar</button>
             <button type="button" class="btn btn-sm btn-primary" data-wu-action="run" ${busyGlobal ? 'disabled' : ''}>${isRunning ? 'Ejecutando...' : '▶ Ejecutar ahora'}</button>
             <button type="button" class="btn btn-sm btn-neutral-sm" data-wu-action="dry-run" ${busyGlobal ? 'disabled' : ''}>🧪 Dry-Run</button>
-            ${hasCooldown ? '<button type="button" class="btn btn-sm btn-danger-sm" data-wu-action="reset-cooldown">↺ Quitar Cooldown</button>' : ''}
+            ${resetCooldownControl}
           </div>
         </article>
       `;
@@ -442,6 +482,7 @@
     }
 
     if (action === 'reset-cooldown') {
+      if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return;
       btn.disabled = true;
       try {
         const data = await deps.apiJson(`/api/warmup/reset-cooldown/${encodeURIComponent(accountId)}`, {

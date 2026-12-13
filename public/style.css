@@ -737,6 +737,14 @@ textarea::placeholder {
   background: rgba(239, 68, 68, 0.22);
 }
 
+.btn-danger-sm:disabled {
+  opacity: 0.62;
+  cursor: not-allowed;
+  background: rgba(239, 68, 68, 0.08);
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.25);
+}
+
 .btn-neutral-sm {
   background: var(--bg-elevated);
   color: var(--text-secondary);
@@ -5769,9 +5777,23 @@ a:focus-visible {
   border: 1px solid rgba(239, 68, 68, 0.25);
   border-radius: var(--radius-sm);
   padding: 5px 8px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.35;
+}
+
+.wu-error-label {
+  font-weight: 600;
+  color: #fecaca;
+}
+
+.wu-cooldown-lock-hint {
+  flex-basis: 100%;
+  font-size: 0.74rem;
+  color: #fcd34d;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
 }
 
 .wu-metrics-row {
