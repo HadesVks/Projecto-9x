@@ -335,11 +335,15 @@
     if (!deps.apiJson || loading) return;
     loading = true;
     const btn = el('warmupRefreshBtn');
+    const feedback = el('warmupStatusFeedback');
+    if (feedback) feedback.textContent = 'Consultando el estado de Warmup…';
     if (btn) btn.disabled = true;
     try {
       const data = await deps.apiJson('/api/warmup/status');
       applySnapshot(data);
+      if (feedback) feedback.textContent = '';
     } catch (err) {
+      if (feedback) feedback.textContent = `No se pudo actualizar el estado. ${err.message}`;
       if (!silent) {
         deps.notify?.(`Error cargando Warm-Up: ${err.message}`, true);
       }

@@ -442,7 +442,7 @@ async function apiJson(url, options = {}) {
     throw new Error(data?.error || 'Autenticación requerida');
   }
   if (res.status === 501) {
-    throw new Error(data?.error ? `Función pendiente de migración. ${data.error}` : 'Función pendiente de migración.');
+    throw new Error(data?.error || 'El servidor aún no admite esta operación.');
   }
   if (!res.ok || !data || data.ok === false || data.success === false) {
     const dependencyErrors = {
@@ -5995,10 +5995,6 @@ async function loadBootstrap() {
     for (const select of [dom.modeSelect, dom.monMode, document.getElementById('schedMode')]) {
       const copy = select?.querySelector('option[value="copy"]');
       if (copy) copy.textContent = 'Vertical 9:16 sin recorte';
-    }
-    for (const option of document.querySelectorAll('#accAuthType option[value="streamlabs"], #schedMode option[value="roblox_live"]')) {
-      option.disabled = true;
-      option.hidden = true;
     }
   }
 

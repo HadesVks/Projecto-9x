@@ -3,13 +3,13 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Projecto 9x — Monetizador Multi-Plataforma</title>
+  <title>Projecto 9X · Panel de emisión y producción</title>
   <link rel="icon" href="/favicon.ico" type="image/x-icon">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=20261212-vpn-ip">
-  <link rel="stylesheet" href="studio.css?v=2">
+  <link rel="stylesheet" href="style.css?v=20261212-panel">
+  <link rel="stylesheet" href="studio.css?v=3">
 </head>
 <body>
   <div id="statusNotice" class="panel-notice" role="status"></div>
@@ -225,8 +225,8 @@
               <strong><span id="hubFbPages">0</span> pág. · <span id="hubFbFollowers">0</span> seg.</strong>
             </div>
             <div class="phc-metric">
-              <span data-rust-unavailable>Reels automáticos</span>
-              <strong id="hubFbReels" data-rust-unavailable>0 pub.</strong>
+              <span>Reels publicados</span>
+              <strong id="hubFbReels">0 pub.</strong>
             </div>
           </div>
 
@@ -482,7 +482,7 @@
         </section>
 
         <!-- Banner guía contextual por herramienta -->
-        <div id="toolGuideBanner" class="tool-guide-banner" style="display:none;"></div>
+        <header id="toolGuideBanner" class="workspace-intro" style="display:none;"></header>
 
         <!-- TAB 0: MENÚ GUIADO POR PLATAFORMA -->
         <section id="tab-platform-home" class="tab-panel" tabindex="-1">
@@ -1081,12 +1081,13 @@
                   <summary>Opciones de codificación, intervalo, alertas y banner</summary>
                   <div class="adv-drawer-body">
                     <div class="form-row">
-                      <div class="form-group col-half" data-rust-unavailable>
+                      <div class="form-group col-half">
                         <label for="monEncoder">Codificador</label>
-                        <select id="monEncoder">
+                        <select id="monEncoder" aria-describedby="monEncoderInfo">
                           <option value="auto" selected>Auto (Intel VAAPI)</option>
                           <option value="x264">CPU libx264</option>
                         </select>
+                        <p class="rust-availability" id="monEncoderInfo">En Rust, FFmpeg selecciona VAAPI automáticamente y usa CPU si la aceleración no está disponible.</p>
                       </div>
                       <div class="form-group col-half">
                         <label for="monIntervalSec">Intervalo revisión (seg, mín. 30)</label>
@@ -2334,8 +2335,8 @@
               <section class="card" id="cdramaSeriesCard" data-subtab-panel="series">
                 <div class="card-header">
                   <div>
-                    <h2>Biblioteca de Novelas &amp; Momentos Épicos (Suspenso + Remotion)</h2>
-                    <small class="hint">Extrae capítulos con hilo e intriga o los mejores momentos épicos de cualquier video largo</small>
+                    <h2>Biblioteca de series y momentos</h2>
+                    <p class="hint">La ingesta prepara capítulos en orden o clips independientes, según el modo elegido.</p>
                   </div>
                   <span class="tag tag-accent">Suspenso + Remotion</span>
                 </div>
@@ -2348,8 +2349,8 @@
                     <div class="form-group col-half">
                       <label for="cdramaSeriesMode">Modo de Extracción</label>
                       <select id="cdramaSeriesMode">
-                        <option value="story_arc" selected>🎬 Novela / Historia con Hilo (Partes 1→N)</option>
-                        <option value="epic_moments">⚡ Momentos Épicos / Virales (Cualquier Video)</option>
+                        <option value="story_arc" selected>Historia en capítulos</option>
+                        <option value="epic_moments">Momentos independientes</option>
                       </select>
                     </div>
                     <div class="form-group col-half">
@@ -2371,8 +2372,8 @@
                     <div class="form-group col-half">
                       <label for="cdramaSeriesRenderEngine">Motor Visual</label>
                       <select id="cdramaSeriesRenderEngine">
-                        <option value="hybrid_remotion" selected>✨ Remotion + FFmpeg Híbrido</option>
-                        <option value="ffmpeg_fast">⚡ FFmpeg Rápido</option>
+                        <option value="hybrid_remotion" selected>Remotion y FFmpeg</option>
+                        <option value="ffmpeg_fast">FFmpeg rápido</option>
                       </select>
                     </div>
                   </div>
@@ -2991,6 +2992,7 @@
                         <option value="vertical_crop">Retransmitir URL (9:16 Crop)</option>
                         <option value="copy">Copia Directa 16:9</option>
                       </select>
+                      <p class="rust-availability">Para una captura desde PC, abre Roblox y usa su control de emisión. El planificador Rust ejecuta pistas y retransmisiones por URL.</p>
                     </div>
                     <div class="form-group col-half">
                       <label for="schedQuality">Calidad</label>
@@ -3466,7 +3468,7 @@
                   <div class="card-header">
                     <div>
                       <h2>Remotion AI Studio (Tema Libre)</h2>
-                      <small class="hint">Qwen3.5-4B + Skill Remocn + Visuales SVG + Qwen3-TTS 1.7B + QA Visual automático</small>
+                      <p class="hint">Introduce un tema para preparar el guion, la voz y las escenas. Revisa el resultado del render en Videos.</p>
                     </div>
                     <span id="ksRemotionSkillTag" class="tag tag-accent">Skill remotion-local-4b ✓</span>
                   </div>
@@ -3658,6 +3660,7 @@
 
           <!-- SUB-VISTA 2: HORARIOS & ANTI-BOT -->
           <div class="ks-subpanel" data-ks-panel="schedule">
+            <p class="studio-operation-note">El programador inicia un trabajo a la hora local guardada. Si activas la subida automática, el canal seleccionado recibirá el video producido.</p>
             <section class="card">
               <div class="card-header">
                 <div>
@@ -3706,6 +3709,7 @@
 
           <!-- SUB-VISTA 3: VIDEOS CREADOS (ANCHO COMPLETO) -->
           <div class="ks-subpanel" data-ks-panel="videos">
+            <p class="studio-operation-note">Abre un video para comprobar el render y revisa su estado de subida antes de publicarlo o eliminarlo.</p>
             <section class="card">
               <div class="card-header">
                 <div>
@@ -3733,6 +3737,7 @@
 
           <!-- SUB-VISTA 4: CANALES & OAUTH2 -->
           <div class="ks-subpanel" data-ks-panel="channels">
+            <p class="studio-operation-note">Vincula cada canal y verifica su sesión. Los videos se publican en el canal que selecciones para el trabajo.</p>
             <section class="card oauth-wizard-card">
               <div class="card-header">
                 <div>
@@ -3788,6 +3793,7 @@
 
           <!-- SUB-VISTA 5: RADAR DE PERSONAJES -->
           <div class="ks-subpanel" data-ks-panel="radar">
+            <p class="studio-operation-note">Sincronizar actualiza el catálogo de personajes. Descargar instala el recurso seleccionado para próximas producciones.</p>
             <section class="card" id="ksTrendingCharsCard">
               <div class="card-header">
                 <div>
@@ -4159,7 +4165,7 @@
             <div class="wu-global-controls">
               <label class="wu-master-switch" title="Activar o pausar el programador automático de Warm-Up">
                 <input type="checkbox" id="warmupGlobalToggle" />
-                <span id="warmupGlobalLabel">Warm-Up Global</span>
+                <span id="warmupGlobalLabel">Programación automática</span>
               </label>
 
               <div class="wu-hours-group" title="Ventana horaria local permitida para sesiones automáticas">
@@ -4177,6 +4183,7 @@
             </div>
           </div>
 
+          <p id="warmupStatusFeedback" class="operation-feedback" role="status"></p>
           <div id="warmupAccountsGrid" class="wu-accounts-grid" aria-live="polite">
             <div class="empty-state-box">Cargando cuentas TikTok...</div>
           </div>
@@ -4247,15 +4254,15 @@
   <script defer src="/vendor/lucide.min.js"></script>
   <script defer src="cookie_parser.js"></script>
   <script defer src="growth_ui.js?v=20261212-studio"></script>
-  <script defer src="pro_ui.js?v=20261212-studio"></script>
+  <script defer src="pro_ui.js?v=20261212-panel"></script>
   <script defer src="roblox_ui.js?v=20261208v4"></script>
   <script defer src="kids_shorts_ui.js?v=20261212-studio"></script>
   <script defer src="facebook_ui.js?v=20261212-estudio"></script>
   <script defer src="safety_ui.js?v=20261205v1"></script>
-  <script defer src="warmup_ui.js?v=20261212-studio"></script>
+  <script defer src="warmup_ui.js?v=20261212-panel"></script>
   <script defer src="voice_studio_ui.js?v=20261205v1"></script>
   <script defer src="vtuber_ui.js?v=20261212-sesion"></script>
-  <script defer src="hub_ui.js?v=20261212-studio"></script>
-  <script defer src="app.js?v=20261212-studio"></script>
+  <script defer src="hub_ui.js?v=3"></script>
+  <script defer src="app.js?v=3"></script>
 </body>
 </html>

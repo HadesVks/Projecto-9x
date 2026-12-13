@@ -562,6 +562,8 @@
   }
 
   async function saveSchedule() {
+    const button = el('schedSaveBtn');
+    if (button?.disabled) return;
     const editId = el('schedEditId')?.value?.trim() || '';
     const days = Array.from(document.querySelectorAll('#schedDaysRow input:checked')).map((i) => Number(i.value));
     const payload = {
@@ -577,6 +579,14 @@
       endTime: el('schedEndTime')?.value || '23:00',
       daysOfWeek: days.length ? days : [0, 1, 2, 3, 4, 5, 6]
     };
+    if (document.documentElement.dataset.backend === 'rust' && payload.mode === 'roblox_live') {
+      deps.notify?.('El planificador Rust no puede iniciar una captura de PC. Abre Roblox para emitir la señal recibida.', true);
+      return;
+    }
+    if (button) {
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+    }
     try {
       const url = editId ? `/api/schedules/${encodeURIComponent(editId)}` : '/api/schedules';
       const res = await deps.apiJson(url, {
@@ -591,6 +601,11 @@
       deps.notify?.(`Horario "${payload.name}" ${editId ? 'actualizado' : 'guardado'}.`);
     } catch (err) {
       deps.notify?.(err.message, true);
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.removeAttribute('aria-busy');
+      }
     }
   }
 

@@ -1,14 +1,26 @@
 /* Workspace theme. The independent OBS document keeps its own styles. */
 :root {
   color-scheme: dark;
-  --studio-canvas: #0e1520;
-  --studio-surface: #172230;
-  --studio-raised: #203043;
-  --studio-border: #40546a;
-  --studio-text: #f3f7fb;
-  --studio-muted: #adbed1;
-  --studio-accent: #83e5ce;
-  --studio-focus: #a3f6e2;
+  --studio-canvas: #10131d;
+  --studio-surface: #181e2c;
+  --studio-raised: #222b3e;
+  --studio-border: #475572;
+  --studio-text: #f1f4ff;
+  --studio-muted: #bdc7df;
+  --studio-accent: #b8c8ff;
+  --studio-focus: #d1dbff;
+  --studio-on-accent: #17254e;
+  --studio-well: #111827;
+  --studio-selected: #27375d;
+  --studio-space: clamp(.875rem, 2vw, 1.5rem);
+  --bg-app: var(--studio-canvas);
+  --bg-surface: var(--studio-surface);
+  --bg-elevated: var(--studio-raised);
+  --bg-well: var(--studio-well);
+  --bg-input: var(--studio-well);
+  --text-primary: var(--studio-text);
+  --text-secondary: var(--studio-muted);
+  --text-muted: var(--studio-muted);
   --studio-gutter: clamp(.875rem, 2.2vw, 2rem);
   --studio-radius: .875rem;
   --studio-shadow: 0 12px 30px rgb(2 8 15 / 25%);
@@ -42,18 +54,76 @@ html, body { background: var(--studio-canvas); color: var(--studio-text); }
 #studioSidebar .nav-group-label { letter-spacing: .045em; }
 #studioSidebar .tab-btn.active {
   color: var(--studio-accent);
-  background: #193b3b;
-  border-color: #4c897f;
+  background: var(--studio-selected);
+  border-color: var(--studio-border);
 }
 #studioSidebar .tab-label { white-space: normal; }
 .studio-main .card-header { border-color: var(--studio-border); }
 .studio-main .card-title { letter-spacing: -.018em; }
 .studio-main .btn-primary {
-  color: #09241f;
+  color: var(--studio-on-accent);
   background: var(--studio-accent);
   border-color: var(--studio-accent);
 }
 .studio-main .btn-primary:hover { background: var(--studio-focus); }
+
+.workspace-intro {
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: var(--studio-space);
+  margin-block-end: var(--studio-space);
+  padding: var(--studio-space);
+  background: var(--studio-surface);
+  border: 1px solid var(--studio-border);
+  border-radius: var(--studio-radius);
+}
+.workspace-intro-icon {
+  display: grid;
+  place-items: center;
+  inline-size: 2.75rem;
+  aspect-ratio: 1;
+  background: var(--studio-selected);
+  border: 1px solid var(--studio-border);
+  border-radius: .75rem;
+  color: var(--studio-accent);
+}
+.workspace-intro-icon .ico { inline-size: 1.25rem; block-size: 1.25rem; }
+.workspace-intro h1 {
+  font-size: clamp(1.25rem, 2.4vw, 1.875rem);
+  font-weight: 650;
+  line-height: 1.15;
+  letter-spacing: -.025em;
+  text-wrap: balance;
+}
+.workspace-intro p {
+  max-inline-size: 68ch;
+  margin-block-start: .375rem;
+  color: var(--studio-muted);
+  font-size: .9375rem;
+  overflow-wrap: anywhere;
+}
+.studio-main :where(.hint, .error-text, [role="status"], [role="alert"]) {
+  overflow-wrap: anywhere;
+}
+.studio-main :where(.form-row > *, .card-header > *, .ks-subtabs > *, .card-body) {
+  min-inline-size: 0;
+}
+.studio-main :where(.btn, .kind-btn, .subtab-btn, .ks-subtab) {
+  white-space: normal;
+}
+.studio-main :where(input, textarea, select) { color: var(--studio-text); }
+.operation-feedback:not(:empty) {
+  margin: .5rem 0 1rem;
+  padding: .75rem;
+  border-inline-start: 3px solid var(--studio-accent);
+  background: var(--studio-surface);
+  color: var(--studio-muted);
+}
+@media (pointer: coarse) {
+  .studio-main :where(.btn, .kind-btn, .subtab-btn, .ks-subtab, input, select) {
+    min-block-size: 2.75rem;
+  }
+}
 
 .hub-view .dashboard-heading { gap: 1rem; }
 .hub-view .dashboard-heading p, .hub-view .studio-tile-content > span:not(.studio-tile-action) {
@@ -86,6 +156,49 @@ html, body { background: var(--studio-canvas); color: var(--studio-text); }
   .studio-main .ks-subnav { flex-wrap: wrap; }
   .studio-main :where(.ks-subtab, .btn) { min-block-size: 44px; }
   .studio-main :where(.form-row, .input-row, .actions-row) { flex-wrap: wrap; }
+  .studio-main :where(.card-header, .discover-search-bar, .options-row) { flex-wrap: wrap; }
+  .studio-main :where(.checkbox-container, .tag) {
+    max-inline-size: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  #ttsConfigForm :where(.options-row > label, .form-group) {
+    min-inline-size: 0;
+    flex: 1 1 100%;
+  }
+  .studio-main .growth-dest-item,
+  .studio-main .growth-dest-item select {
+    inline-size: 100%;
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
+  .studio-shell,
+  .studio-shell .dashboard-grid { grid-template-columns: minmax(0, 1fr) !important; }
+  #studioSidebar.nav-tabs {
+    inset-inline: 0 auto;
+    max-inline-size: calc(100vw - 1.5rem);
+    overflow-x: hidden;
+    flex-direction: column;
+  }
+  #studioSidebar .nav-group {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    align-items: stretch;
+  }
+  #studioSidebar .nav-group-label { display: block; }
+  .studio-shell:not(.sidebar-open) #studioSidebar.nav-tabs {
+    translate: -100vw 0;
+    transform: none;
+  }
+  #cdramaSeriesCard :where(.form-group, .dm-search-panel, input, select, .btn) {
+    max-inline-size: 100%;
+    min-inline-size: 0;
+  }
+  #cdramaSeriesCard .form-row > .form-group { flex-basis: 100% !important; }
+  #cdramaSeriesCard :where(.card-header, .cdrama-card-top, .cdrama-card-inline-selects) {
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

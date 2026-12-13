@@ -5978,7 +5978,6 @@ a:focus-visible {
   color: #e1ecff;
   line-height: 1.5;
 }
-[data-backend="rust"] [data-rust-unavailable] { display: none !important; }
 .panel-notice {
   position: fixed;
   z-index: 9999;

@@ -222,9 +222,24 @@ Before delivering any UI code, verify:
 
 ## Panel operativo
 
-`public/studio.css` define los tokens del panel. El fondo y las superficies usan azul pizarra. El acento menta identifica acciones principales, selección y foco. IBM Plex Sans se usa para lectura y JetBrains Mono para telemetría.
+`public/studio.css` define los tokens operativos del panel. Las superficies usan índigo pizarra. El acento lavanda indica acción principal, selección y foco. IBM Plex Sans se usa para lectura y JetBrains Mono para telemetría.
 
 - Inicio organiza las entradas de TikTok, YouTube y Facebook. La navegación lateral agrupa Directos, Growth y producción, Alertas y Overlay, y Cuentas y sistema.
 - La navegación móvil usa el mismo conjunto de controles en un menú lateral. Los formularios ajustan sus filas al ancho disponible y mantienen objetivos táctiles de 44 px.
 - Los estados de carga, error y ausencia de datos aparecen junto a la operación. Warmup presenta la ruta solicitada, la verificada y los contadores en una lista de definición.
 - El documento OBS se sirve con su propia hoja de estilos.
+
+## Vistas y contratos de presentación
+
+| Área | Vistas y controles | Resultado que explica la interfaz |
+| --- | --- | --- |
+| Inicio y resúmenes | TikTok, YouTube, Facebook, voz y sistema | Entrada a las operaciones y estado disponible por plataforma |
+| Emisión | Directos, siete estilos de Dance Party, captura Roblox, monitores y descubrimiento | Vista previa, señal recibida, preparación y salida activa |
+| Growth | Campañas, series C-Drama, cortes e historial | Ingesta y render en cola, vista previa, publicación separada |
+| Shorts | Resumen, Remotion, programación, videos, canales y Radar | Dependencias, trabajo en curso, archivo producido y estado del canal |
+| Reels | Páginas, campañas e historial | Preparación del borrador y resultado de publicación |
+| Alertas | Chat y OBS, GIFs y reglas, TTS y Co-Host | Recurso aplicado, evento de prueba y salida audible |
+| Sistema | Cuentas, Warmup, analítica, horarios, VPN y seguridad | Sesión, ruta solicitada y efectiva, configuración guardada y acciones pendientes |
+| Acceso | Desbloqueo y configuración del PIN | Acceso y validación de sesión antes de solicitar datos privados |
+
+Las guías de vista se definen en `public/hub_ui.js` con iconos del sprite inline de `public/index.html`. Las descripciones indican qué cambia al ejecutar una acción. Un trabajo en cola conserva ese estado hasta que el servidor confirma su resultado.

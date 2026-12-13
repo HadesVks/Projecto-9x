@@ -104,131 +104,24 @@
   };
 
   const TOOL_GUIDES = {
-    'tiktok:growth': {
-      title: 'Subir Videos Automáticos y Llegar a 1,000 Seguidores',
-      summary: 'Busca videos virales, recórtalos en vertical y súbelos solos a tu cuenta TikTok mientras lee tus seguidores reales.',
-      steps: ['Elige o crea tu campaña abajo', 'Escoge cuántos videos al día y el tema', 'Activa "Piloto Automático" y guarda']
-    },
-    'tiktok:warmup': {
-      title: 'Warmup TikTok',
-      summary: 'Simula comportamiento humano orgánico (FYP, likes, favoritos, comentarios y búsquedas) para calentar cuentas nuevas o revivir cuentas con 0 vistas.',
-      steps: ['Activa Warm-Up Global y define la ventana horaria', 'Ajusta intensidad (Revive / Normal / Light), sesiones/día y VPN por cuenta', 'Lanza un Dry-Run o sesión manual cuando necesites probar']
-    },
-    'tiktok:war3d': {
-      title: 'Estudio Dance Party (GPU + SFX + TikTok LIVE Goal)',
-      summary: 'Configura el modo 3D, facciones VS, posición y acciones de la ventanita de regalos y el widget nativo TikTok LIVE Goal con vista previa real.',
-      steps: ['Elige tu cuenta TikTok y modo de guerra 3D', 'Personaliza la ventanita de regalos y el LIVE Goal nativo', 'Revisa la Vista Previa 3D y pulsa Iniciar Transmisión']
-    },
-    'tiktok:streams': {
-      title: 'Directos en TikTok (Retransmisión o Pista 3D)',
-      summary: 'Retransmite otro directo en vertical o abre una Pista 3D interactiva sin necesitar cámara ni OBS.',
-      steps: ['Elige tu cuenta TikTok', 'Elige "Retransmitir URL" o "Pista 3D"', 'Pulsa "Iniciar Transmisión"']
-    },
-    'tiktok:roblox': {
-      title: 'Roblox Dance Live en TikTok',
-      summary: 'Los espectadores escriben su usuario de Roblox o envían regalos para bailar y ser el Rey del escenario.',
-      steps: ['Abre Roblox con Iniciar_Roblox_Live.bat en tu PC', 'Elige tu cuenta TikTok y música DJ', 'Pulsa "Poner Roblox en Vivo"']
-    },
-    'tiktok:monitors': {
-      title: 'Retransmitir Canales 24/7 en Automático',
-      summary: 'Vigila un canal de YouTube/Twitch/Kick y arranca tu directo en TikTok automáticamente cada vez que prenda.',
-      steps: ['Pega el canal que quieres vigilar', 'Selecciona tu cuenta destino', 'Guarda la regla para dejarla 24/7']
-    },
-    'tiktok:discover': {
-      title: 'Buscar Directos en YouTube para Retransmitir a TikTok',
-      summary: 'Encuentra transmisiones en vivo activas en YouTube para retransmitirlas en 1 clic hacia tu cuenta TikTok o guardarlas en tu Radar.',
-      steps: ['Toca una categoría o busca por tema', 'Elige tu cuenta TikTok arriba', 'Pulsa "Retransmitir" o "Vigilar 24/7" en la tarjeta']
-    },
-    'tiktok:alerts': {
-      title: 'Alertas GIF en Pantalla y Voz IA en Vivo',
-      summary: 'Reacciona con GIFs, sonidos y voz en vivo cuando entren mensajes o regalos en el chat.',
-      steps: ['Activa las alertas o la voz IA', 'Elige GIFs o comandos de chat', 'Guarda y prueba con el simulador']
-    },
-    'tiktok:analytics': {
-      title: 'Ganancias en TikTok LIVE y Horarios 24/7',
-      summary: 'Revisa tus monedas e ingresos estimados en TikTok LIVE y programa encendidos automáticos diarios.',
-      steps: ['Consulta tus ingresos en la izquierda', 'Configura cuenta y horario 24/7 a la derecha', 'Pulsa Guardar Horario']
-    },
-    'tiktok:accounts': {
-      title: 'Mis Cuentas de TikTok',
-      summary: 'Conecta cuentas TikTok por Cookies JSON, Streamlabs API o Stream Key y revisa su permiso para emitir en vivo.',
-      steps: ['Elige Cookies JSON o Streamlabs API', 'Completa y pulsa Guardar Cuenta', 'Usa Verificar para comprobar el acceso LIVE']
-    },
-    'tiktok:vpn': {
-      title: 'VPN Aislada de Protección para TikTok',
-      summary: 'Solo TikTok navega por este túnel privado para proteger tu IP real mientras YouTube corre directo.',
-      steps: ['Revisa que el túnel esté Conectado', 'Activa Watchdog Auto-Failover si cambias de país', 'Consulta el estado del túnel y del interruptor de seguridad']
-    },
-    'youtube:kids-shorts': {
-      title: 'YouTube Shorts (Hades · Angel · Itskacks)',
-      summary: 'Crea Shorts animados con IA y voz en español listos para descargar o subir solos todos los días.',
-      steps: ['Elige canal/plantilla o pulsa "Generar Short Ahora"', 'Revisa el video terminado a la derecha', 'Súbelo manual o agrega tus claves YouTube para subida automática']
-    },
-    'youtube:growth': {
-      title: 'Recortar Videos Verticales (9:16) para YouTube Shorts',
-      summary: 'Busca cualquier video de YouTube, recórtalo con texto arriba en formato vertical y súbelo en 1 clic a tu canal.',
-      steps: ['Busca un video o pega un enlace', 'Ajusta título gancho y duración y pulsa Renderizar', 'Elige Hades, Angel o Itskacks y pulsa "YT Shorts"']
-    },
-    'youtube:streams': {
-      title: 'YouTube Live 24/7',
-      summary: 'Transmite un directo continuo o Pista 3D hacia tu canal usando tu clave RTMP de YouTube Studio.',
-      steps: ['Selecciona tu cuenta de YouTube Live', 'Pega el enlace origen o elige Pista 3D', 'Pulsa "Iniciar Transmisión"']
-    },
-    'youtube:roblox': {
-      title: 'Roblox Dance Live en YouTube (Shorts Live 9:16 o Clásico 16:9)',
-      summary: 'Captura tu partida de Roblox desde la PC y emítela en vivo por YouTube (o a la vez en TikTok + YouTube).',
-      steps: ['Elige tu cuenta YouTube Live y formato (9:16 o 16:9)', 'Inicia Iniciar_Roblox_Live.bat en tu PC', 'Pulsa "Poner Roblox en Vivo"']
-    },
-    'youtube:monitors': {
-      title: 'Retransmitir Canales 24/7 hacia YouTube',
-      summary: 'Cuando un canal fuente comience directo, Projecto 9x iniciará tu transmisión en YouTube automáticamente.',
-      steps: ['Indica el canal fuente y tu cuenta YouTube Live', 'Elige calidad y formato 16:9 o 9:16', 'Guarda para dejar vigilando 24/7']
-    },
-    'youtube:discover': {
-      title: 'Buscar Directos en YouTube y Radar de Canales',
-      summary: 'Encuentra transmisiones en vivo activas en YouTube para retransmitirlas con un clic o guardarlas en tu Radar.',
-      steps: ['Toca una categoría o busca por tema', 'Elige tu cuenta destino arriba', 'Pulsa "Retransmitir" en el directo que te guste']
-    },
-    'youtube:analytics': {
-      title: 'Horarios Automáticos para YouTube Live 24/7',
-      summary: 'Programa días y horas exactas para encender y apagar tus directos de YouTube automáticamente.',
-      steps: ['Selecciona tu cuenta de YouTube Live', 'Indica hora de inicio, fin y días', 'Pulsa Guardar Horario']
-    },
-    'youtube:accounts': {
-      title: 'Cuentas de YouTube Live (Stream Key RTMP)',
-      summary: 'Agrega tu Stream Key de YouTube Studio para directos o Roblox Live. (Kids Shorts usa OAuth2 dentro de su propio panel).',
-      steps: ['Copia la clave de transmisión en YouTube Studio', 'Pégala abajo y dale un nombre al canal', 'Pulsa Guardar Cuenta']
-    },
-    'facebook:facebook-reels': {
-      title: 'Facebook Campañas de Reels + Meta de Seguidores',
-      summary: 'Genera Reels verticales virales y publícalos directo en tu Página de Facebook sin hacerlo manual.',
-      steps: ['Asegúrate de tener conectada tu Página (ID + Token)', 'Elige tema, Reels por día y meta de seguidores', 'Activa el piloto automático y guarda']
-    },
-    'facebook:growth': {
-      title: 'Recortar Videos Verticales (9:16) para Facebook Reels',
-      summary: 'Prepara clips verticales 9:16 con gancho arriba y publícalos directo en tu Página de Facebook en 1 clic.',
-      steps: ['Busca un video o pega un enlace arriba', 'Pulsa "Renderizar Clip 9:16"', 'Elige tu Página y pulsa "Publicar Reel" en la tarjeta']
-    },
-    'facebook:streams': {
-      title: 'Facebook Live (Transmisión Directa)',
-      summary: 'Emite directo en tu Página o perfil de Facebook usando tu clave de transmisión segura.',
-      steps: ['Selecciona tu Página de Facebook con Stream Key', 'Elige video origen o Pista 3D', 'Pulsa "Iniciar Transmisión"']
-    },
-    'facebook:monitors': {
-      title: 'Retransmitir 24/7 hacia Facebook Live',
-      summary: 'Inicia un directo automático en Facebook cada vez que un canal favorito se ponga en vivo.',
-      steps: ['Indica el canal a vigilar y tu Página de Facebook', 'Configura formato de pantalla', 'Guarda la regla 24/7']
-    },
-    'facebook:analytics': {
-      title: 'Horarios Automáticos para Facebook Live 24/7',
-      summary: 'Programa días y horas para encender y apagar tus transmisiones en vivo hacia Facebook.',
-      steps: ['Selecciona tu Página de Facebook con Stream Key', 'Indica horario, formato y días', 'Pulsa Guardar Horario']
-    },
-    'facebook:accounts': {
-      title: 'Conectar Página de Facebook',
-      summary: 'Guarda el ID de tu Página y Token de acceso (para Reels automáticos) y/o tu Stream Key RTMPS (para Facebook Live).',
-      steps: ['Pon un nombre a tu Página', 'Agrega ID + Token y/o Stream Key', 'Pulsa Guardar Cuenta']
-    }
+    streams: ['radio', 'Directos', 'Elige la cuenta, la fuente y el encuadre. Iniciar prepara la salida. El estado En vivo confirma que FFmpeg ya envía video.'],
+    war3d: ['video', 'Dance Party', 'Elige uno de los siete estilos y abre la vista previa. La pista solo se emite al iniciar el directo.'],
+    roblox: ['video', 'Captura de Roblox', 'Ejecuta el capturador en el PC y confirma que llega señal. El botón de emisión envía esa captura a la cuenta seleccionada.'],
+    monitors: ['activity', 'Monitores 24/7', 'Cada monitor revisa un origen y puede activar su retransmisión. Pausarlo suspende las próximas comprobaciones.'],
+    discover: ['compass', 'Descubrimiento', 'Busca una fuente en vivo para cargarla en Directos o añádela al Radar para seguir su estado.'],
+    'growth-autopilot': ['trending', 'Campañas de Growth', 'Define la cuenta, el objetivo y la frecuencia. Un ciclo seco genera material sin publicar.'],
+    'growth-series': ['video', 'Series C-Drama', 'Importa una serie, revisa sus partes y genera una vista previa antes de asignar o activar la campaña.'],
+    'growth-clips': ['video', 'Taller de clips', 'Busca un origen, prepara el corte y revisa el archivo generado. Publicar es una acción aparte.'],
+    'kids-shorts': ['video', 'YouTube Shorts', 'Gestiona canales, prepara videos en Remotion, revisa el Radar y programa la producción. Verifica el resultado en Videos.'],
+    'facebook-reels': ['video', 'Facebook Reels', 'Vincula una página y prepara una campaña. Puedes revisar un borrador antes de autorizar la publicación.'],
+    'alerts-core': ['bell', 'Alertas y OBS', 'Conecta el chat del directo y copia el enlace a una fuente de navegador de OBS. Una prueba muestra la alerta en el overlay.'],
+    'alerts-rules': ['bell', 'Reglas y recursos', 'Asocia el evento de un directo con un GIF o sonido. Guardar aplica la regla a los próximos eventos.'],
+    'alerts-tts': ['mic', 'Voz en vivo', 'Elige cuándo lee mensajes el co-host. Una prueba permite comprobar voz y volumen antes de activar la lectura.'],
+    accounts: ['users', 'Cuentas de emisión', 'Añade una cuenta con el método de acceso de su plataforma. Verificar consulta la sesión o la conexión configurada.'],
+    warmup: ['activity', 'Warmup por cuenta', 'Define el horario y elige conexión directa o p9x-vpn. Consulta la ruta efectiva y el resultado de la última ejecución.'],
+    analytics: ['activity', 'Analítica y horarios', 'Consulta los ingresos registrados y programa cuándo debe iniciar una emisión. El horario habilitado se evalúa automáticamente.'],
+    vpn: ['shield', 'VPN y red', 'Consulta el túnel, la IP de salida y el tráfico. Las acciones de conexión cambian la ruta del tráfico configurado.'],
+    'voice-studio': ['mic', 'Estudio de voz', 'Genera una muestra o crea un perfil desde un audio. Encontrarás el resultado en el reproductor del estudio.']
   };
 
   let deps = {
@@ -913,56 +806,19 @@
     const banner = el('toolGuideBanner');
     if (!banner) return;
 
-    if (hubState.view === 'home' || tabKey === 'platform-home' || platformId === 'voice' || platformId === 'system') {
-      banner.style.display = 'none';
-      return;
-    }
+    const guide = TOOL_GUIDES[tabKey];
+    const visible = hubState.view === 'platform' && Boolean(guide);
+    banner.style.display = visible ? 'grid' : 'none';
+    if (!visible) return;
 
-    if (document.documentElement.dataset.backend === 'rust' &&
-        (tabKey.startsWith('growth-') || ['kids-shorts', 'facebook-reels'].includes(tabKey))) {
-      banner.style.display = 'none';
-      return;
-    }
-    const cfg = PLATFORMS[platformId] || PLATFORMS.system;
-    const guideAlias = tabKey.startsWith('growth-') ? 'growth'
-      : (tabKey.startsWith('alerts-') ? 'alerts' : tabKey);
-    const guide = TOOL_GUIDES[`${platformId}:${tabKey}`] || TOOL_GUIDES[`${platformId}:${guideAlias}`];
-
-    if (!guide) {
-      if (platformId === 'system') {
-        banner.style.display = 'none';
-        return;
-      }
-      banner.style.display = 'flex';
-      banner.innerHTML = `
-        <div class="tgb-main">
-          <strong>${esc(cfg.labels?.[tabKey] || tabKey)}</strong>
-          <span>Trabajando dentro de ${esc(cfg.name)}.</span>
-        </div>
-        <button type="button" class="btn btn-sm btn-neutral-sm" data-open-platform="${esc(platformId)}" data-open-tab="platform-home">
-          ← Menú de ${esc(cfg.name)}
-        </button>
-      `;
-      return;
-    }
-
-    banner.style.display = 'flex';
+    const [icon, title, description] = guide;
+    const label = PLATFORMS[platformId]?.labels[tabKey] || title;
     banner.innerHTML = `
-      <div class="tgb-main">
-        <div class="tgb-head-row">
-          <strong>${esc(guide.title)}</strong>
-          <span class="tgb-summary-inline">${esc(guide.summary)}</span>
-        </div>
-        <details class="tgb-steps-drawer">
-          <summary>Guía rápida (${guide.steps.length} pasos)</summary>
-          <div class="tgb-steps">
-            ${guide.steps.map((s, idx) => `<span class="tgb-step"><b>${idx + 1}.</b> ${esc(s)}</span>`).join('')}
-          </div>
-        </details>
+      <span class="workspace-intro-icon" aria-hidden="true"><svg class="ico"><use href="#ico-${icon}"/></svg></span>
+      <div class="workspace-intro-copy">
+        <h1>${esc(label)}</h1>
+        <p>${esc(description)}</p>
       </div>
-      <button type="button" class="btn btn-sm btn-neutral-sm tgb-back-btn" data-open-platform="${esc(platformId)}" data-open-tab="platform-home">
-        ← ${esc(cfg.name)}
-      </button>
     `;
   }
 

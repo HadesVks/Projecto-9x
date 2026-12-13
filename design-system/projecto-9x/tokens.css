@@ -8,24 +8,24 @@
 
 /* === SEMANTIC === */
 :root {
-  --color-primary: #1E293B;
-  --color-on-primary: #FFFFFF;
-  --color-secondary: #334155;
-  --color-on-secondary: #FFFFFF;
-  --color-accent: #22C55E;
-  --color-on-accent: #0F172A;
-  --color-background: #0F172A;
-  --color-foreground: #F8FAFC;
-  --color-card: #1B2336;
-  --color-card-foreground: #F8FAFC;
-  --color-muted: #272F42;
-  --color-muted-foreground: #94A3B8;
-  --color-border: #475569;
+  --color-primary: #B8C8FF;
+  --color-on-primary: #17254E;
+  --color-secondary: #27375D;
+  --color-on-secondary: #F1F4FF;
+  --color-accent: #B8C8FF;
+  --color-on-accent: #17254E;
+  --color-background: #10131D;
+  --color-foreground: #F1F4FF;
+  --color-card: #181E2C;
+  --color-card-foreground: #F1F4FF;
+  --color-muted: #222B3E;
+  --color-muted-foreground: #BDC7DF;
+  --color-border: #475572;
   --color-destructive: #EF4444;
   --color-on-destructive: #000000;
-  --color-ring: #FFFFFF;
-  --font-heading: "Fira Code", monospace;
-  --font-body: "Fira Sans", sans-serif;
+  --color-ring: #D1DBFF;
+  --font-heading: "IBM Plex Sans", sans-serif;
+  --font-body: "IBM Plex Sans", sans-serif;
   --space-xs: 2px;
   --space-sm: 4px;
   --space-md: 8px;
