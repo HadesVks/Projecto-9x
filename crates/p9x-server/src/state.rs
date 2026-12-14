@@ -24,9 +24,10 @@ use p9x_stream::{
     ChannelMonitor, DailymotionScraper, DanceFeedControl, StreamConfig, StreamManager,
     StreamPlatformHooks, YouTubeAnalyticsStore, YouTubeDiscoveryService,
 };
-use p9x_stream::engine::BoxFuture;
+use p9x_stream::engine::{BoxFuture, ResolvedStreamTarget};
 use p9x_tiktok::TikTokManager;
 use std::future::Future;
+use std::net::TcpListener as StdTcpListener;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -35,9 +36,83 @@ use tokio::sync::watch;
 
 static NEXT_SEI_PORT: AtomicU16 = AtomicU16::new(19350);
 
+pub const SEI_PORT_MIN: u16 = 19350;
+pub const SEI_PORT_COUNT: u16 = 150; // 19350..=19499 matching p9x-vpnd
+
 pub fn next_sei_listen_port() -> u16 {
+    for _ in 0..SEI_PORT_COUNT {
+        let cur = NEXT_SEI_PORT.fetch_add(1, Ordering::Relaxed);
+        let port = SEI_PORT_MIN + (cur.wrapping_sub(SEI_PORT_MIN) % SEI_PORT_COUNT);
+        if StdTcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
     let cur = NEXT_SEI_PORT.fetch_add(1, Ordering::Relaxed);
-    19350 + ((cur.wrapping_sub(19350)) % 100)
+    SEI_PORT_MIN + (cur.wrapping_sub(SEI_PORT_MIN) % SEI_PORT_COUNT)
+}
+
+/// Strict VPN route precedence for all Lives:
+/// request override (`useVpn`) > account preference (`Account.use_vpn`) > platform default
+/// (`true` for TikTok when `P9X_USE_VPN=1`, `false` for YouTube/Kick/Twitch/Facebook/Custom).
+pub fn resolve_live_use_vpn(
+    request_override: Option<bool>,
+    account_use_vpn: Option<bool>,
+    platform: &str,
+    global_use_vpn: bool,
+) -> bool {
+    if let Some(v) = request_override {
+        return v;
+    }
+    if let Some(v) = account_use_vpn {
+        return v;
+    }
+    platform.eq_ignore_ascii_case("tiktok") && global_use_vpn
+}
+
+pub fn route_label(use_vpn: bool) -> &'static str {
+    if use_vpn { "p9x-vpn" } else { "direct" }
+}
+
+/// Builds the exact allowlisted `--proxy-only` argument vector expected by `p9x-vpnd`.
+pub fn build_proxy_only_args(
+    rtmp_url: &str,
+    session_id: &str,
+    listen_host: &str,
+    listen_port: u16,
+    resolution: &str,
+) -> Vec<String> {
+    let clean_res = if resolution.trim().is_empty() {
+        "1080x1920"
+    } else {
+        resolution.trim()
+    };
+    vec![
+        "--proxy-only".into(),
+        rtmp_url.trim().to_string(),
+        "--session-id".into(),
+        session_id.to_string(),
+        "--listen-host".into(),
+        listen_host.trim().to_string(),
+        "--listen-port".into(),
+        listen_port.to_string(),
+        "--resolution".into(),
+        clean_res.to_string(),
+    ]
+}
+
+/// Verifies `tun-p9x` is UP inside `p9x-vpn`. Fails explicitly with `503` — zero silent fallback.
+pub async fn assert_vpn_ready(vpn: &VpnManager) -> P9xResult<()> {
+    let status = vpn.get_status().await.map_err(|err| {
+        P9xError::ServiceUnavailable(format!(
+            "VPN ProtonVPN no disponible (tun-p9x inactivo): {err}"
+        ))
+    })?;
+    if status.get("tunUp").and_then(|v| v.as_bool()) != Some(true) {
+        return Err(P9xError::ServiceUnavailable(
+            "VPN ProtonVPN apagada o desconectada (tun-p9x inactivo). Enciende el VPN o cambia la ruta del directo a Directo.".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Runs a `projecto-9x tiktok ...` command via `p9x-vpnd` (isolated VPN netns) when `use_vpn`
@@ -74,7 +149,28 @@ pub async fn run_tiktok_command(
         .map_err(P9xError::Internal)
 }
 
-/// Creates a TikTok LIVE room + SEI proxy (honoring `use_vpn` netns) and returns `(rtmp_target, listen_port)`.
+/// Extracts non-secret metadata for UI stream cards from a TikTok session JSON payload.
+fn sanitize_tiktok_session_meta(res: &serde_json::Value) -> Option<serde_json::Value> {
+    let room_id = res.get("room_id").and_then(|v| v.as_str()).unwrap_or("");
+    let stream_id = res.get("stream_id").and_then(|v| v.as_str()).unwrap_or("");
+    let share_url = res.get("share_url").and_then(|v| v.as_str()).unwrap_or("");
+    let auth_mode = res.get("auth_mode").and_then(|v| v.as_str()).unwrap_or("");
+    if room_id.is_empty() && stream_id.is_empty() && share_url.is_empty() && auth_mode.is_empty() {
+        return None;
+    }
+    Some(serde_json::json!({
+        "roomId": room_id,
+        "streamId": stream_id,
+        "shareUrl": share_url,
+        "authMode": auth_mode,
+        "liveGoalOk": res.get("live_goal_ok").and_then(|v| v.as_bool()).unwrap_or(false),
+        "liveGoalPinned": res.get("live_goal_pinned").and_then(|v| v.as_bool()).unwrap_or(false),
+        "liveGoalId": res.get("live_goal_id").cloned().unwrap_or(serde_json::Value::Null),
+    }))
+}
+
+/// Creates a TikTok LIVE room + SEI proxy (honoring `use_vpn` netns) and returns
+/// `(rtmp_target, listen_port, sanitized_session)`.
 #[allow(clippy::too_many_arguments)]
 pub async fn create_tiktok_live_target(
     tiktok: &TikTokManager,
@@ -86,7 +182,10 @@ pub async fn create_tiktok_live_target(
     topic_id: &str,
     category: &str,
     resolution: &str,
-) -> P9xResult<(String, u16)> {
+) -> P9xResult<(String, u16, Option<serde_json::Value>)> {
+    if use_vpn {
+        assert_vpn_ready(vpn).await?;
+    }
     let port = next_sei_listen_port();
     let listen_host = if use_vpn { "10.200.9.2" } else { "127.0.0.1" };
     let cookies_str = cookies_abs.to_string_lossy().to_string();
@@ -150,7 +249,7 @@ pub async fn create_tiktok_live_target(
         .to_string();
 
     if rtmp.is_empty() {
-        end_tiktok_live_target(tiktok, vpn, use_vpn, session_id, Some(cookies_abs)).await;
+        end_tiktok_live_target(tiktok, vpn, use_vpn, session_id, Some(cookies_abs), None).await;
         let msg = res
             .get("error")
             .and_then(|v| v.as_str())
@@ -167,7 +266,86 @@ pub async fn create_tiktok_live_target(
     } else {
         format!("{}/{}", rtmp.trim_end_matches('/'), key)
     };
-    Ok((full, port))
+    Ok((full, port, sanitize_tiktok_session_meta(&res)))
+}
+
+/// Creates a Streamlabs TikTok LIVE session, using transparent relay inside `p9x-vpn` when
+/// `use_vpn` is true, or pushing directly to `sl.stream_url` when `use_vpn` is false.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_streamlabs_live_target(
+    tiktok: &TikTokManager,
+    vpn: &VpnManager,
+    use_vpn: bool,
+    session_id: &str,
+    token_file: &Path,
+    title: &str,
+    category: &str,
+    resolution: &str,
+) -> P9xResult<(String, Option<u16>, Option<serde_json::Value>)> {
+    if use_vpn {
+        assert_vpn_ready(vpn).await?;
+    }
+    let port = next_sei_listen_port();
+    let listen_host = if use_vpn { "10.200.9.2" } else { "127.0.0.1" };
+    let clean_title = if title.trim().is_empty() {
+        "En Vivo ahora | Projecto 9x"
+    } else {
+        title.trim()
+    };
+    let clean_res = if resolution.trim().is_empty() {
+        "1080x1920"
+    } else {
+        resolution.trim()
+    };
+    let mut args = vec![
+        "--create".into(),
+        "--auth-mode".into(),
+        "streamlabs".into(),
+        "--token-file".into(),
+        token_file.to_string_lossy().into_owned(),
+        "--session-id".into(),
+        session_id.to_string(),
+        "--listen-host".into(),
+        listen_host.into(),
+        "--listen-port".into(),
+        port.to_string(),
+        "--title".into(),
+        clean_title.to_string(),
+        "--resolution".into(),
+        clean_res.to_string(),
+    ];
+    if !category.trim().is_empty() {
+        args.push("--category".into());
+        args.push(category.trim().to_string());
+    }
+
+    let res = run_tiktok_command(tiktok, vpn, use_vpn, args, 38).await?;
+    let rtmp = if use_vpn {
+        res.get("local_proxy_url")
+            .or_else(|| res.get("rtmp_url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    } else {
+        res.get("stream_url")
+            .or_else(|| res.get("rtmp_url"))
+            .or_else(|| res.get("base_stream_url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    if rtmp.is_empty() {
+        end_tiktok_live_target(tiktok, vpn, use_vpn, session_id, None, Some(token_file)).await;
+        let msg = res
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Streamlabs no devolvió URL RTMP válida");
+        return Err(P9xError::Internal(msg.to_string()));
+    }
+    let proxy_port = if use_vpn { Some(port) } else { None };
+    Ok((rtmp, proxy_port, sanitize_tiktok_session_meta(&res)))
 }
 
 pub async fn end_tiktok_live_target(
@@ -176,13 +354,170 @@ pub async fn end_tiktok_live_target(
     use_vpn: bool,
     session_id: &str,
     cookies_abs: Option<&Path>,
+    token_file: Option<&Path>,
 ) {
     let mut args = vec!["--end".into(), "--session-id".into(), session_id.to_string()];
     if let Some(c) = cookies_abs {
         args.push("--cookies".into());
         args.push(c.to_string_lossy().to_string());
     }
+    if let Some(tf) = token_file {
+        args.push("--token-file".into());
+        args.push(tf.to_string_lossy().to_string());
+    }
     let _ = run_tiktok_command(tiktok, vpn, use_vpn, args, 15).await;
+}
+
+/// Unified RTMP target resolver for any platform (TikTok cookies/streamlabs/manual, YouTube, Kick,
+/// Twitch, Facebook, Custom) with explicit `p9x-vpn` vs `direct` routing and zero silent fallback.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_account_rtmp_target(
+    store: &AccountStore,
+    tiktok: &TikTokManager,
+    vpn: &VpnManager,
+    global_use_vpn: bool,
+    slot_id: &str,
+    account: &Account,
+    request_use_vpn: Option<bool>,
+    title: &str,
+    topic_id: &str,
+    resolution: &str,
+) -> P9xResult<ResolvedStreamTarget> {
+    let use_vpn = resolve_live_use_vpn(
+        request_use_vpn,
+        account.use_vpn,
+        &account.platform,
+        global_use_vpn,
+    );
+    let route = route_label(use_vpn).to_string();
+
+    if use_vpn {
+        assert_vpn_ready(vpn).await?;
+    }
+
+    if account.platform == "tiktok" && account.auth_type == "cookies" {
+        let cookies_abs = store.account_cookies_abs_path(account);
+        let (url, port, session) = create_tiktok_live_target(
+            tiktok,
+            vpn,
+            use_vpn,
+            slot_id,
+            &cookies_abs,
+            title,
+            topic_id,
+            "",
+            resolution,
+        )
+        .await?;
+        return Ok(ResolvedStreamTarget {
+            rtmp_target: url,
+            sei_port: Some(port),
+            requested_route: route.clone(),
+            effective_route: route,
+            used_vpn: use_vpn,
+            tiktok_session: session,
+        });
+    }
+
+    if account.platform == "tiktok" && account.auth_type == "streamlabs" {
+        let token_file = store
+            .ensure_streamlabs_token_file(account)?
+            .ok_or_else(|| {
+                P9xError::BadRequest(
+                    "La cuenta Streamlabs TikTok no tiene token OAuth configurado.".into(),
+                )
+            })?;
+        let category = account
+            .extra
+            .get("streamlabsCategory")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let (url, port, session) = create_streamlabs_live_target(
+            tiktok,
+            vpn,
+            use_vpn,
+            slot_id,
+            &token_file,
+            title,
+            category,
+            resolution,
+        )
+        .await?;
+        return Ok(ResolvedStreamTarget {
+            rtmp_target: url,
+            sei_port: port,
+            requested_route: route.clone(),
+            effective_route: route,
+            used_vpn: use_vpn,
+            tiktok_session: session,
+        });
+    }
+
+    let server = account.rtmp_server.trim().trim_end_matches('/');
+    let key = account.stream_key.trim();
+    if server.is_empty() || key.is_empty() {
+        return Err(P9xError::BadRequest(
+            "Cuenta sin servidor RTMP o Stream Key configurados".into(),
+        ));
+    }
+    let direct_url = format!("{server}/{key}");
+    if use_vpn {
+        let port = next_sei_listen_port();
+        let args = build_proxy_only_args(&direct_url, slot_id, "10.200.9.2", port, resolution);
+        let res = run_tiktok_command(tiktok, vpn, true, args, 25).await?;
+        let proxy_url = res
+            .get("local_proxy_url")
+            .or_else(|| res.get("rtmp_url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if proxy_url.is_empty() {
+            end_tiktok_live_target(tiktok, vpn, true, slot_id, None, None).await;
+            return Err(P9xError::ServiceUnavailable(
+                "El relay RTMP en p9x-vpn no devolvió una dirección local válida.".into(),
+            ));
+        }
+        return Ok(ResolvedStreamTarget {
+            rtmp_target: proxy_url,
+            sei_port: Some(port),
+            requested_route: route.clone(),
+            effective_route: route,
+            used_vpn: true,
+            tiktok_session: None,
+        });
+    }
+
+    Ok(ResolvedStreamTarget {
+        rtmp_target: direct_url,
+        sei_port: None,
+        requested_route: route.clone(),
+        effective_route: route,
+        used_vpn: false,
+        tiktok_session: None,
+    })
+}
+
+/// Tears down any remote room or VPN transparent relay opened for `slot_id` using the
+/// exact `used_vpn` route with which that stream started.
+pub async fn end_account_rtmp_target(
+    store: &AccountStore,
+    tiktok: &TikTokManager,
+    vpn: &VpnManager,
+    slot_id: &str,
+    account: &Account,
+    used_vpn: bool,
+) {
+    if account.platform == "tiktok" && account.auth_type == "cookies" {
+        let cookies_abs = store.account_cookies_abs_path(account);
+        end_tiktok_live_target(tiktok, vpn, used_vpn, slot_id, Some(&cookies_abs), None).await;
+    } else if account.platform == "tiktok" && account.auth_type == "streamlabs" {
+        let token_file = store.account_streamlabs_abs_path(account);
+        let tf_opt = token_file.is_file().then_some(token_file);
+        end_tiktok_live_target(tiktok, vpn, used_vpn, slot_id, None, tf_opt.as_deref()).await;
+    } else if used_vpn {
+        end_tiktok_live_target(tiktok, vpn, true, slot_id, None, None).await;
+    }
 }
 
 /// Unified API error wrapper converting `P9xError` into JSON `{ "error": "..." }` HTTP responses.
@@ -202,15 +537,19 @@ impl IntoResponse for ApiError {
             P9xError::Http(_) => "No se pudo completar la comunicación con el servicio externo.".to_owned(),
             error => error.to_string(),
         };
-        (
-            code,
-            Json(serde_json::json!({
-                "ok": false,
-                "success": false,
-                "error": message,
-            })),
-        )
-            .into_response()
+        let vpn_down = code == StatusCode::SERVICE_UNAVAILABLE
+            && (message.contains("tun-p9x")
+                || message.contains("p9x-vpnd")
+                || message.contains("ProtonVPN"));
+        let mut body = serde_json::json!({
+            "ok": false,
+            "success": false,
+            "error": message,
+        });
+        if vpn_down {
+            body["vpnDown"] = serde_json::json!(true);
+        }
+        (code, Json(body)).into_response()
     }
 }
 
@@ -249,59 +588,50 @@ impl StreamPlatformHooks for ServerPlatformHooks {
         slot_id: &'a str,
         account: &'a Account,
         cfg: &'a StreamConfig,
-    ) -> BoxFuture<'a, P9xResult<(String, Option<u16>)>> {
+    ) -> BoxFuture<'a, P9xResult<ResolvedStreamTarget>> {
         let slot_id = slot_id.to_string();
         let account = account.clone();
         let cfg = cfg.clone();
         Box::pin(async move {
-            if account.platform == "tiktok" && account.auth_type == "cookies" {
-                let cookies_abs = self.store.account_cookies_abs_path(&account);
-                let res = if cfg.quality == "720p30" {
-                    "720x1280"
-                } else {
-                    "1080x1920"
-                };
-                let (url, port) = create_tiktok_live_target(
-                    &self.tiktok,
-                    &self.vpn,
-                    self.use_vpn,
-                    &slot_id,
-                    &cookies_abs,
-                    &cfg.tiktok_title,
-                    &cfg.topic_id,
-                    "",
-                    res,
-                )
-                .await?;
-                return Ok((url, Some(port)));
-            }
-            let server = account.rtmp_server.trim_end_matches('/');
-            let key = account.stream_key.trim();
-            if server.is_empty() || key.is_empty() {
-                return Err(P9xError::BadRequest(
-                    "Cuenta sin servidor RTMP o Stream Key configurados".into(),
-                ));
-            }
-            Ok((format!("{server}/{key}"), None))
+            let res = match cfg.quality.as_str() {
+                "480p30" => "480x854",
+                "720p30" => "720x1280",
+                _ => "1080x1920",
+            };
+            resolve_account_rtmp_target(
+                &self.store,
+                &self.tiktok,
+                &self.vpn,
+                self.use_vpn,
+                &slot_id,
+                &account,
+                cfg.use_vpn,
+                &cfg.tiktok_title,
+                &cfg.topic_id,
+                res,
+            )
+            .await
         })
     }
 
-    fn on_stream_stopped<'a>(&'a self, slot_id: &'a str, account: &'a Account) -> BoxFuture<'a, ()> {
+    fn on_stream_stopped<'a>(
+        &'a self,
+        slot_id: &'a str,
+        account: &'a Account,
+        used_vpn: bool,
+    ) -> BoxFuture<'a, ()> {
         let slot_id = slot_id.to_string();
         let account = account.clone();
-        let is_tiktok_cookies = account.platform == "tiktok" && account.auth_type == "cookies";
         Box::pin(async move {
-            if is_tiktok_cookies {
-                let cookies_abs = self.store.account_cookies_abs_path(&account);
-                end_tiktok_live_target(
-                    &self.tiktok,
-                    &self.vpn,
-                    self.use_vpn,
-                    &slot_id,
-                    Some(&cookies_abs),
-                )
-                .await;
-            }
+            end_account_rtmp_target(
+                &self.store,
+                &self.tiktok,
+                &self.vpn,
+                &slot_id,
+                &account,
+                used_vpn,
+            )
+            .await;
         })
     }
 
@@ -584,6 +914,16 @@ impl YouTubeZendriverHook for ServerYouTubeZendriver {
 
 // ── Shared Application State ─────────────────────────────────────────────────
 
+#[derive(Debug, Clone, Default)]
+pub struct WatchdogRuntimeState {
+    pub consecutive_failures: u32,
+    pub failover_count: u32,
+    pub last_check_at: Option<String>,
+    pub last_failover_at: Option<String>,
+    pub last_failover_instant: Option<std::time::Instant>,
+    pub last_result: String,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub paths: AppPaths,
@@ -593,6 +933,7 @@ pub struct AppState {
     pub safety: Arc<SafetyMonitor>,
     pub vtuber: Arc<VtuberStore>,
     pub vpn: Arc<VpnManager>,
+    pub vpn_watchdog_runtime: Arc<std::sync::Mutex<WatchdogRuntimeState>>,
     pub llm: LlmClient,
     pub tts: TtsClient,
     pub tiktok: Arc<TikTokManager>,
@@ -611,6 +952,7 @@ pub struct AppState {
     pub live_goal_lock: Arc<tokio::sync::Mutex<()>>,
     pub schedule_tick: Arc<tokio::sync::Mutex<()>>,
     pub growth_upload_lock: Arc<tokio::sync::Mutex<()>>,
+    pub yt_analytics_lock: Arc<tokio::sync::Mutex<()>>,
     pub cdrama: Arc<CdramaEngine>,
     pub cdrama_operation: Arc<tokio::sync::Mutex<()>>,
     pub cdrama_ingest: Arc<std::sync::Mutex<serde_json::Value>>,
@@ -709,11 +1051,18 @@ impl AppState {
             paths.data_dir.join("facebook_reels_state.json"),
             paths.clips_out_dir.clone(),
         ));
-        let kids_shorts = Arc::new(KidsShortsBridge::new(
-            &paths,
-            bus.clone(),
-            Some(Arc::new(ServerYouTubeZendriver)),
-        ));
+        let kids_shorts = Arc::new(
+            KidsShortsBridge::new(
+                &paths,
+                bus.clone(),
+                Some(Arc::new(ServerYouTubeZendriver)),
+            )
+            .with_log_sink(Arc::new(|level, message| match level {
+                "error" => tracing::error!(target: "kids_shorts", "{message}"),
+                "warn" => tracing::warn!(target: "kids_shorts", "{message}"),
+                _ => tracing::info!(target: "kids_shorts", "{message}"),
+            })),
+        );
         let remotion = Arc::new(RemotionStudioBridge::new(
             paths.clone(),
             bus.clone(),
@@ -731,6 +1080,10 @@ impl AppState {
             safety,
             vtuber,
             vpn,
+            vpn_watchdog_runtime: Arc::new(std::sync::Mutex::new(WatchdogRuntimeState {
+                last_result: "idle".into(),
+                ..Default::default()
+            })),
             llm,
             tts,
             tiktok,
@@ -749,6 +1102,7 @@ impl AppState {
             live_goal_lock: Arc::new(tokio::sync::Mutex::new(())),
             schedule_tick: Arc::new(tokio::sync::Mutex::new(())),
             growth_upload_lock: Arc::new(tokio::sync::Mutex::new(())),
+            yt_analytics_lock: Arc::new(tokio::sync::Mutex::new(())),
             cdrama,
             cdrama_operation: Arc::new(tokio::sync::Mutex::new(())),
             cdrama_ingest: Arc::new(std::sync::Mutex::new(serde_json::json!({ "running": false }))),
@@ -758,6 +1112,66 @@ impl AppState {
             use_vpn,
             shutdown_tx,
         })
+    }
+
+    pub fn vpn_watchdog_snapshot(&self) -> serde_json::Value {
+        let cfg = self.store.snapshot().vpn_watchdog;
+        let events = self.vpn.watchdog_state().events;
+        let rt = self
+            .vpn_watchdog_runtime
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let state_obj = serde_json::json!({
+            "consecutiveFailures": rt.consecutive_failures,
+            "failoverCount": rt.failover_count,
+            "lastCheckAt": rt.last_check_at,
+            "lastFailoverAt": rt.last_failover_at,
+            "lastResult": if rt.last_result.is_empty() { "idle" } else { &rt.last_result },
+            "events": events,
+        });
+        serde_json::json!({
+            "config": cfg,
+            "state": state_obj,
+            "consecutiveFailures": rt.consecutive_failures,
+            "failoverCount": rt.failover_count,
+            "lastCheckAt": rt.last_check_at,
+            "lastFailoverAt": rt.last_failover_at,
+            "lastResult": if rt.last_result.is_empty() { "idle" } else { &rt.last_result },
+            "events": state_obj["events"],
+        })
+    }
+
+    /// Re-wires `StreamManager` hooks after tests swap `state.vpn` or `state.use_vpn`.
+    #[cfg(test)]
+    pub fn sync_stream_hooks(&mut self) {
+        let hooks = Arc::new(ServerPlatformHooks {
+            store: self.store.clone(),
+            paths: self.paths.clone(),
+            tiktok: self.tiktok.clone(),
+            vpn: self.vpn.clone(),
+            use_vpn: self.use_vpn,
+        });
+        self.streams = Arc::new(StreamManager::new(
+            self.store.clone(),
+            self.bus.clone(),
+            Some(hooks),
+        ));
+    }
+
+    /// Returns accounts from `config.json` plus read-only YouTube channel projections from
+    /// `youtube_accounts.json` (`source: "kids_shorts_oauth"`), without exposing secrets or
+    /// mutating `AccountStore`.
+    pub fn list_unified_accounts_safe(&self) -> Vec<p9x_core::AccountSafe> {
+        let mut accounts = self.store.list_accounts_safe();
+        let existing_ids: std::collections::HashSet<String> =
+            accounts.iter().map(|a| a.id.clone()).collect();
+        for yt in self.kids_shorts.projected_youtube_accounts() {
+            if !existing_ids.contains(&yt.id) {
+                accounts.push(yt);
+            }
+        }
+        accounts
     }
 
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
@@ -774,7 +1188,7 @@ impl AppState {
             "danceStyles": CATALOG["danceStyles"],
             "ok": true,
             "version": "3.0.0-rust",
-            "accounts": self.store.list_accounts_safe(),
+            "accounts": self.list_unified_accounts_safe(),
             "savedPresets": cfg.saved_presets,
             "presets": cfg.saved_presets,
             "donationDefaults": cfg.donation_defaults,
@@ -800,11 +1214,59 @@ impl AppState {
             "facebook": self.facebook.get_state_snapshot(),
             "kidsShorts": self.kids_shorts.get_state_snapshot(),
             "remotion": self.remotion.get_state(),
-            "vpnWatchdog": cfg.vpn_watchdog,
+            "vpnWatchdog": self.vpn_watchdog_snapshot(),
             "lastConfig": cfg.last_config,
             "pinEnabled": self.store.is_pin_enabled(),
             "useTikTokVpn": self.use_vpn,
             "system": crate::sse::read_system_telemetry(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_live_use_vpn_respects_strict_precedence() {
+        // Platform defaults when neither request nor account specifies use_vpn
+        assert!(resolve_live_use_vpn(None, None, "tiktok", true));
+        assert!(!resolve_live_use_vpn(None, None, "tiktok", false));
+        assert!(!resolve_live_use_vpn(None, None, "youtube", true));
+        assert!(!resolve_live_use_vpn(None, None, "kick", true));
+
+        // Account override beats platform default
+        assert!(!resolve_live_use_vpn(None, Some(false), "tiktok", true));
+        assert!(resolve_live_use_vpn(None, Some(true), "youtube", false));
+
+        // Request override beats account override
+        assert!(resolve_live_use_vpn(Some(true), Some(false), "tiktok", false));
+        assert!(!resolve_live_use_vpn(Some(false), Some(true), "youtube", true));
+    }
+
+    #[test]
+    fn build_proxy_only_args_matches_vpnd_allowlist() {
+        let args = build_proxy_only_args(
+            "rtmp://a.rtmp.youtube.com/live2/fixture-key",
+            "stream_123",
+            "10.200.9.2",
+            19352,
+            "1080x1920",
+        );
+        assert_eq!(
+            args,
+            vec![
+                "--proxy-only",
+                "rtmp://a.rtmp.youtube.com/live2/fixture-key",
+                "--session-id",
+                "stream_123",
+                "--listen-host",
+                "10.200.9.2",
+                "--listen-port",
+                "19352",
+                "--resolution",
+                "1080x1920",
+            ]
+        );
     }
 }

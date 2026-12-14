@@ -6162,3 +6162,207 @@ body:has(.panel-notice-error.is-visible) #statusNotice { opacity: 0; }
     min-height: 44px;
   }
 }
+
+/* Phase 3: Explicit VPN route badges & diagnostic launch error banners */
+.route-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.35));
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--text-primary, #f1f5f9);
+  max-width: 100%;
+  white-space: nowrap;
+}
+.route-pill-vpn {
+  border-color: rgba(16, 185, 129, 0.55);
+  background: rgba(16, 185, 129, 0.16);
+  color: #6ee7b7;
+}
+.route-pill-direct {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.16);
+  color: #fcd34d;
+}
+.route-pill-err {
+  border-color: rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+}
+html[data-theme="light"] .route-pill-vpn {
+  background: rgba(16, 185, 129, 0.14);
+  color: #065f46;
+  border-color: rgba(5, 150, 105, 0.45);
+}
+html[data-theme="light"] .route-pill-direct {
+  background: rgba(245, 158, 11, 0.14);
+  color: #92400e;
+  border-color: rgba(217, 119, 6, 0.45);
+}
+html[data-theme="light"] .route-pill-err {
+  background: rgba(239, 68, 68, 0.12);
+  color: #991b1b;
+  border-color: rgba(220, 38, 38, 0.45);
+}
+
+.live-error-banner {
+  margin: 8px 0 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(239, 68, 68, 0.55);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fecaca;
+  font-size: 0.84rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+.live-error-banner strong {
+  display: block;
+  margin-bottom: 3px;
+  color: #fee2e2;
+}
+.live-error-banner-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+html[data-theme="light"] .live-error-banner {
+  background: rgba(239, 68, 68, 0.08);
+  border-color: rgba(220, 38, 38, 0.45);
+  color: #7f1d1d;
+}
+html[data-theme="light"] .live-error-banner strong {
+  color: #991b1b;
+}
+
+/* === Kids Shorts Fase 2 + Cuentas YouTube proyectadas === */
+.ks-produce-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.ks-produce-actions > .btn {
+  flex: 1 1 180px;
+}
+
+.ks-wrap-text,
+.activity-row .act-msg,
+#ksLiveJobBanner,
+.account-card .acc-cookie-meta,
+.ks-oauth-card .error-text {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  min-width: 0;
+}
+
+.ks-video-player-wrap {
+  position: relative;
+}
+.ks-video-player-wrap.is-no-thumb {
+  background: linear-gradient(155deg, #0b1120 0%, #1e293b 100%);
+}
+.ks-video-poster-placeholder {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 1;
+  pointer-events: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.03em;
+  background: rgba(15, 23, 42, 0.78);
+  color: #e2e8f0;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+}
+
+.ks-video-reveal,
+.ks-video-desc,
+.ks-video-qa-note {
+  font-size: 0.72rem;
+  line-height: 1.38;
+  color: var(--text-muted);
+}
+.ks-video-qa-note {
+  color: var(--accent-primary);
+}
+.ks-vid-meta-drawer {
+  margin-top: 6px;
+}
+.ks-vid-meta-drawer summary {
+  font-size: 0.74rem;
+  cursor: pointer;
+}
+.ks-vid-meta-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+}
+.ks-vid-meta-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+.ks-vid-meta-fields input,
+.ks-vid-meta-fields select,
+.ks-vid-meta-fields textarea {
+  width: 100%;
+  font-size: 0.76rem;
+  padding: 5px 7px;
+}
+
+.account-card.is-projected-yt {
+  border-left: 3px solid var(--accent-primary);
+}
+.acc-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.acc-title-row h3 {
+  margin: 0;
+}
+.acc-origin-badge {
+  font-size: 0.7rem;
+}
+.acc-cookie-meta.acc-cookie-meta-warn {
+  color: #fbbf24;
+}
+
+.cookies-detect-box.detect-warn {
+  border-color: rgba(245, 158, 11, 0.5);
+  background: rgba(245, 158, 11, 0.12);
+  color: #fde68a;
+}
+
+html[data-theme="light"] .cookies-detect-box.detect-warn {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(217, 119, 6, 0.45);
+  color: #92400e;
+}
+html[data-theme="light"] .acc-cookie-meta.acc-cookie-meta-warn {
+  color: #92400e;
+}
+html[data-theme="light"] .activity-row.lvl-ok .act-msg {
+  color: #15803d;
+}
+html[data-theme="light"] .activity-row.lvl-warn .act-msg {
+  color: #b45309;
+}
+html[data-theme="light"] .activity-row.lvl-error .act-msg {
+  color: #b91c1c;
+}

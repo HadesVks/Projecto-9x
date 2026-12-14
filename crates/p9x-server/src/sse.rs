@@ -164,25 +164,65 @@ pub async fn sse_overlay(
 }
 
 pub async fn tick_live_schedules(state: &AppState) -> p9x_core::P9xResult<Vec<String>> {
+    tick_live_schedules_at(state, chrono::Utc::now()).await
+}
+
+pub async fn tick_live_schedules_at(
+    state: &AppState,
+    now: chrono::DateTime<chrono::Utc>,
+) -> p9x_core::P9xResult<Vec<String>> {
     let _guard = state.schedule_tick.try_lock()
         .map_err(|_| p9x_core::P9xError::Conflict("Ya se está evaluando la programación.".into()))?;
     let mut started = Vec::new();
-    let now = chrono::Utc::now();
-    for sched in state.store.list_live_schedules() {
-        if !sched.enabled {
+    for mut sched in state.store.list_live_schedules() {
+        let in_win = sched.enabled
+            && is_within_schedule_window(
+                &sched.start_time,
+                &sched.end_time,
+                &sched.days_of_week,
+                now,
+            );
+
+        if !in_win {
+            if let Some(active_id) = sched.active_stream_id.clone() {
+                if state.streams.is_stream_active(&active_id) {
+                    let _ = state.streams.stop_stream(&active_id).await;
+                }
+                sched.active_stream_id = None;
+                sched.last_stopped_at = Some(now.to_rfc3339());
+                let _ = state.store.upsert_live_schedule(sched);
+            }
             continue;
         }
-        let in_win = is_within_schedule_window(
-            &sched.start_time,
-            &sched.end_time,
-            &sched.days_of_week,
-            now,
-        );
-        if in_win && !state.streams.is_account_in_use(&sched.account_id)
+
+        if let Some(ref active_id) = sched.active_stream_id {
+            if state.streams.is_stream_active(active_id) {
+                continue;
+            }
+            sched.active_stream_id = None;
+        }
+
+        if !state.streams.is_account_in_use(&sched.account_id)
             && let Some(acc) = state.store.get_account_raw(&sched.account_id)
         {
+            let mode = if sched.mode.is_empty() {
+                "dance_party".to_string()
+            } else {
+                sched.mode.clone()
+            };
+            let dance_party = if mode == "dance_party" {
+                let style = if sched.dance_style.trim().is_empty() {
+                    "faction_war".to_string()
+                } else {
+                    sched.dance_style.trim().to_string()
+                };
+                Some(serde_json::json!({ "style": style }))
+            } else {
+                None
+            };
             let cfg = p9x_stream::StreamConfig {
                 account_id: acc.id.clone(),
+                extra_account_ids: sched.extra_account_ids.clone(),
                 source_url: sched.source_url.clone(),
                 tiktok_title: if sched.tiktok_title.is_empty() {
                     "Directo Interactivo | Projecto 9x".into()
@@ -190,24 +230,124 @@ pub async fn tick_live_schedules(state: &AppState) -> p9x_core::P9xResult<Vec<St
                     sched.tiktok_title.clone()
                 },
                 topic_id: sched.topic_id.clone(),
-                mode: if sched.mode.is_empty() {
-                    "dance_party".into()
-                } else {
-                    sched.mode.clone()
-                },
+                mode,
                 quality: if sched.quality.is_empty() {
                     "1080p30".into()
                 } else {
                     sched.quality.clone()
                 },
+                use_vpn: sched.use_vpn,
+                dance_party,
                 ..Default::default()
             };
-            let stream = state.streams.create_and_start_stream(cfg, acc).await?;
-            started.push(stream.id);
+            match state.streams.create_and_start_stream(cfg, acc).await {
+                Ok(stream) => {
+                    sched.active_stream_id = Some(stream.id.clone());
+                    sched.last_started_at = Some(now.to_rfc3339());
+                    sched.last_error.clear();
+                    let _ = state.store.upsert_live_schedule(sched);
+                    started.push(stream.id);
+                }
+                Err(err) => {
+                    let sched_name = sched.name.clone();
+                    sched.last_error = err.to_string();
+                    let _ = state.store.upsert_live_schedule(sched);
+                    tracing::warn!("Horario '{}' no pudo iniciar directo: {err}", sched_name);
+                }
+            }
         }
     }
     state.bus.emit("schedules_updated", serde_json::json!(state.store.list_live_schedules()));
     Ok(started)
+}
+
+/// Evaluates VPN tunnel health once and triggers `failover()` when `vpn_watchdog` is enabled,
+/// consecutive failures reach `fail_threshold`, and cooldown has elapsed.
+pub async fn evaluate_vpn_watchdog_once(state: &AppState) -> serde_json::Value {
+    let status_res = state.vpn.get_status_with_exit_ip(false).await;
+    if let Ok(ref status) = status_res {
+        state.bus.emit("vpn_status", status.clone());
+    }
+
+    let cfg = state.store.snapshot().vpn_watchdog;
+    if !cfg.enabled || state.vpn.is_manual_off() {
+        return state.vpn_watchdog_snapshot();
+    }
+
+    let now_iso = chrono::Utc::now().to_rfc3339();
+    let tun_up = status_res
+        .as_ref()
+        .ok()
+        .and_then(|s| s.get("tunUp").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+
+    if tun_up {
+        if let Ok(mut rt) = state.vpn_watchdog_runtime.lock() {
+            rt.consecutive_failures = 0;
+            rt.last_check_at = Some(now_iso);
+            rt.last_result = "ok".into();
+        }
+        let wd = state.vpn_watchdog_snapshot();
+        state.bus.emit("vpn_watchdog", wd.clone());
+        return wd;
+    }
+
+    let threshold = cfg.fail_threshold.max(1);
+    let cooldown = Duration::from_secs(cfg.cooldown_sec);
+    let (failures, should_failover) = {
+        let mut rt = state
+            .vpn_watchdog_runtime
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        rt.consecutive_failures = rt.consecutive_failures.saturating_add(1);
+        rt.last_check_at = Some(now_iso);
+        rt.last_result = "tun_down".into();
+        let cooldown_ok = rt
+            .last_failover_instant
+            .is_none_or(|last| last.elapsed() >= cooldown);
+        (rt.consecutive_failures, rt.consecutive_failures >= threshold && cooldown_ok)
+    };
+
+    state.vpn.record_watchdog_event(
+        "warn",
+        &format!("Túnel tun-p9x caído ({failures}/{threshold})"),
+    );
+
+    if should_failover {
+        match state.vpn.failover().await {
+            Ok(switched) => {
+                let profile = switched
+                    .get("activeProfileId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("desconocido");
+                state.vpn.record_watchdog_event(
+                    "info",
+                    &format!("Auto-failover completado hacia perfil '{profile}'"),
+                );
+                if let Ok(mut rt) = state.vpn_watchdog_runtime.lock() {
+                    rt.consecutive_failures = 0;
+                    rt.failover_count = rt.failover_count.saturating_add(1);
+                    rt.last_failover_at = Some(chrono::Utc::now().to_rfc3339());
+                    rt.last_failover_instant = Some(std::time::Instant::now());
+                    rt.last_result = format!("failover_ok:{profile}");
+                }
+                state.bus.emit("vpn_status", switched);
+            }
+            Err(err) => {
+                state
+                    .vpn
+                    .record_watchdog_event("error", &format!("Auto-failover falló: {err}"));
+                if let Ok(mut rt) = state.vpn_watchdog_runtime.lock() {
+                    rt.last_failover_instant = Some(std::time::Instant::now());
+                    rt.last_result = format!("failover_error:{err}");
+                }
+            }
+        }
+    }
+
+    let wd = state.vpn_watchdog_snapshot();
+    state.bus.emit("vpn_watchdog", wd.clone());
+    wd
 }
 
 /// Spawns all background Tokio schedulers (system telemetry, schedules, analytics flush, warmup/growth/facebook/kids-shorts).
@@ -258,15 +398,18 @@ pub fn spawn_background_tasks(state: AppState) {
         }
     });
 
-    // 5. VPN status & watchdog tick every 45s
+    // 5. VPN status & watchdog tick (honoring configured check_interval_sec)
     let st_vpn = state.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_secs(45));
         loop {
-            tick.tick().await;
-            if let Ok(status) = st_vpn.vpn.get_status_with_exit_ip(false).await {
-                st_vpn.bus.emit("vpn_status", status);
-            }
+            let interval_sec = st_vpn
+                .store
+                .snapshot()
+                .vpn_watchdog
+                .check_interval_sec
+                .clamp(20, 300);
+            tokio::time::sleep(Duration::from_secs(interval_sec)).await;
+            let _ = evaluate_vpn_watchdog_once(&st_vpn).await;
         }
     });
 

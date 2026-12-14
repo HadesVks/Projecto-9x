@@ -4,7 +4,9 @@
 
 use crate::device_gen::register_desktop_device_identifiers;
 use crate::headless::{CreateStreamParams, TikTokStreamClient, load_cookies_dict};
-use crate::sei_proxy::{SeiProxyConfig, SeiProxyHandle, SeiSignerParams, spawn_sei_proxy};
+use crate::sei_proxy::{
+    SeiProxyConfig, SeiProxyHandle, SeiSignerParams, spawn_sei_proxy, spawn_transparent_rtmp_relay,
+};
 use crate::streamlabs::{
     StreamlabsClient, exchange_code_for_token, generate_pkce_pair, load_token_from_file,
 };
@@ -370,6 +372,24 @@ fn is_tcp_listening(port: u16) -> bool {
     false
 }
 
+async fn wait_for_proxy_listening(port: u16, handle: &SeiProxyHandle, timeout_secs: u64) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    while std::time::Instant::now() < deadline {
+        if !handle.is_alive() {
+            return Err(format!(
+                "Proxy RTMP local se cerró al iniciar en el puerto {port}."
+            ));
+        }
+        if is_tcp_listening(port) {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    }
+    Err(format!(
+        "Proxy RTMP local no abrió el puerto {port} en {timeout_secs}s."
+    ))
+}
+
 fn kill_pid_graceful(pid: u32) {
     if !is_pid_alive(pid) {
         return;
@@ -661,7 +681,12 @@ impl TikTokManager {
                 .start_stream(&req.title, &req.category, &req.audience_type)
                 .await
                 .map_err(|e| e.to_string())?;
-            let session_data = serde_json::json!({
+            let (width, height) = req
+                .resolution
+                .split_once('x')
+                .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+                .unwrap_or((1080, 1920));
+            let mut session_data = serde_json::json!({
                 "session_id": sid,
                 "auth_mode": "streamlabs",
                 "token_file": tf.to_string_lossy(),
@@ -673,12 +698,42 @@ impl TikTokManager {
                 "share_url": "",
                 "owner_user_id": "",
                 "category": req.category,
-                "local_proxy_url": listen_url,
+                "local_proxy_url": if self.daemonize { listen_url.clone() } else { String::new() },
+                "rtmp_url": if self.daemonize { listen_url.clone() } else { sl.stream_url.clone() },
                 "listen_port": req.listen_port,
                 "created_at": chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
                 "status": "active",
             });
             atomic_write_json(&sfile, &session_data, Some(0o600)).map_err(|e| e.to_string())?;
+            if self.daemonize {
+                match self
+                    .spawn_detached_daemon(DaemonSessionParams {
+                        session_id: sid.clone(),
+                        cookies_path: None,
+                        room_id: String::new(),
+                        stream_id: sl.stream_id.clone(),
+                        device_id: String::new(),
+                        install_id: String::new(),
+                        listen_host,
+                        listen_port: req.listen_port,
+                        output_url: sl.stream_url.clone(),
+                        uid: String::new(),
+                        width,
+                        height,
+                    })
+                    .await
+                {
+                    Ok(pid) => {
+                        session_data["daemon_pid"] = serde_json::json!(pid);
+                        atomic_write_json(&sfile, &session_data, Some(0o600))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Err(err) => {
+                        self.end_live_room(&sid, None, Some(tf)).await;
+                        return Err(err);
+                    }
+                }
+            }
             return Ok(session_data);
         }
 
@@ -789,6 +844,13 @@ impl TikTokManager {
             xframe,
         );
 
+        if let Err(err) = wait_for_proxy_listening(req.listen_port, &proxy_handle, 12).await {
+            proxy_handle.stop();
+            self.end_live_room(&sid, Some(&cpath), req.token_file.as_deref())
+                .await;
+            return Err(err);
+        }
+
         let (hb_stop_tx, hb_stop_rx) = watch::channel(false);
         self.spawn_heartbeat_task(
             sid.clone(),
@@ -895,29 +957,48 @@ impl TikTokManager {
         ))
     }
 
-    /// Runs the detached SEI proxy + heartbeat daemon (invoked by `projecto-9x tiktok-daemon`).
+    /// Runs the detached SEI proxy / transparent RTMP relay + optional heartbeat daemon
+    /// (invoked by `projecto-9x tiktok-daemon`).
     pub async fn run_daemon_session(&self, params: DaemonSessionParams) -> Result<(), String> {
         let sid = safe_session_id(&params.session_id);
         let sfile = self.session_file(&sid);
-        let xframe = XFrameSign::from_paths(&self.paths);
-        let proxy_handle = spawn_sei_proxy(
-            SeiProxyConfig {
-                ffmpeg_bin: "/usr/bin/ffmpeg".to_string(),
-                listen_host: params.listen_host.clone(),
-                listen_port: params.listen_port,
-                output_url: params.output_url.clone(),
-                signer_params: SeiSignerParams {
-                    uid: params.uid.clone(),
-                    device_id: params.device_id.clone(),
-                    room_id: params.room_id.clone(),
-                    aid: "8311".to_string(),
-                    width: params.width,
-                    height: params.height,
+        let is_proxy_only = fs::read_to_string(&sfile)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("auth_mode").and_then(|m| m.as_str()).map(String::from))
+            .is_some_and(|m| m.eq_ignore_ascii_case("proxy_only") || m.eq_ignore_ascii_case("streamlabs"));
+        let use_transparent_relay =
+            is_proxy_only || (params.room_id.trim().is_empty() && params.uid.trim().is_empty());
+
+        let proxy_handle = if use_transparent_relay {
+            spawn_transparent_rtmp_relay(
+                "/usr/bin/ffmpeg".to_string(),
+                params.listen_host.clone(),
+                params.listen_port,
+                params.output_url.clone(),
+                300,
+            )
+        } else {
+            let xframe = XFrameSign::from_paths(&self.paths);
+            spawn_sei_proxy(
+                SeiProxyConfig {
+                    ffmpeg_bin: "/usr/bin/ffmpeg".to_string(),
+                    listen_host: params.listen_host.clone(),
+                    listen_port: params.listen_port,
+                    output_url: params.output_url.clone(),
+                    signer_params: SeiSignerParams {
+                        uid: params.uid.clone(),
+                        device_id: params.device_id.clone(),
+                        room_id: params.room_id.clone(),
+                        aid: "8311".to_string(),
+                        width: params.width,
+                        height: params.height,
+                    },
+                    listen_timeout_secs: 300,
                 },
-                listen_timeout_secs: 300,
-            },
-            xframe,
-        );
+                xframe,
+            )
+        };
 
         let mut hb_stop_tx_opt = None;
         if let Some(cpath) = params.cookies_path.clone()
@@ -1524,8 +1605,9 @@ impl TikTokManager {
                 .unwrap_or(19350);
             let listen_url = format!("rtmp://{}:{}/live/obs", listen_host.trim(), listen_port);
             let sid = safe_session_id(&session_id);
+            self.end_live_room(&sid, None, None).await;
             let sfile = self.session_file(&sid);
-            let session_data = serde_json::json!({
+            let mut session_data = serde_json::json!({
                 "session_id": sid,
                 "auth_mode": "proxy_only",
                 "stream_url": output_url,
@@ -1541,21 +1623,55 @@ impl TikTokManager {
                 .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
                 .unwrap_or((1080, 1920));
             if self.daemonize {
-                self.spawn_detached_daemon(DaemonSessionParams {
-                    session_id: sid,
-                    cookies_path: cookies,
-                    room_id: get_val("--room-id").unwrap_or_default(),
-                    stream_id: String::new(),
-                    device_id: String::new(),
-                    install_id: String::new(),
+                match self
+                    .spawn_detached_daemon(DaemonSessionParams {
+                        session_id: sid.clone(),
+                        cookies_path: cookies,
+                        room_id: String::new(),
+                        stream_id: String::new(),
+                        device_id: String::new(),
+                        install_id: String::new(),
+                        listen_host,
+                        listen_port,
+                        output_url,
+                        uid: String::new(),
+                        width,
+                        height,
+                    })
+                    .await
+                {
+                    Ok(pid) => {
+                        session_data["daemon_pid"] = serde_json::json!(pid);
+                        atomic_write_json(&sfile, &session_data, Some(0o600))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Err(err) => {
+                        self.end_live_room(&sid, None, None).await;
+                        return Err(err);
+                    }
+                }
+            } else {
+                let proxy_handle = spawn_transparent_rtmp_relay(
+                    "/usr/bin/ffmpeg".to_string(),
                     listen_host,
                     listen_port,
                     output_url,
-                    uid: String::new(),
-                    width,
-                    height,
-                })
-                .await?;
+                    300,
+                );
+                if let Err(err) = wait_for_proxy_listening(listen_port, &proxy_handle, 12).await {
+                    proxy_handle.stop();
+                    let _ = fs::remove_file(&sfile);
+                    return Err(err);
+                }
+                if let Ok(mut guard) = self.active_tasks.lock() {
+                    guard.insert(
+                        sid,
+                        ActiveSessionTasks {
+                            proxy: Some(proxy_handle),
+                            heartbeat_stop: None,
+                        },
+                    );
+                }
             }
             return Ok(session_data);
         }

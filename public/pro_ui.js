@@ -143,32 +143,44 @@
   }
 
   // --- 2. Simulcast Multi-Destino ---
-  function renderSimulcastBoxes() {
+  function renderSimulcastCheckboxes(containerId, excludeAccountId = '', selectedIds = []) {
+    const box = el(containerId);
+    if (!box) return;
+    const prefix = containerId === 'schedSimulcastBox' ? 'sim-sched' : 'sim-main';
     const allAccs = deps.getAccounts() || [];
-    const accounts = allAccs.filter((a) => a.platform !== 'tiktok');
-    const buildHtml = (prefix, selectedIds = []) => {
-      const selSet = new Set(selectedIds);
-      if (!accounts.length) {
-        return '<span class="hint">Agrega cuentas YouTube, Kick, Twitch o Facebook en Cuentas para activar Simulcast.</span>';
-      }
-      return accounts.map((acc) => `
+    const accounts = allAccs.filter((a) => a.id && a.id !== excludeAccountId);
+    const selSet = new Set(Array.isArray(selectedIds) ? selectedIds : []);
+    if (!accounts.length) {
+      box.innerHTML = '<span class="hint">Agrega más cuentas en "Mis Cuentas" para activar Simulcast.</span>';
+      return;
+    }
+    box.innerHTML = accounts.map((acc) => {
+      const accVpn = acc.useVpn ?? acc.use_vpn;
+      const routeLbl = accVpn === true ? 'p9x-vpn' : (accVpn === false ? 'directo' : (acc.platform === 'tiktok' ? 'p9x-vpn' : 'directo'));
+      return `
         <label class="checkbox-container simulcast-item">
           <input type="checkbox" class="${prefix}-cb" value="${esc(acc.id)}" ${selSet.has(acc.id) ? 'checked' : ''} />
-          <span><strong>${esc(acc.name)}</strong> <small class="hint">(${esc(acc.platform)})</small></span>
+          <span><strong>${esc(acc.name)}</strong> <small class="hint">(${esc(acc.platform)} · ${esc(routeLbl)})</small></span>
         </label>
-      `).join('');
-    };
+      `;
+    }).join('');
+  }
+
+  function renderSimulcastBoxes() {
+    const allAccs = deps.getAccounts() || [];
+    const mainExclude = el('accountSelect')?.value || '';
+    const schedExclude = el('schedAccountSelect')?.value || '';
 
     const mainBox = el('simulcastAccountsBox');
     if (mainBox) {
       const prev = getSelectedSimulcastIds('sim-main');
-      mainBox.innerHTML = buildHtml('sim-main', prev);
+      renderSimulcastCheckboxes('simulcastAccountsBox', mainExclude, prev);
     }
 
     const schedBox = el('schedSimulcastBox');
     if (schedBox) {
       const prev = getSelectedSimulcastIds('sim-sched');
-      schedBox.innerHTML = buildHtml('sim-sched', prev);
+      renderSimulcastCheckboxes('schedSimulcastBox', schedExclude, prev);
     }
 
     const schedAccSel = el('schedAccountSelect');
@@ -259,7 +271,9 @@
     if (el('ttsFollowTpl') && document.activeElement !== el('ttsFollowTpl')) el('ttsFollowTpl').value = cfg.followTemplate || '';
     if (el('ttsCooldownSec') && document.activeElement !== el('ttsCooldownSec')) el('ttsCooldownSec').value = String(cfg.cooldownSec || 5);
     if (el('ttsBlockedWords') && document.activeElement !== el('ttsBlockedWords')) {
-      el('ttsBlockedWords').value = (cfg.blockedWords || []).join(', ');
+      el('ttsBlockedWords').value = Array.isArray(cfg.blockedWords)
+        ? cfg.blockedWords.join(', ')
+        : String(cfg.blockedWords || '');
     }
 
     const feed = el('ttsRecentFeed');
@@ -518,6 +532,17 @@
     box.innerHTML = list.map((s) => {
       const acc = accMap.get(s.accountId);
       const daysTxt = (s.daysOfWeek || []).map((d) => DAY_NAMES[d] || '').join(' ');
+      const schedVpn = s.useVpn ?? s.use_vpn;
+      const effRoute = schedVpn === true
+        ? 'p9x-vpn'
+        : (schedVpn === false
+          ? 'direct'
+          : ((acc?.useVpn ?? acc?.use_vpn) === true
+            ? 'p9x-vpn'
+            : ((acc?.useVpn ?? acc?.use_vpn) === false
+              ? 'direct'
+              : (acc?.platform === 'tiktok' ? 'p9x-vpn' : 'direct'))));
+      const routePill = `<span class="route-pill ${effRoute === 'p9x-vpn' ? 'route-pill-vpn' : 'route-pill-direct'}">${effRoute === 'p9x-vpn' ? 'VPN (p9x-vpn)' : 'Directo'}</span>`;
       const statusBadge = s.activeStreamId
         ? `<span class="badge badge-running"><span class="dot"></span>En Vivo (${esc(s.activeStreamId)})</span>`
         : s.enabled
@@ -527,7 +552,7 @@
         <div class="growth-target-card" data-sched-id="${esc(s.id)}">
           <div class="growth-target-head">
             <div>
-              <strong>${esc(s.name)}</strong>
+              <strong>${esc(s.name)}</strong> ${routePill}
               <div class="growth-target-meta">
                 <span>Cuenta: <b>${esc(acc?.name || s.accountId)}</b></span>
                 <span>• Modo: <b>${esc(s.mode)}</b></span>
@@ -557,6 +582,8 @@
     if (el('schedTitle')) el('schedTitle').value = '';
     if (el('schedStartTime')) el('schedStartTime').value = '18:00';
     if (el('schedEndTime')) el('schedEndTime').value = '23:00';
+    if (el('schedUseVpn')) el('schedUseVpn').value = '';
+    renderSimulcastCheckboxes('schedSimulcastBox', el('schedAccountSelect')?.value || '', []);
     if (el('schedCancelBtn')) el('schedCancelBtn').style.display = 'none';
     if (el('schedSaveBtn')) el('schedSaveBtn').innerHTML = `${uiIcon('calendar')} Guardar Horario`;
   }
@@ -566,6 +593,8 @@
     if (button?.disabled) return;
     const editId = el('schedEditId')?.value?.trim() || '';
     const days = Array.from(document.querySelectorAll('#schedDaysRow input:checked')).map((i) => Number(i.value));
+    const rawSchedVpn = el('schedUseVpn')?.value || '';
+    const schedUseVpn = rawSchedVpn === 'true' ? true : (rawSchedVpn === 'false' ? false : null);
     const payload = {
       name: el('schedName')?.value?.trim() || 'Directo Programado',
       accountId: el('schedAccountSelect')?.value || '',
@@ -577,6 +606,7 @@
       danceStyle: el('schedDanceStyle')?.value || 'arena_royale',
       startTime: el('schedStartTime')?.value || '18:00',
       endTime: el('schedEndTime')?.value || '23:00',
+      useVpn: schedUseVpn,
       daysOfWeek: days.length ? days : [0, 1, 2, 3, 4, 5, 6]
     };
     if (document.documentElement.dataset.backend === 'rust' && payload.mode === 'roblox_live') {
@@ -696,6 +726,10 @@
     });
 
     // Schedules
+    el('schedAccountSelect')?.addEventListener('change', (e) => {
+      const prev = getSelectedSimulcastIds('sim-sched');
+      renderSimulcastCheckboxes('schedSimulcastBox', e.target.value || '', prev);
+    });
     el('schedMode')?.addEventListener('change', (e) => {
       const needsUrl = !['dance_party', 'roblox_live'].includes(e.target.value);
       if (el('schedSourceUrlGroup')) el('schedSourceUrlGroup').style.display = needsUrl ? 'block' : 'none';
@@ -735,6 +769,10 @@
         if (el('schedDanceStyle')) el('schedDanceStyle').value = sched.danceStyle || 'faction_war';
         if (el('schedStartTime')) el('schedStartTime').value = sched.startTime || '18:00';
         if (el('schedEndTime')) el('schedEndTime').value = sched.endTime || '23:00';
+        if (el('schedUseVpn')) {
+          const uv = sched.useVpn ?? sched.use_vpn;
+          el('schedUseVpn').value = uv === true ? 'true' : (uv === false ? 'false' : '');
+        }
         renderSimulcastCheckboxes('schedSimulcastBox', sched.accountId || '', Array.isArray(sched.extraAccountIds) ? sched.extraAccountIds : []);
         const dSet = new Set((sched.daysOfWeek || [0, 1, 2, 3, 4, 5, 6]).map(Number));
         document.querySelectorAll('#schedDaysRow input[type="checkbox"]').forEach((cb) => { cb.checked = dSet.has(Number(cb.value)); });
@@ -782,7 +820,8 @@
         state.vpnWatchdog = res.watchdog;
         renderVpnWatchdog();
         renderCommandCenter();
-        deps.notify?.(`VPN Auto-Failover ${res.config?.enabled ? 'ACTIVADO' : 'desactivado'}.`);
+        const wdEnabled = res.config?.enabled ?? res.watchdog?.config?.enabled;
+        deps.notify?.(`VPN Auto-Failover ${wdEnabled ? 'ACTIVADO' : 'desactivado'}.`);
       } catch (err) {
         deps.notify?.(err.message, true);
       }
@@ -931,6 +970,10 @@
     },
     getSelectedSimulcastIds() {
       return getSelectedSimulcastIds('sim-main');
+    },
+    setSelectedSimulcastIds(ids = []) {
+      const mainExclude = el('accountSelect')?.value || '';
+      renderSimulcastCheckboxes('simulcastAccountsBox', mainExclude, ids);
     }
   };
 })();

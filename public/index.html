@@ -557,6 +557,16 @@
                     <div id="streamNoAccountNotice" class="help-callout inline-empty-cta" style="display:none;"></div>
                   </div>
 
+                  <div class="form-group" id="streamUseVpnGroup">
+                    <label for="streamUseVpn">Enrutamiento de red (VPN)</label>
+                    <select id="streamUseVpn">
+                      <option value="" selected>Heredar de la cuenta</option>
+                      <option value="true">Con VPN (p9x-vpn)</option>
+                      <option value="false">Sin VPN (directo)</option>
+                    </select>
+                    <small id="streamRouteEffectiveHint" class="hint" style="display:block;margin-top:4px;"></small>
+                  </div>
+
                   <details class="adv-drawer" style="margin-bottom:8px;">
                     <summary>Transmitir a varias plataformas a la vez (opcional)</summary>
                     <div class="adv-drawer-body">
@@ -1039,6 +1049,8 @@
                   </div>
                 </details>
 
+                <div id="streamLaunchErrorBanner" class="live-error-banner" role="alert" style="display:none;"></div>
+
                 <button type="button" id="launchStreamBtn" class="btn btn-primary">
                   <svg class="ico" aria-hidden="true"><use href="#ico-play"/></svg>
                   <span>Iniciar Transmisión</span>
@@ -1136,8 +1148,18 @@
                           <option value="auto" selected>Auto (Intel VAAPI)</option>
                           <option value="x264">CPU libx264</option>
                         </select>
-                        <p class="rust-availability" id="monEncoderInfo">En Rust, FFmpeg selecciona VAAPI automáticamente y usa CPU si la aceleración no está disponible.</p>
+                        <p class="rust-availability" id="monEncoderInfo">Auto usa Intel VAAPI si está disponible; libx264 fuerza codificación por CPU.</p>
                       </div>
+                      <div class="form-group col-half">
+                        <label for="monUseVpn">Enrutamiento de red (VPN)</label>
+                        <select id="monUseVpn">
+                          <option value="" selected>Heredar de la cuenta</option>
+                          <option value="true">Con VPN (p9x-vpn)</option>
+                          <option value="false">Sin VPN (directo)</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div class="form-row">
                       <div class="form-group col-half">
                         <label for="monIntervalSec">Intervalo revisión (seg, mín. 30)</label>
                         <input type="number" id="monIntervalSec" value="60" min="30" max="600" />
@@ -1416,6 +1438,16 @@
                       <option value="itskacks">Itskacks (Kids Shorts OAuth)</option>
                     </select>
                   </div>
+                </div>
+
+                <div class="form-group" id="accUseVpnGroup">
+                  <label for="accUseVpn">Enrutamiento de red por defecto (VPN)</label>
+                  <select id="accUseVpn">
+                    <option value="" selected>Automático por plataforma (TikTok=p9x-vpn, otras=directo)</option>
+                    <option value="true">Con VPN (p9x-vpn)</option>
+                    <option value="false">Sin VPN (directo)</option>
+                  </select>
+                  <small class="hint" style="display:block;margin-top:4px;">Si la VPN está caída y se exige p9x-vpn, la emisión se bloquea (HTTP 503) sin fuga a la IP del host.</small>
                 </div>
 
                 <button type="button" id="saveAccountBtn" class="btn btn-primary">
@@ -3089,6 +3121,15 @@
                   </div>
 
                   <div class="form-group">
+                    <label for="schedUseVpn">Enrutamiento de red (VPN)</label>
+                    <select id="schedUseVpn">
+                      <option value="" selected>Heredar de la cuenta</option>
+                      <option value="true">Con VPN (p9x-vpn)</option>
+                      <option value="false">Sin VPN (directo)</option>
+                    </select>
+                  </div>
+
+                  <div class="form-group">
                     <label>Días de emisión</label>
                     <div id="schedDaysRow" class="days-pill-row">
                       <label class="day-pill"><input type="checkbox" value="1" checked /><span>L</span></label>
@@ -3187,6 +3228,24 @@
                   </div>
                 </div>
 
+                <div class="form-row" style="margin-bottom:10px;">
+                  <div class="form-group col-half">
+                    <label for="rbxUseVpnSelect">Enrutamiento de red (VPN)</label>
+                    <select id="rbxUseVpnSelect">
+                      <option value="" selected>Heredar de la cuenta</option>
+                      <option value="true">Con VPN (p9x-vpn)</option>
+                      <option value="false">Sin VPN (directo)</option>
+                    </select>
+                  </div>
+                  <div class="form-group col-half">
+                    <label for="rbxEncoderSelect">Codificador</label>
+                    <select id="rbxEncoderSelect">
+                      <option value="auto" selected>Auto (Intel VAAPI)</option>
+                      <option value="x264">CPU libx264</option>
+                    </select>
+                  </div>
+                </div>
+
                 <div class="form-group" style="margin-bottom:10px;">
                   <label for="rbxAudioModeSelect">Música del Directo (evita canciones chocando)</label>
                   <select id="rbxAudioModeSelect">
@@ -3195,6 +3254,8 @@
                     <option value="silent">🔇 Directo Sin Música (Solo video)</option>
                   </select>
                 </div>
+
+                <div id="rbxLiveErrorBanner" class="live-error-banner" role="alert" style="display:none;margin-bottom:10px;"></div>
 
                 <div id="rbxLiveGoalWrap" class="donation-box" style="margin-bottom:10px;padding:10px;">
                   <div class="donation-header" style="margin-bottom:6px;">
@@ -3651,9 +3712,14 @@
                       <span>Solo guardar MP4 local (no subir a YouTube todavía)</span>
                     </label>
 
-                    <button type="button" id="ksProduceNowBtn" class="btn btn-primary" style="width:100%;">
-                      Generar Short Ahora
-                    </button>
+                    <div class="ks-produce-actions">
+                      <button type="button" id="ksProduceNowBtn" class="btn btn-primary">
+                        Generar Short Ahora
+                      </button>
+                      <button type="button" id="ksCancelProduceBtn" class="btn btn-danger" style="display:none;">
+                        Cancelar producción
+                      </button>
+                    </div>
                   </form>
                 </section>
 
@@ -4306,13 +4372,13 @@
   <script defer src="growth_ui.js?v=20261212-f2"></script>
   <script defer src="pro_ui.js?v=20261212-panel"></script>
   <script defer src="roblox_ui.js?v=20261212-f2"></script>
-  <script defer src="kids_shorts_ui.js?v=20261212-f2"></script>
+  <script defer src="kids_shorts_ui.js?v=20261214-f2"></script>
   <script defer src="facebook_ui.js?v=20261212-estudio"></script>
   <script defer src="safety_ui.js?v=20261205v1"></script>
   <script defer src="warmup_ui.js?v=20261212-f2"></script>
   <script defer src="voice_studio_ui.js?v=20261205v1"></script>
   <script defer src="vtuber_ui.js?v=20261212-f2"></script>
-  <script defer src="hub_ui.js?v=20261212-f2"></script>
-  <script defer src="app.js?v=20261212-f2"></script>
+  <script defer src="hub_ui.js?v=20261214-f2"></script>
+  <script defer src="app.js?v=20261214-f2"></script>
 </body>
 </html>

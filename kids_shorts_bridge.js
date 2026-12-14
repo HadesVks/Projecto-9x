@@ -960,6 +960,17 @@ export class KidsShortsBridge extends EventEmitter {
         }
       }
       if (fs.existsSync(this.outputDir)) {
+        const now = Date.now();
+        for (const f of fs.readdirSync(this.outputDir)) {
+          if (!f.endsWith('.mp4.part')) continue;
+          const full = path.join(this.outputDir, f);
+          try {
+            const st = fs.statSync(full);
+            if (st.isFile() && (now - st.mtimeMs) > 15 * 60 * 1000) {
+              fs.unlinkSync(full);
+            }
+          } catch {}
+        }
         const cap = Math.max(5, Number(this.settings.maxOutputVideos) || 35);
         const mp4s = fs.readdirSync(this.outputDir)
           .filter((f) => f.endsWith('.mp4'))
@@ -1026,8 +1037,15 @@ export class KidsShortsBridge extends EventEmitter {
       this._pushLog('info', `Produciendo Short para '${safeAcc}' (plantilla=${template || 'auto'}, personaje=${character || 'auto'}${noUpload ? ', solo local' : ''})...`);
       this.emitState();
 
+      const envTimeout = Number(process.env.P9X_SHORTS_TIMEOUT_MS);
+      const timeoutMs = Number.isFinite(envTimeout) && envTimeout >= 60_000
+        ? Math.min(1_800_000, Math.floor(envTimeout))
+        : 600_000;
+
+      const managedPgroup = process.env.P9X_MANAGED_PGROUP === '1';
       const child = spawn('/usr/bin/python3', args, {
         cwd: this.baseDir,
+        detached: !managedPgroup,
         env: {
           ...process.env,
           PYTHONPATH: this.scriptsDir,
@@ -1036,24 +1054,48 @@ export class KidsShortsBridge extends EventEmitter {
       });
       this.activeChild = child;
 
+      const terminateChildTree = (signal) => {
+        if (!child || !child.pid) return;
+        if (!managedPgroup) {
+          try {
+            process.kill(-child.pid, signal);
+            return;
+          } catch {}
+        }
+        try { child.kill(signal); } catch {}
+      };
+
       let stdoutBuf = '';
       let stderrBuf = '';
+      let timedOut = false;
       const killTimer = setTimeout(() => {
-        try { child.kill('SIGTERM'); } catch {}
+        timedOut = true;
+        this._pushLog('error', `Timeout de producción (${Math.round(timeoutMs / 1000)}s) alcanzado; deteniendo motor Kids Shorts.`);
+        terminateChildTree('SIGTERM');
         const hardKill = setTimeout(() => {
           if (child.exitCode === null && child.signalCode === null) {
-            try { child.kill('SIGKILL'); } catch {}
+            terminateChildTree('SIGKILL');
           }
         }, 5000);
         if (typeof hardKill.unref === 'function') hardKill.unref();
-      }, 280000);
+      }, timeoutMs);
       killTimer.unref();
+
+      const inferLogLevel = (line, fallbackLvl) => {
+        if (/\b(?:ERROR|CRITICAL|Traceback|KeyError|RuntimeError|ValueError|Exception)\b/i.test(line)) {
+          return 'error';
+        }
+        if (/\bWARNING\b|⚠️/i.test(line)) {
+          return 'warn';
+        }
+        return fallbackLvl;
+      };
 
       const forwardLines = (chunk, lvl) => {
         const lines = String(chunk || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
         for (const line of lines) {
           if (line.startsWith('{') || line.startsWith('}') || line.startsWith('"')) continue;
-          this._pushLog(lvl, line);
+          this._pushLog(inferLogLevel(line, lvl), line);
         }
       };
 
@@ -1077,12 +1119,15 @@ export class KidsShortsBridge extends EventEmitter {
         reject(err);
       });
 
-      child.on('close', (code) => {
+      child.on('close', (code, signal) => {
         clearTimeout(killTimer);
         this.activeChild = null;
         if (code !== 0) {
           const tail = (stderrBuf || stdoutBuf).trim().split('\n').slice(-4).join(' | ');
-          return reject(new Error(`Error en motor Kids Shorts (exit ${code}): ${tail.slice(0, 260)}`));
+          const reason = timedOut
+            ? `timeout ${Math.round(timeoutMs / 1000)}s`
+            : (signal ? `signal ${signal}` : `exit ${code}`);
+          return reject(new Error(`Error en motor Kids Shorts (${reason}): ${tail.slice(0, 260)}`));
         }
         let parsed = null;
         const idx = stdoutBuf.lastIndexOf('Resultado:');
@@ -1111,6 +1156,7 @@ export class KidsShortsBridge extends EventEmitter {
       : [reqAcc === 'rotate' ? this.getNextRotationAccount() : reqAcc];
 
     this.isProducing = true;
+    this.cleanupDisk();
     this.emitState();
 
     // Ejecución asíncrona en background para no bloquear HTTP
@@ -1671,7 +1717,13 @@ export class KidsShortsBridge extends EventEmitter {
       this._schedTimer = null;
     }
     if (this.activeChild) {
-      try { this.activeChild.kill('SIGTERM'); } catch {}
+      const pid = this.activeChild.pid;
+      try {
+        if (pid) process.kill(-pid, 'SIGTERM');
+        else this.activeChild.kill('SIGTERM');
+      } catch {
+        try { this.activeChild.kill('SIGTERM'); } catch {}
+      }
       this.activeChild = null;
     }
     this.removeAllListeners();

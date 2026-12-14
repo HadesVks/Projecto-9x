@@ -16,11 +16,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
+
+fn shared_fonts() -> &'static FontBank {
+    static CACHED_FONTS: OnceLock<FontBank> = OnceLock::new();
+    CACHED_FONTS.get_or_init(FontBank::load_system)
+}
 
 pub const DANCE_W: u32 = FRAME_W;
 pub const DANCE_H: u32 = FRAME_H;
@@ -1025,13 +1030,13 @@ pub fn render_dance_preview_png(opts: &DancePreviewOptions) -> anyhow::Result<Ve
     }
 
     let renderer = WarRenderer3D::default();
-    let fonts = FontBank::load_system();
+    let fonts = shared_fonts();
     let mut canvas = Canvas::new(DANCE_W, DANCE_H);
     for _ in 0..18 {
         t_sim += 1.0 / 24.0;
         state.step(1.0 / 24.0, t_sim);
     }
-    state.render_frame(&mut canvas, &renderer, &fonts, t_sim);
+    state.render_frame(&mut canvas, &renderer, fonts, t_sim);
     state.vtuber.close();
     canvas.encode_png()
 }
@@ -1055,6 +1060,10 @@ impl DanceWorkerHandle {
 
 /// Spawn an in-process real-time frame loop piping raw `720x1280` RGBA frames into `sink`
 /// (typically FFmpeg's `ChildStdin`) and emitting SFX/TTS signals to `signal_tx`.
+///
+/// CPU rendering, physics simulation, and VTuber clip decoding execute on a dedicated OS thread
+/// (`p9x-dance-render`) outside Tokio's async worker pool, reusing 2 pre-allocated RGBA buffers
+/// across a bounded double-buffered channel so Tokio HTTP/SSE tasks are never blocked.
 pub fn spawn_dance_worker<W>(
     cfg: DanceConfig,
     mut sink: W,
@@ -1065,53 +1074,88 @@ where
 {
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<DanceEvent>();
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let stop_ref = stop_flag.clone();
+    let stop_render = stop_flag.clone();
+    let stop_writer = stop_flag.clone();
+
+    // Bounded double-buffered channel between dedicated render thread and async sink writer.
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Vec<u8>>(2);
+    let (recycle_tx, recycle_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let _ = recycle_tx.send(vec![0u8; DANCE_FRAME_BYTES]);
+    let _ = recycle_tx.send(vec![0u8; DANCE_FRAME_BYTES]);
+
+    let render_thread = std::thread::Builder::new()
+        .name("p9x-dance-render".to_string())
+        .spawn(move || {
+            let fps = cfg.fps.clamp(10, 30);
+            let frame_period = Duration::from_secs_f64(1.0 / (fps as f64));
+            let start = Instant::now();
+            let mut state = DanceWorldState::new(&cfg, 0.0);
+            let renderer = WarRenderer3D::default();
+            let fonts = shared_fonts();
+            let mut canvas = Canvas::new(DANCE_W, DANCE_H);
+            let mut last_now = 0.0f64;
+
+            while !stop_render.load(Ordering::Relaxed) {
+                let tick_start = Instant::now();
+                let now = start.elapsed().as_secs_f64();
+                let dt = (now - last_now).clamp(0.001, 0.12) as f32;
+                last_now = now;
+
+                while let Ok(ev) = event_rx.try_recv() {
+                    state.apply_event(ev, now);
+                }
+                state.step(dt, now);
+                state.render_frame(&mut canvas, &renderer, fonts, now);
+
+                let mut rgba_buf = recycle_rx
+                    .try_recv()
+                    .unwrap_or_else(|_| vec![0u8; DANCE_FRAME_BYTES]);
+                if rgba_buf.len() != DANCE_FRAME_BYTES {
+                    rgba_buf.resize(DANCE_FRAME_BYTES, 0);
+                }
+                canvas.write_rgba_into(&mut rgba_buf);
+
+                if let Some(tx) = &signal_tx {
+                    for sig in state.drain_signals() {
+                        let _ = tx.send(sig);
+                    }
+                } else {
+                    let _ = state.drain_signals();
+                }
+
+                if frame_tx.blocking_send(rgba_buf).is_err() {
+                    break;
+                }
+
+                let elapsed = tick_start.elapsed();
+                if elapsed < frame_period && !stop_render.load(Ordering::Relaxed) {
+                    std::thread::sleep(frame_period - elapsed);
+                }
+            }
+            state.vtuber.close();
+        });
 
     let join_handle = tokio::spawn(async move {
-        let fps = cfg.fps.clamp(10, 30);
-        let frame_period = Duration::from_secs_f64(1.0 / (fps as f64));
-        let start = Instant::now();
-        let mut state = DanceWorldState::new(&cfg, 0.0);
-        let renderer = WarRenderer3D::default();
-        let fonts = FontBank::load_system();
-        let mut canvas = Canvas::new(DANCE_W, DANCE_H);
-        let mut rgba_buf = vec![0u8; DANCE_FRAME_BYTES];
         let mut frames_written: u64 = 0;
-        let mut last_now = 0.0f64;
-
-        while !stop_ref.load(Ordering::Relaxed) {
-            let tick_start = Instant::now();
-            let now = start.elapsed().as_secs_f64();
-            let dt = (now - last_now).clamp(0.001, 0.12) as f32;
-            last_now = now;
-
-            while let Ok(ev) = event_rx.try_recv() {
-                state.apply_event(ev, now);
+        while let Some(rgba_buf) = frame_rx.recv().await {
+            if stop_writer.load(Ordering::Relaxed) {
+                break;
             }
-            state.step(dt, now);
-            state.render_frame(&mut canvas, &renderer, &fonts, now);
-            canvas.write_rgba_into(&mut rgba_buf);
-
-            if let Some(tx) = &signal_tx {
-                for sig in state.drain_signals() {
-                    let _ = tx.send(sig);
-                }
-            } else {
-                let _ = state.drain_signals();
-            }
-
             if sink.write_all(&rgba_buf).await.is_err() {
+                stop_writer.store(true, Ordering::Relaxed);
                 break;
             }
             frames_written += 1;
-
-            let elapsed = tick_start.elapsed();
-            if elapsed < frame_period {
-                tokio::time::sleep(frame_period - elapsed).await;
-            }
+            let _ = recycle_tx.send(rgba_buf);
         }
-        state.vtuber.close();
+        // Drop receiver first so any blocked `frame_tx.blocking_send` exits immediately.
+        drop(frame_rx);
+        stop_writer.store(true, Ordering::Relaxed);
         let _ = sink.flush().await;
+
+        if let Ok(th) = render_thread {
+            let _ = tokio::task::spawn_blocking(move || th.join()).await;
+        }
         Ok(frames_written)
     });
 
@@ -1119,5 +1163,47 @@ where
         event_tx,
         stop_flag,
         join_handle,
+    }
+}
+
+#[cfg(test)]
+mod worker_perf_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dance_preview_spawn_blocking_latency_and_tokio_responsiveness() {
+        // Warm cached FontBank once
+        let _ = shared_fonts();
+
+        let opts = DancePreviewOptions {
+            style: "arena_royale".into(),
+            lang: "es".into(),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let preview_task = tokio::task::spawn_blocking(move || render_dance_preview_png(&opts));
+
+        // Tokio timer task must tick freely while preview renders in blocking pool.
+        let ping_start = Instant::now();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let ping_elapsed = ping_start.elapsed();
+
+        let png = preview_task
+            .await
+            .expect("join blocking")
+            .expect("render png");
+        let render_elapsed = t0.elapsed();
+
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(png.len() > 4_000);
+        // Debug build on i5-8250U (1.6GHz): bounded sanity threshold (<10s) and responsive Tokio timer (<250ms).
+        assert!(
+            ping_elapsed < Duration::from_millis(250),
+            "Tokio executor blocked during dance_preview: {ping_elapsed:?}"
+        );
+        assert!(
+            render_elapsed < Duration::from_secs(10),
+            "dance_preview exceeded bounded latency: {render_elapsed:?}"
+        );
     }
 }

@@ -388,13 +388,18 @@
     if (liveBadge) {
       if (activeLive) {
         const fps = activeLive.stats?.fps ? ` · ${activeLive.stats.fps} fps` : '';
+        const routeTxt = activeLive.effectiveRoute ? ` · ${activeLive.effectiveRoute}` : '';
         liveBadge.textContent = activeLive.status === 'running'
-          ? `🔴 EN VIVO (${activeLive.id}${fps})`
-          : `⏳ ${activeLive.status.toUpperCase()} (${activeLive.id})`;
+          ? `🔴 EN VIVO (${activeLive.id}${fps}${routeTxt})`
+          : `⏳ ${activeLive.status.toUpperCase()} (${activeLive.id}${routeTxt})`;
         liveBadge.className = 'tag tag-accent';
       } else if (isIngestLive) {
         const accLbl = lastIngest?.accountName ? ` · ${lastIngest.accountName}` : '';
-        liveBadge.textContent = `🔴 EN VIVO${accLbl}`;
+        const routeLbl = lastIngest?.effectiveRoute
+          ? ` · ${lastIngest.effectiveRoute === 'p9x-vpn' ? `p9x-vpn${lastIngest.proxyPort ? `:${lastIngest.proxyPort}` : ''}` : 'directo'}`
+          : '';
+        const encLbl = lastIngest?.encoder ? ` · ${lastIngest.encoder}` : '';
+        liveBadge.textContent = `🔴 EN VIVO${accLbl}${routeLbl}${encLbl}`;
         liveBadge.className = 'tag tag-accent';
       } else {
         liveBadge.textContent = 'Directo: apagado';
@@ -403,6 +408,31 @@
     }
     if (goBtn) goBtn.disabled = Boolean(activeLive || isIngestLive) || !hasAccount;
     if (stopBtn) stopBtn.disabled = !activeLive && !isIngestLive;
+  }
+
+  function renderRobloxLiveError(err) {
+    const box = el('rbxLiveErrorBanner');
+    if (!box) return;
+    if (!err) {
+      box.style.display = 'none';
+      box.innerHTML = '';
+      return;
+    }
+    const isVpnDown = Boolean(err.vpnDown || (err.status === 503 && /vpn|tun-p9x/i.test(String(err.message || ''))));
+    const title = isVpnDown
+      ? 'HTTP 503 · VPN (p9x-vpn) caída — emisión Roblox bloqueada sin fuga a IP local'
+      : `Error al iniciar Roblox Live${err.status ? ` (HTTP ${err.status})` : ''}`;
+    box.innerHTML = `
+      <strong>${esc(title)}</strong>
+      <div>${esc(err.message || 'No se pudo iniciar la transmisión de Roblox.')}</div>
+      ${isVpnDown ? `
+        <div class="live-error-banner-actions">
+          <button type="button" class="btn btn-sm btn-accent-sm" data-rbx-err-act="open-vpn">Abrir VPN y Red</button>
+          <button type="button" class="btn btn-sm btn-neutral-sm" data-rbx-err-act="force-direct">Usar Sin VPN (directo)</button>
+        </div>
+      ` : ''}
+    `;
+    box.style.display = 'block';
   }
 
   function renderMainDonorBox() {
@@ -660,12 +690,17 @@
     const audioMode = el('rbxAudioModeSelect')?.value || 'web_dj';
     const track = el('rbxWebMusicSelect')?.value || '';
     const webMusicVolume = parsePct(el('rbxWebVolRange')?.value, 65);
+    const rawRbxVpn = el('rbxUseVpnSelect')?.value || '';
+    const useVpnOverride = rawRbxVpn === 'true' ? true : (rawRbxVpn === 'false' ? false : null);
+    const encoder = el('rbxEncoderSelect')?.value || 'auto';
     const payload = {
       accountId,
+      ...(useVpnOverride !== null ? { useVpn: useVpnOverride } : {}),
       extraAccountIds,
       tiktokTitle: el('rbxLiveTitleInput')?.value.trim() || 'Roblox Skin Rating Live',
       layout: el('rbxLiveLayoutSelect')?.value || 'vertical_letterbox',
       quality: el('rbxLiveQualitySelect')?.value || '720p30',
+      encoder,
       audioMode,
       mixMusic: audioMode === 'web_dj',
       musicTrack: track,
@@ -690,6 +725,7 @@
     };
     const btn = el('rbxGoLiveBtn');
     if (btn) btn.disabled = true;
+    renderRobloxLiveError(null);
     try {
       const data = await deps.apiJson('/api/roblox/go-live', {
         method: 'POST',
@@ -708,8 +744,10 @@
         if (audio && !audio.paused) audio.pause();
       }
       const simTxt = extraAccountIds.length > 0 ? ` + ${extraAccountIds.length} Simulcast` : '';
-      deps.notify(`Directo de Roblox iniciado hacia ${platLabel}${simTxt}.`);
+      const routeTxt = data.ingest?.effectiveRoute ? ` [${data.ingest.effectiveRoute}]` : '';
+      deps.notify(`Directo de Roblox iniciado hacia ${platLabel}${simTxt}${routeTxt}.`);
     } catch (err) {
+      renderRobloxLiveError(err);
       deps.notify(err.message, true);
       if (btn) btn.disabled = false;
     }
@@ -962,6 +1000,19 @@
     if (bound) return;
     bound = true;
     el('rbxGoLiveBtn')?.addEventListener('click', goLiveRoblox);
+    el('rbxUseVpnSelect')?.addEventListener('change', () => renderRobloxLiveError(null));
+    el('rbxLiveErrorBanner')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-rbx-err-act]');
+      if (!btn) return;
+      const act = btn.dataset.rbxErrAct;
+      if (act === 'open-vpn') {
+        window.Projecto9xHub?.openPlatform?.('system', 'vpn');
+      } else if (act === 'force-direct' && el('rbxUseVpnSelect')) {
+        el('rbxUseVpnSelect').value = 'false';
+        renderRobloxLiveError(null);
+        deps.notify?.('Roblox cambiado a Sin VPN (directo). Puedes pulsar Poner Roblox en Vivo.');
+      }
+    });
     el('rbxNativeGiftGoal')?.addEventListener('change', syncPlatformHints);
     el('rbxGoalTier3Select')?.addEventListener('change', () => {
       const isCorgi = el('rbxGoalTier3Select')?.value === 'corgi';

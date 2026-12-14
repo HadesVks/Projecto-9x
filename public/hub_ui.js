@@ -531,28 +531,48 @@
     if (platformId === 'youtube') {
       const ks = hubState.kidsShorts || {};
       const ksEnabled = Boolean(ks.settings?.enabled);
-      const ksTotal = Number(ks.totalProduced || 0);
+      const ksTotal = Number(ks.totalProduced ?? ks.videos?.length ?? 0);
+      const ksToday = Number(ks.producedToday ?? 0);
       const ksVideos = Array.isArray(ks.videos) ? ks.videos.length : 0;
-      const ksOAuthOk = Array.isArray(ks.channels) ? ks.channels.filter((c) => c.connected).length : 0;
+      const ksPending = Number(ks.pendingUploadCount ?? 0);
+      const ksChannels = Array.isArray(ks.channels) ? ks.channels : [];
       const ytAccs = accounts.filter((a) => a.platform === 'youtube');
+      const ytProjected = ytAccs.filter((a) => a.source === 'kids_shorts_oauth' || a.readOnly === true);
+      const ytRtmpAccs = ytAccs.filter((a) => a.source !== 'kids_shorts_oauth' && a.readOnly !== true);
+      const chPool = ksChannels.length ? ksChannels : ytProjected;
+      const ksOAuthOk = chPool.filter((c) => c.canUpload || ((c.connected || c.verified) && !c.oauthExpired)).length;
+      const ksExpired = Number(ks.oauthExpiredCount ?? chPool.filter((c) => c.oauthExpired && !c.hasZendriverCookies).length);
+      const ksQuota = Number(ks.quotaBlockedCount ?? chPool.filter((c) => c.quotaBlocked).length);
+      const ksNextSlot = ks.nextSlotInfo || null;
+      const ksChTotal = chPool.length || 3;
+
+      const statusBits = [
+        `${ksVideos} video(s) en disco (${ksToday} hoy${ksPending > 0 ? `, ${ksPending} pend.` : ''})`,
+        `${ksOAuthOk}/${ksChTotal} canales listos`
+      ];
+      if (ksExpired > 0) statusBits.push(`${ksExpired} OAuth expirado(s)`);
+      if (ksQuota > 0) statusBits.push(`${ksQuota} con cuota pausada`);
+      if (ksNextSlot) statusBits.push(`próx. ${ksNextSlot.effectiveTime || ksNextSlot.time} (${String(ksNextSlot.account || '').toUpperCase()})`);
 
       const nextSteps = [
         {
-          done: ksEnabled,
-          title: ksEnabled
-            ? `YouTube Shorts activo (${(ks.settings?.schedule || []).filter((s) => s.enabled !== false).length} horarios diarios)`
-            : 'YouTube Shorts está pausado',
-          desc: `Llevas ${ksVideos} videos listos para ver o descargar. ${ksOAuthOk > 0 ? `${ksOAuthOk}/3 canales suben solos a YouTube.` : 'Agrega tus claves YouTube dentro de Kids Shorts cuando quieras subida automática.'}`,
-          btnLabel: 'Abrir Kids Shorts',
+          done: ksEnabled && ksExpired === 0,
+          title: ksExpired > 0
+            ? `${ksExpired} canal(es) YouTube Shorts con OAuth expirado`
+            : (ksEnabled
+              ? `YouTube Shorts activo (${(ks.settings?.schedule || []).filter((s) => s.enabled !== false).length} horarios diarios)`
+              : 'YouTube Shorts está pausado'),
+          desc: statusBits.join(' · '),
+          btnLabel: ksExpired > 0 ? 'Renovar OAuth' : 'Abrir Kids Shorts',
           tab: 'kids-shorts'
         },
         {
-          done: ytAccs.length > 0,
-          title: ytAccs.length > 0
-            ? `${ytAccs.length} canal(es) de YouTube Live configurados`
+          done: ytRtmpAccs.length > 0,
+          title: ytRtmpAccs.length > 0
+            ? `${ytRtmpAccs.length} canal(es) de YouTube Live (RTMP) configurados`
             : 'Opcional: agrega una clave de YouTube Live para hacer directos',
-          desc: ytAccs.length > 0
-            ? 'Ya puedes transmitir YouTube Live 24/7 o Roblox Dance Live en tu canal.'
+          desc: ytRtmpAccs.length > 0
+            ? `Ya puedes transmitir YouTube Live 24/7 o Roblox Dance Live (${ytProjected.length} canal(es) Shorts OAuth visibles en Cuentas).`
             : 'Solo necesitas la clave RTMP de YouTube Studio si quieres emitir directos en vivo o Roblox Dance Live.',
           btnLabel: ytAccs.length > 0 ? 'Ver Cuentas' : 'Agregar Canal YT',
           tab: 'accounts'
@@ -567,9 +587,11 @@
               tab: 'kids-shorts',
               icon: 'clapperboard',
               title: 'YouTube Shorts',
-              desc: 'Genera Shorts gaming (Hades, Angel, Itskacks), mira los videos creados, ajusta horas o conecta YouTube.',
-              badge: ks.isProducing ? 'Creando...' : `${ksTotal} creados`,
-              badgeClass: ksEnabled ? 'is-ok' : ''
+              desc: 'Genera Shorts gaming, revisa logs en vivo, ajusta horarios con jitter o gestiona OAuth2/Zendriver.',
+              badge: ks.isProducing
+                ? 'Creando...'
+                : (ksExpired > 0 ? `${ksExpired} OAuth exp.` : `${ksTotal} creados`),
+              badgeClass: ksExpired > 0 ? 'is-warn' : (ksEnabled ? 'is-ok' : '')
             },
             {
               tab: 'growth',
@@ -597,8 +619,8 @@
               icon: 'radio',
               title: 'Iniciar YouTube Live 24/7',
               desc: 'Retransmite una fuente o Pista 3D hacia tu canal de YouTube sin OBS.',
-              badge: ytAccs.length > 0 ? 'Listo' : 'Falta clave RTMP',
-              badgeClass: ytAccs.length > 0 ? 'is-ok' : 'is-warn'
+              badge: ytRtmpAccs.length > 0 ? 'Listo' : 'Falta clave RTMP',
+              badgeClass: ytRtmpAccs.length > 0 ? 'is-ok' : 'is-warn'
             },
             {
               tab: 'discover',
@@ -624,10 +646,10 @@
             {
               tab: 'accounts',
               icon: 'users',
-              title: 'Cuentas YouTube Live (Stream Key)',
-              desc: 'Configura tu clave RTMP de YouTube Studio para emitir directos 24/7 o Roblox Live.',
-              badge: `${ytAccs.length} RTMP`,
-              badgeClass: ''
+              title: 'Cuentas YouTube (RTMP + Kids Shorts)',
+              desc: 'Consulta tus canales OAuth de Shorts y configura claves RTMP para directos 24/7.',
+              badge: `${ytRtmpAccs.length} RTMP · ${ksChTotal} Shorts`,
+              badgeClass: ksExpired > 0 ? 'is-warn' : ''
             },
             {
               tab: 'analytics',
@@ -1087,10 +1109,21 @@
     const primaryTarget = growthTargets[0] || null;
 
     const ks = hubState.kidsShorts || {};
-    const ksTotal = Number(ks.totalProduced || 0);
-    const ksToday = Number(ks.producedToday || 0);
+    const ksVideosCount = Array.isArray(ks.videos) ? ks.videos.length : 0;
+    const ksTotal = Number(ks.totalProduced ?? ksVideosCount ?? 0);
+    const ksToday = Number(ks.producedToday ?? 0);
+    const ksPending = Number(ks.pendingUploadCount ?? 0);
     const ksEnabled = Boolean(ks.settings?.enabled);
     const ksSlots = Array.isArray(ks.settings?.schedule) ? ks.settings.schedule.filter((s) => s.enabled !== false).length : 0;
+    const ksChannels = Array.isArray(ks.channels) ? ks.channels : [];
+    const ytProjected = ytAccs.filter((a) => a.source === 'kids_shorts_oauth' || a.readOnly === true);
+    const ytRtmpAccs = ytAccs.filter((a) => a.source !== 'kids_shorts_oauth' && a.readOnly !== true);
+    const ksChPool = ksChannels.length ? ksChannels : ytProjected;
+    const ksChTotal = ksChPool.length;
+    const ksChReady = ksChPool.filter((c) => c.canUpload || ((c.connected || c.verified) && !c.oauthExpired)).length;
+    const ksExpired = Number(ks.oauthExpiredCount ?? ksChPool.filter((c) => c.oauthExpired && !c.hasZendriverCookies).length);
+    const ksQuota = Number(ks.quotaBlockedCount ?? ksChPool.filter((c) => c.quotaBlocked).length);
+    const ksNextSlot = ks.nextSlotInfo || null;
 
     const fb = hubState.facebook?.summary || {};
     const fbFollowers = Number(fb.totalFollowers || 0);
@@ -1123,14 +1156,57 @@
     }
 
     if (el('hubYtStatus')) {
-      el('hubYtStatus').textContent = ytLive > 0
-        ? `${ytLive} En Vivo`
-        : (isRust ? 'Biblioteca' : (ks.isProducing ? 'Creando video...' : (ksEnabled ? 'Automático' : 'Pausado')));
-      el('hubYtStatus').className = `hub-status-pill ${ytLive > 0 ? 'is-live' : (ksEnabled ? 'is-ok' : '')}`;
+      let ytStatusTxt = 'Pausado';
+      let ytStatusCls = '';
+      if (ytLive > 0) {
+        ytStatusTxt = `${ytLive} En Vivo`;
+        ytStatusCls = 'is-live';
+      } else if (ks.isProducing) {
+        ytStatusTxt = 'Produciendo...';
+        ytStatusCls = 'is-warn';
+      } else if (ksExpired > 0) {
+        ytStatusTxt = `${ksExpired} OAuth exp.`;
+        ytStatusCls = 'is-warn';
+      } else if (ksQuota > 0) {
+        ytStatusTxt = `${ksQuota} Cuota pausada`;
+        ytStatusCls = 'is-warn';
+      } else if (ksEnabled) {
+        ytStatusTxt = 'Automático';
+        ytStatusCls = 'is-ok';
+      } else if (isRust && ksChTotal === 0) {
+        ytStatusTxt = 'Biblioteca';
+      }
+      el('hubYtStatus').textContent = ytStatusTxt;
+      el('hubYtStatus').className = `hub-status-pill ${ytStatusCls}`.trim();
     }
-    if (el('hubYtShortsTotal')) el('hubYtShortsTotal').textContent = isRust ? String(ks.videos?.length ?? 0) : `${ksTotal} (${ksToday} hoy)`;
-    if (el('hubYtAccounts')) el('hubYtAccounts').textContent = `${ytAccs.length} RTMP · 3 Kids`;
-    if (el('hubYtSchedule')) el('hubYtSchedule').textContent = isRust ? String(ytAccs.length) : (ksEnabled ? `${ksSlots} al día` : 'Manual');
+    if (el('hubYtShortsTotal')) {
+      const todayPart = ksToday > 0 ? `${ksToday} hoy` : '';
+      const pendPart = ksPending > 0 ? `${ksPending} pend.` : '';
+      const detail = [todayPart, pendPart].filter(Boolean).join(' · ');
+      el('hubYtShortsTotal').textContent = detail ? `${ksTotal} (${detail})` : `${ksTotal}`;
+    }
+    if (el('hubYtAccounts')) {
+      el('hubYtAccounts').textContent = `${ytRtmpAccs.length} RTMP · ${ksChReady}/${ksChTotal || 3} Kids`;
+    }
+    if (el('hubYtSchedule')) {
+      const schedParts = [];
+      if (ksChTotal > 0) {
+        schedParts.push(`${ksChReady}/${ksChTotal} OAuth`);
+      } else if (ytRtmpAccs.length > 0) {
+        schedParts.push(`${ytRtmpAccs.length} RTMP`);
+      }
+      if (ksNextSlot && (ksNextSlot.effectiveTime || ksNextSlot.time)) {
+        const nextAcc = ksNextSlot.account ? ` ${String(ksNextSlot.account).toUpperCase()}` : '';
+        schedParts.push(`Próx. ${ksNextSlot.effectiveTime || ksNextSlot.time}${nextAcc}`);
+      } else if (ksEnabled && ksSlots > 0) {
+        schedParts.push(`${ksSlots}/día`);
+      } else if (!schedParts.length) {
+        schedParts.push('Manual');
+      }
+      if (ksExpired > 0) schedParts.push(`${ksExpired} exp.`);
+      if (ksQuota > 0) schedParts.push(`${ksQuota} cuota`);
+      el('hubYtSchedule').textContent = schedParts.join(' · ');
+    }
 
     if (el('hubFbStatus')) {
       el('hubFbStatus').textContent = fbLive > 0
@@ -1207,8 +1283,8 @@
       if (!vpn) {
         vpnBadge.textContent = 'VPN: …';
         vpnBadge.className = 'cmd-kpi-badge';
-      } else if (vpn.connected || vpn.active) {
-        const label = vpn.country || vpn.exitIp || 'Conectada';
+      } else if (vpn.tunUp || vpn.connected || vpn.active) {
+        const label = vpn.country || vpn.exitIp || vpn.activeProfile || 'p9x-vpn';
         vpnBadge.textContent = `VPN: ${label}`;
         vpnBadge.className = 'cmd-kpi-badge is-ok';
       } else {
@@ -1222,15 +1298,17 @@
     if (liveFeed) {
       const rows = [];
       for (const s of activeStreams.slice(0, 4)) {
-        const acc = accById.get(s.config?.accountId);
+        const acc = accById.get(s.config?.accountId ?? s.accountId);
         const plat = s.platform || acc?.platform || s.account?.platform || 'tiktok';
-        const name = acc?.name || acc?.handle || s.config?.title || s.id || 'Directo';
+        const name = acc?.name || acc?.handle || s.accountName || s.config?.title || s.id || 'Directo';
         const statusLabel = s.status === 'running' ? 'En vivo' : (s.status || 'Iniciando');
+        const effRoute = s.effectiveRoute || (s.listenPort || s.seiPort ? 'p9x-vpn' : (plat === 'tiktok' ? 'p9x-vpn' : 'direct'));
+        const routePill = `<span class="route-pill ${effRoute === 'p9x-vpn' ? 'route-pill-vpn' : 'route-pill-direct'}">${effRoute === 'p9x-vpn' ? 'p9x-vpn' : 'directo'}</span>`;
         rows.push(`
           <div class="cmd-ops-row">
             <div class="cmd-ops-row-main">
               <strong>${esc(name)}</strong>
-              <span>${esc(plat.toUpperCase())} · Modo ${esc(s.config?.mode || 'estándar')}</span>
+              <span>${esc(plat.toUpperCase())} · Modo ${esc(s.config?.mode || s.mode || 'estándar')} · ${routePill}</span>
             </div>
             <span class="hub-status-pill ${s.status === 'running' ? 'is-live' : 'is-warn'}">${esc(statusLabel)}</span>
           </div>

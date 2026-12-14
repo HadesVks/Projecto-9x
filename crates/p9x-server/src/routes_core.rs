@@ -1,4 +1,6 @@
-use crate::state::{ApiError, ApiResult, AppState, run_tiktok_command};
+use crate::state::{
+    ApiError, ApiResult, AppState, assert_vpn_ready, resolve_live_use_vpn, run_tiktok_command,
+};
 use axum::body::Bytes;
 use axum::extract::{Path, Query, State};
 use axum::http::header::CONTENT_TYPE;
@@ -160,7 +162,7 @@ async fn check_safety_one(
 // ── Accounts ─────────────────────────────────────────────────────────────────
 
 async fn list_accounts(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "accounts": state.store.list_accounts_safe() }))
+    Json(serde_json::json!({ "ok": true, "accounts": state.list_unified_accounts_safe() }))
 }
 
 async fn inspect_cookies(Json(body): Json<serde_json::Value>) -> ApiResult<Json<serde_json::Value>> {
@@ -225,28 +227,39 @@ async fn streamlabs_categories(
         return Err(P9xError::BadRequest("La cuenta no usa Streamlabs TikTok.".into()).into());
     }
     let search: String = query.get("q").map_or("", |q| q.trim()).chars().take(25).collect();
-    let categories = if let Some(path) = account.extra.get("streamlabsFile").and_then(|v| v.as_str()) {
+    let use_vpn = resolve_live_use_vpn(None, account.use_vpn, &account.platform, state.use_vpn);
+    let token_file_opt = state.store.ensure_streamlabs_token_file(&account)?;
+    let categories = if use_vpn {
+        assert_vpn_ready(&state.vpn).await?;
+        let token_file = token_file_opt
+            .ok_or_else(|| P9xError::ServiceUnavailable("Falta el token OAuth de Streamlabs.".into()))?;
         let accounts_dir = state.paths.tiktok_accounts_dir.canonicalize()
             .map_err(|_| P9xError::ServiceUnavailable("Directorio de cuentas de TikTok no disponible.".into()))?;
-        let token_file = state.paths.root.join(path).canonicalize()
+        let canonical = token_file.canonicalize()
             .ok().filter(|p| p.starts_with(&accounts_dir) && p.is_file()
                 && p.extension().is_some_and(|ext| ext == "json"))
             .ok_or_else(|| P9xError::ServiceUnavailable("Archivo de Streamlabs no disponible.".into()))?;
-        let mut args = vec!["--streamlabs-categories".into(), "--token-file".into(), token_file.to_string_lossy().into_owned()];
+        let mut args = vec!["--streamlabs-categories".into(), "--token-file".into(), canonical.to_string_lossy().into_owned()];
         if !search.is_empty() {
             args.extend(["--query".into(), search]);
         }
-        let result = run_tiktok_command(&state.tiktok, &state.vpn, state.use_vpn, args, 25).await?;
+        let result = run_tiktok_command(&state.tiktok, &state.vpn, true, args, 25).await?;
         result.get("categories").filter(|v| v.is_array()).cloned()
             .ok_or_else(|| P9xError::ServiceUnavailable("Streamlabs no devolvió un catálogo.".into()))?
-    } else if !state.use_vpn && !account.streamlabs_token.trim().is_empty() {
-        let client = p9x_tiktok::streamlabs::StreamlabsClient::new(account.streamlabs_token.trim(), 20)
+    } else {
+        let token = if !account.streamlabs_token.trim().is_empty() {
+            account.streamlabs_token.trim().to_string()
+        } else if let Some(tf) = token_file_opt {
+            p9x_tiktok::streamlabs::load_token_from_file(&tf)
+                .map_err(|_| P9xError::ServiceUnavailable("No se pudo leer el token de Streamlabs.".into()))?
+        } else {
+            return Err(P9xError::ServiceUnavailable("Falta el token OAuth de Streamlabs.".into()).into());
+        };
+        let client = p9x_tiktok::streamlabs::StreamlabsClient::new(&token, 20)
             .map_err(|_| P9xError::ServiceUnavailable("No se pudo inicializar Streamlabs.".into()))?;
         let categories = client.search_categories(&search).await
             .map_err(|_| P9xError::ServiceUnavailable("No se pudo consultar el catálogo de Streamlabs.".into()))?;
         serde_json::to_value(categories).map_err(P9xError::from)?
-    } else {
-        return Err(P9xError::ServiceUnavailable("Falta una credencial de Streamlabs compatible con el modo de red.".into()).into());
     };
     Ok(Json(serde_json::json!({ "ok": true, "success": true, "accountId": id, "categories": categories })))
 }
@@ -333,6 +346,13 @@ fn apply_account_patch(acc: &mut Account, body: serde_json::Value) -> Result<(),
                     acc.streamlabs_token = s.trim().to_string();
                 }
             }
+            "useVpn" => {
+                if v.is_null() {
+                    acc.use_vpn = None;
+                } else if let Some(b) = v.as_bool() {
+                    acc.use_vpn = Some(b);
+                }
+            }
             "fbAccessToken" => {
                 if let Some(s) = v.as_str()
                     && !s.trim().is_empty()
@@ -392,19 +412,42 @@ async fn verify_and_persist_tiktok_account(
         .store
         .get_account_raw(id)
         .ok_or_else(|| P9xError::NotFound(format!("Cuenta '{id}' no encontrada")))?;
-    let cookies = state.store.account_cookies_abs_path(&acc);
-    let mut args = vec![
-        "--verify".into(),
-        "--cookies".into(),
-        cookies.to_string_lossy().into(),
-    ];
+    let use_vpn = resolve_live_use_vpn(None, acc.use_vpn, &acc.platform, state.use_vpn);
+    if use_vpn {
+        assert_vpn_ready(&state.vpn).await?;
+    }
+
+    let mut args = if acc.platform == "tiktok" && acc.auth_type == "streamlabs" {
+        let token_file = state
+            .store
+            .ensure_streamlabs_token_file(&acc)?
+            .ok_or_else(|| {
+                P9xError::BadRequest(
+                    "La cuenta Streamlabs TikTok no tiene token OAuth configurado.".into(),
+                )
+            })?;
+        vec![
+            "--verify".into(),
+            "--auth-mode".into(),
+            "streamlabs".into(),
+            "--token-file".into(),
+            token_file.to_string_lossy().into_owned(),
+        ]
+    } else {
+        let cookies = state.store.account_cookies_abs_path(&acc);
+        vec![
+            "--verify".into(),
+            "--cookies".into(),
+            cookies.to_string_lossy().into(),
+        ]
+    };
     if !acc.username.trim().is_empty() {
         args.push("--handle".into());
         args.push(acc.username.trim().trim_start_matches('@').to_string());
     }
-    let res = run_tiktok_command(&state.tiktok, &state.vpn, state.use_vpn, args, 25)
+    let res = run_tiktok_command(&state.tiktok, &state.vpn, use_vpn, args, 25)
         .await
-        .unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": e.to_string() }));
+        .unwrap_or_else(|e| serde_json::json!({ "ok": false, "valid": false, "error": e.to_string() }));
 
     if let Some(can_stream) = res
         .get("can_stream")
@@ -441,7 +484,10 @@ async fn verify_and_persist_tiktok_account(
         acc.extra
             .insert("followersCount".into(), serde_json::json!(followers));
     }
-    if let Some(uname) = res.get("username").and_then(|v| v.as_str())
+    if let Some(uname) = res
+        .get("username")
+        .or_else(|| res.get("account"))
+        .and_then(|v| v.as_str())
         && !uname.trim().is_empty()
     {
         acc.username = uname.trim().trim_start_matches('@').to_string();
@@ -467,10 +513,66 @@ async fn verify_account(
 async fn verify_all_accounts(State(state): State<AppState>) -> Json<serde_json::Value> {
     let all = state.store.list_accounts_safe();
     let mut checked = 0usize;
+    let mut ok_count = 0usize;
+    let mut expired = 0usize;
+    let mut missing = 0usize;
+    let mut results = Vec::new();
+    let mut issues = Vec::new();
     for a in &all {
-        if a.platform == "tiktok" && a.auth_type == "cookies" {
-            let _ = verify_and_persist_tiktok_account(&state, &a.id).await;
+        if a.platform == "tiktok" && matches!(a.auth_type.as_str(), "cookies" | "streamlabs") {
             checked += 1;
+            match verify_and_persist_tiktok_account(&state, &a.id).await {
+                Ok((res, _)) => {
+                    let valid = res
+                        .get("valid")
+                        .or_else(|| res.get("session_valid"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let can_stream = res
+                        .get("can_stream")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let status_text = res
+                        .get("status_text")
+                        .or_else(|| res.get("error"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if valid {
+                        ok_count += 1;
+                    } else {
+                        expired += 1;
+                        issues.push(serde_json::json!({
+                            "id": a.id,
+                            "name": a.name,
+                            "message": if status_text.is_empty() { "Sesión inválida o expirada" } else { &status_text },
+                        }));
+                    }
+                    results.push(serde_json::json!({
+                        "accountId": a.id,
+                        "name": a.name,
+                        "valid": valid,
+                        "canStream": can_stream,
+                        "statusText": status_text,
+                    }));
+                }
+                Err(err) => {
+                    missing += 1;
+                    let msg = err.to_string();
+                    issues.push(serde_json::json!({
+                        "id": a.id,
+                        "name": a.name,
+                        "message": msg,
+                    }));
+                    results.push(serde_json::json!({
+                        "accountId": a.id,
+                        "name": a.name,
+                        "valid": false,
+                        "canStream": false,
+                        "error": err.to_string(),
+                    }));
+                }
+            }
         }
     }
     let refreshed = state.store.list_accounts_safe();
@@ -478,6 +580,15 @@ async fn verify_all_accounts(State(state): State<AppState>) -> Json<serde_json::
         "ok": true,
         "checked": checked,
         "accounts": refreshed,
+        "results": results,
+        "cookieHealth": {
+            "total": checked,
+            "ok": ok_count,
+            "expired": expired,
+            "missing": missing,
+            "expiringSoon": 0,
+            "issues": issues,
+        },
     }))
 }
 
@@ -499,10 +610,18 @@ async fn patch_stream_donation(
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let paused = body.get("paused").and_then(|v| v.as_bool());
+    let paused = body
+        .get("paused")
+        .and_then(|v| v.as_bool())
+        .or_else(|| body.get("enabled").and_then(|v| v.as_bool()).map(|e| !e));
     let text = body.get("text").and_then(|v| v.as_str()).map(String::from);
     let summary = state.streams.update_donation(&id, paused, text)?;
-    Ok(Json(serde_json::json!({ "ok": true, "stream": summary })))
+    let donation = summary.config.donation.clone();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "stream": summary,
+        "donation": donation,
+    })))
 }
 
 async fn list_streams(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -579,7 +698,14 @@ async fn set_live_goal(
     if enabled {
         args.extend(["--live-goal-desc".into(), description.clone()]);
     }
-    let session = crate::state::run_tiktok_command(&state.tiktok, &state.vpn, state.use_vpn, args, 50).await
+    let slot_use_vpn = state
+        .streams
+        .is_slot_using_vpn(&id)
+        .unwrap_or_else(|| resolve_live_use_vpn(None, account.use_vpn, &account.platform, state.use_vpn));
+    if slot_use_vpn {
+        assert_vpn_ready(&state.vpn).await?;
+    }
+    let session = crate::state::run_tiktok_command(&state.tiktok, &state.vpn, slot_use_vpn, args, 50).await
         .map_err(|err| match err {
             P9xError::ServiceUnavailable(_) => err,
             _ => P9xError::BadGateway("TikTok no confirmó la modificación de LIVE Goal.".into()),
@@ -700,7 +826,9 @@ async fn dance_preview(Query(q): Query<HashMap<String, String>>) -> ApiResult<Re
         lang: q.get("lang").cloned().unwrap_or_else(|| "es".into()),
         ..Default::default()
     };
-    let png = render_dance_preview_png(&opts)
+    let png = tokio::task::spawn_blocking(move || render_dance_preview_png(&opts))
+        .await
+        .map_err(|e| ApiError(P9xError::Internal(format!("dance preview task: {e}"))))?
         .map_err(|e| ApiError(P9xError::Internal(format!("dance preview: {e}"))))?;
     let mut resp = png.into_response();
     resp.headers_mut()
@@ -896,10 +1024,13 @@ async fn discovery_radar(
 ) -> ApiResult<Json<serde_json::Value>> {
     let refresh = q.get("refresh").is_some_and(|v| v == "1" || v == "true");
     let res = state.discovery.check_radar(refresh).await?;
+    let creators = state.store.list_radar();
     Ok(Json(serde_json::json!({
         "ok": true,
-        "creators": state.store.list_radar(),
+        "creators": creators,
+        "radar": creators,
         "live": res.items,
+        "items": res.items,
     })))
 }
 
@@ -908,17 +1039,61 @@ async fn add_radar(
     Json(item): Json<RadarCreator>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let saved = state.store.upsert_radar(item)?;
-    Ok(Json(serde_json::json!({ "ok": true, "creator": saved })))
+    let radar = state.store.list_radar();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "creator": saved,
+        "entry": saved,
+        "radar": radar,
+    })))
 }
 
 async fn patch_radar(
     State(state): State<AppState>,
     Path(handle): Path<String>,
-    Json(mut item): Json<RadarCreator>,
+    Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    item.handle = handle;
-    let saved = state.store.upsert_radar(item)?;
-    Ok(Json(serde_json::json!({ "ok": true, "creator": saved })))
+    let clean = p9x_core::clean_handle(&handle);
+    let mut existing = state
+        .store
+        .list_radar()
+        .into_iter()
+        .find(|r| r.handle.eq_ignore_ascii_case(&clean))
+        .ok_or_else(|| ApiError(P9xError::NotFound(format!("Creador '{handle}' no encontrado en el radar"))))?;
+    let obj = body
+        .as_object()
+        .ok_or_else(|| ApiError(P9xError::BadRequest("El cuerpo debe ser un objeto JSON".into())))?;
+    for (k, v) in obj {
+        match k.as_str() {
+            "handle" => {}
+            "label" => {
+                if let Some(s) = v.as_str() {
+                    existing.label = s.trim().to_string();
+                }
+            }
+            "category" => {
+                if let Some(s) = v.as_str() {
+                    existing.category = s.trim().to_string();
+                }
+            }
+            "notes" | "note" => {
+                if let Some(s) = v.as_str() {
+                    existing.notes = s.trim().to_string();
+                }
+            }
+            _ => {
+                existing.extra.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    let saved = state.store.upsert_radar(existing)?;
+    let radar = state.store.list_radar();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "creator": saved,
+        "entry": saved,
+        "radar": radar,
+    })))
 }
 
 async fn delete_radar(
@@ -926,7 +1101,12 @@ async fn delete_radar(
     Path(handle): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let deleted = state.store.delete_radar(&handle)?;
-    Ok(Json(serde_json::json!({ "ok": true, "deleted": deleted })))
+    let radar = state.store.list_radar();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "deleted": deleted,
+        "radar": radar,
+    })))
 }
 
 // ── VPN ──────────────────────────────────────────────────────────────────────
@@ -991,10 +1171,12 @@ async fn vpn_logs(State(state): State<AppState>) -> ApiResult<Json<serde_json::V
 }
 
 async fn vpn_watchdog_get(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let wd = state.vpn_watchdog_snapshot();
     Json(serde_json::json!({
         "ok": true,
-        "config": state.store.snapshot().vpn_watchdog,
-        "state": state.vpn.watchdog_state(),
+        "config": wd["config"],
+        "state": wd["state"],
+        "watchdog": wd,
     }))
 }
 
@@ -1006,13 +1188,30 @@ async fn vpn_watchdog_patch(
         cfg.vpn_watchdog = body.clone();
         Ok(cfg.vpn_watchdog.clone())
     })?;
-    state.bus.emit("vpn_watchdog", serde_json::to_value(&updated).unwrap_or_default());
-    Ok(Json(serde_json::json!({ "ok": true, "config": updated })))
+    let wd = state.vpn_watchdog_snapshot();
+    state.bus.emit("vpn_watchdog", wd.clone());
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "config": updated,
+        "watchdog": wd,
+    })))
 }
 
 async fn vpn_failover(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
-    let res = state.vpn.failover().await?;
+    let mut res = state.vpn.failover().await?;
     state.vpn.record_watchdog_event("info", "Failover manual ejecutado");
+    if let Ok(mut rt) = state.vpn_watchdog_runtime.lock() {
+        rt.consecutive_failures = 0;
+        rt.failover_count = rt.failover_count.saturating_add(1);
+        rt.last_failover_at = Some(chrono::Utc::now().to_rfc3339());
+        rt.last_failover_instant = Some(std::time::Instant::now());
+        rt.last_result = "manual_failover_ok".into();
+    }
+    let wd = state.vpn_watchdog_snapshot();
+    state.bus.emit("vpn_watchdog", wd.clone());
+    if let Some(obj) = res.as_object_mut() {
+        obj.insert("watchdog".into(), wd);
+    }
     Ok(Json(res))
 }
 
@@ -1045,25 +1244,138 @@ async fn create_schedule(
     Json(sched): Json<LiveSchedule>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let saved = state.store.upsert_live_schedule(sched)?;
+    let list = state.store.list_live_schedules();
     state.bus.emit(
         "schedules_updated",
-        serde_json::to_value(state.store.list_live_schedules()).unwrap_or_default(),
+        serde_json::to_value(&list).unwrap_or_default(),
     );
-    Ok(Json(serde_json::json!({ "ok": true, "schedule": saved })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "schedule": saved,
+        "schedules": list,
+    })))
+}
+
+fn apply_schedule_patch(sched: &mut LiveSchedule, body: serde_json::Value) -> Result<(), String> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| "El cuerpo debe ser un objeto JSON".to_string())?;
+    for (k, v) in obj {
+        match k.as_str() {
+            "id" => {}
+            "name" => {
+                if let Some(s) = v.as_str() {
+                    sched.name = s.trim().to_string();
+                }
+            }
+            "accountId" => {
+                if let Some(s) = v.as_str() {
+                    sched.account_id = s.trim().to_string();
+                }
+            }
+            "extraAccountIds" => {
+                if let Some(arr) = v.as_array() {
+                    sched.extra_account_ids = arr
+                        .iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                }
+            }
+            "enabled" => {
+                if let Some(b) = v.as_bool() {
+                    sched.enabled = b;
+                }
+            }
+            "startTime" => {
+                if let Some(s) = v.as_str() {
+                    sched.start_time = s.trim().to_string();
+                }
+            }
+            "endTime" => {
+                if let Some(s) = v.as_str() {
+                    sched.end_time = s.trim().to_string();
+                }
+            }
+            "daysOfWeek" => {
+                if let Some(arr) = v.as_array() {
+                    sched.days_of_week = arr
+                        .iter()
+                        .filter_map(|x| x.as_u64().map(|n| n as u32))
+                        .filter(|&d| d <= 6)
+                        .collect();
+                }
+            }
+            "mode" => {
+                if let Some(s) = v.as_str() {
+                    sched.mode = s.trim().to_string();
+                }
+            }
+            "quality" => {
+                if let Some(s) = v.as_str() {
+                    sched.quality = s.trim().to_string();
+                }
+            }
+            "sourceUrl" => {
+                if let Some(s) = v.as_str() {
+                    sched.source_url = s.trim().to_string();
+                }
+            }
+            "tiktokTitle" => {
+                if let Some(s) = v.as_str() {
+                    sched.tiktok_title = s.trim().to_string();
+                }
+            }
+            "topicId" => {
+                if let Some(s) = v.as_str() {
+                    sched.topic_id = s.trim().to_string();
+                }
+            }
+            "danceStyle" => {
+                if let Some(s) = v.as_str() {
+                    sched.dance_style = s.trim().to_string();
+                }
+            }
+            "useVpn" => {
+                if v.is_null() {
+                    sched.use_vpn = None;
+                } else if let Some(b) = v.as_bool() {
+                    sched.use_vpn = Some(b);
+                }
+            }
+            _ => {
+                sched.extra.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn patch_schedule(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(mut sched): Json<LiveSchedule>,
+    Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    sched.id = id;
-    let saved = state.store.upsert_live_schedule(sched)?;
+    let mut existing = state
+        .store
+        .list_live_schedules()
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| ApiError(P9xError::NotFound(format!("Horario '{id}' no encontrado"))))?;
+    apply_schedule_patch(&mut existing, body)
+        .map_err(|e| ApiError(P9xError::BadRequest(format!("Horario inválido: {e}"))))?;
+    existing.id = id;
+    let saved = state.store.upsert_live_schedule(existing)?;
+    let list = state.store.list_live_schedules();
     state.bus.emit(
         "schedules_updated",
-        serde_json::to_value(state.store.list_live_schedules()).unwrap_or_default(),
+        serde_json::to_value(&list).unwrap_or_default(),
     );
-    Ok(Json(serde_json::json!({ "ok": true, "schedule": saved })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "schedule": saved,
+        "schedules": list,
+    })))
 }
 
 async fn delete_schedule(
@@ -1071,11 +1383,16 @@ async fn delete_schedule(
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let deleted = state.store.delete_live_schedule(&id)?;
+    let list = state.store.list_live_schedules();
     state.bus.emit(
         "schedules_updated",
-        serde_json::to_value(state.store.list_live_schedules()).unwrap_or_default(),
+        serde_json::to_value(&list).unwrap_or_default(),
     );
-    Ok(Json(serde_json::json!({ "ok": true, "deleted": deleted })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "deleted": deleted,
+        "schedules": list,
+    })))
 }
 
 async fn tick_schedules(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {

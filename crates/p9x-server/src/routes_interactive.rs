@@ -335,7 +335,7 @@ async fn roblox_go_live(
         .get_account_raw(account_id)
         .ok_or_else(|| ApiError(P9xError::NotFound(format!("Cuenta '{account_id}' no encontrada"))))?;
 
-    let cookies_abs = state.store.account_cookies_abs_path(&account);
+    let use_vpn = body.get("useVpn").and_then(|v| v.as_bool());
     let title = body
         .get("tiktokTitle")
         .and_then(|v| v.as_str())
@@ -355,6 +355,36 @@ async fn roblox_go_live(
         .get("mixMusic")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let audio_mode = body
+        .get("audioMode")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            if mix_music {
+                "web_dj".to_string()
+            } else {
+                "silent".to_string()
+            }
+        });
+    let encoder = body
+        .get("encoder")
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto")
+        .to_string();
+    let extra_accounts = body
+        .get("extraAccountIds")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty() && *id != account.id)
+                .filter_map(|id| state.store.get_account_raw(id))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     let music_track = body
         .get("musicTrack")
         .and_then(|v| v.as_str())
@@ -376,6 +406,7 @@ async fn roblox_go_live(
     if !music_track.is_empty() {
         cfg_patch.insert("webMusicTrack".into(), serde_json::json!(music_track));
     }
+    cfg_patch.insert("audioMode".into(), serde_json::json!(audio_mode));
     cfg_patch.insert("webMusicVolume".into(), serde_json::json!(music_volume_pct));
     if !cfg_patch.is_empty() {
         state.roblox.update_config(&serde_json::Value::Object(cfg_patch));
@@ -394,18 +425,22 @@ async fn roblox_go_live(
     let ingest_status = state
         .roblox_ingest
         .start_live(
+            state.store.clone(),
             state.tiktok.clone(),
             state.vpn.clone(),
             state.use_vpn,
             RobloxGoLiveRequest {
                 account,
-                cookies_abs,
+                extra_accounts,
                 title,
                 layout,
                 quality,
+                audio_mode,
+                encoder,
                 mix_music,
                 music_path,
                 music_volume_pct,
+                use_vpn,
             },
         )
         .await?;
@@ -574,7 +609,14 @@ async fn tts_patch_config(
         Ok(cfg.tts_config.clone())
     })?;
     state.tts_cohost.emit_state();
-    Ok(Json(serde_json::json!({ "ok": true, "config": updated })))
+    let snap = state.tts_cohost.get_state_snapshot();
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "config": updated,
+        "health": snap.health,
+        "voices": snap.voices,
+        "recentSpeaks": snap.recent_speaks,
+    })))
 }
 
 async fn tts_speak(

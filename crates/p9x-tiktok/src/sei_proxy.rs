@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::{Mutex, watch};
@@ -394,7 +394,7 @@ impl LocalSeiSigner {
         refresh_signature: bool,
     ) -> Result<Vec<u8>, String> {
         let ts_ms = ts_ms_opt.unwrap_or_else(now_ms);
-        let (mut sign_result, signed_ms, sign_failure_ms) = {
+        let (sign_result, signed_ms, sign_failure_ms) = {
             let st = self.state.lock().await;
             (st.last_sign_result.clone(), st.last_signed_ms, st.sign_failure_ms)
         };
@@ -405,25 +405,23 @@ impl LocalSeiSigner {
             } else {
                 999_999
             };
+            if refresh_signature && (now_ms() - sign_failure_ms) >= 10_000 && self.xframe.is_some() {
+                self.spawn_background_refresh(ts_ms);
+            }
             if age_ms > 90_000 {
                 return Err(
-                    "Frame-sign API unavailable; refusing to forward stale SEI signatures."
+                    "Frame-sign API unavailable; skipping stale SEI signature while retrying in background."
                         .to_string(),
                 );
-            }
-            if refresh_signature && (now_ms() - sign_failure_ms) >= 10_000 {
-                self.spawn_background_refresh(ts_ms);
             }
         }
 
         if sign_result.is_none() {
-            let fresh = self.fetch_signature(ts_ms).await?;
-            let mut st = self.state.lock().await;
-            st.last_sign_result = Some(fresh.clone());
-            st.last_signed_ms = ts_ms;
-            st.refreshing = false;
-            st.sign_failure_ms = 0;
-            sign_result = Some(fresh);
+            // Never block the FLV relay loop on HTTP XFrameSign I/O; refresh asynchronously in background.
+            if self.xframe.is_some() && (sign_failure_ms == 0 || (now_ms() - sign_failure_ms) >= 5_000) {
+                self.spawn_background_refresh(ts_ms);
+            }
+            return Err("XFrameSign signature pending/unavailable (background refresh scheduled)".to_string());
         } else if refresh_signature && sign_failure_ms == 0 && self.xframe.is_some() {
             self.spawn_background_refresh(ts_ms);
         }
@@ -451,20 +449,23 @@ impl LocalSeiSigner {
 
     pub async fn startup_signed_payload(&self, ts_ms_opt: Option<i64>) -> Result<Vec<u8>, String> {
         let ts_ms = ts_ms_opt.unwrap_or_else(now_ms);
-        let sign_result = {
+        let (sign_result, sign_failure_ms) = {
             let st = self.state.lock().await;
-            st.last_sign_result.clone()
+            (st.last_sign_result.clone(), st.sign_failure_ms)
         };
         let sign_result = match sign_result {
             Some(r) => r,
             None => {
-                let fresh = self.fetch_signature(ts_ms).await?;
-                let mut st = self.state.lock().await;
-                st.last_sign_result = Some(fresh.clone());
-                st.last_signed_ms = ts_ms;
-                st.refreshing = false;
-                st.sign_failure_ms = 0;
-                fresh
+                // Non-blocking: schedule background fetch instead of stalling or aborting FLV stream.
+                if self.xframe.is_some()
+                    && (sign_failure_ms == 0 || (now_ms() - sign_failure_ms) >= 5_000)
+                {
+                    self.spawn_background_refresh(ts_ms);
+                }
+                return Err(
+                    "XFrameSign startup signature pending/unavailable (background refresh scheduled)"
+                        .to_string(),
+                );
             }
         };
         let idx = {
@@ -611,6 +612,7 @@ pub struct SeiStreamStats {
     pub injected_nals: u64,
     pub signed_nals: u64,
     pub small_nals: u64,
+    pub sign_skips: u64,
 }
 
 /// Pure-Rust async FLV stream injector: reads FLV from `src`, injects H.264/HEVC SEI NALU 100
@@ -630,6 +632,7 @@ where
     let mut pacer = StudioSeiPacer::new();
     let mut stats = SeiStreamStats::default();
     let mut header_written = false;
+    let mut last_sign_warn: Option<Instant> = None;
 
     loop {
         let n = src
@@ -662,37 +665,93 @@ where
                         let hevc = (tag.data[0] & 0x80) != 0;
                         let mut nals = Vec::with_capacity(due.len());
                         for kind in due {
-                            let payload = match kind {
-                                SeiKind::Startup => {
-                                    stats.signed_nals += 1;
-                                    signer.startup_signed_payload(None).await?
-                                }
+                            let maybe_payload: Option<Vec<u8>> = match kind {
+                                SeiKind::Startup => match signer.startup_signed_payload(None).await {
+                                    Ok(p) => {
+                                        stats.signed_nals += 1;
+                                        Some(p)
+                                    }
+                                    Err(err) => {
+                                        stats.sign_skips += 1;
+                                        if last_sign_warn
+                                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                                        {
+                                            tracing::warn!(
+                                                target: "sei_proxy",
+                                                error = %err,
+                                                "SEI startup signature skipped; continuing FLV relay"
+                                            );
+                                            last_sign_warn = Some(Instant::now());
+                                        }
+                                        None
+                                    }
+                                },
                                 SeiKind::Small => {
                                     stats.small_nals += 1;
-                                    signer.small_payload(None).await
+                                    Some(signer.small_payload(None).await)
                                 }
                                 SeiKind::SignedReuse => {
-                                    stats.signed_nals += 1;
-                                    signer.reused_signed_payload().await?
+                                    match signer.reused_signed_payload().await {
+                                        Ok(p) => {
+                                            stats.signed_nals += 1;
+                                            Some(p)
+                                        }
+                                        Err(err) => {
+                                            stats.sign_skips += 1;
+                                            if last_sign_warn.is_none_or(|t| {
+                                                t.elapsed() >= Duration::from_secs(10)
+                                            }) {
+                                                tracing::warn!(
+                                                    target: "sei_proxy",
+                                                    error = %err,
+                                                    "SEI reused signature skipped; continuing FLV relay"
+                                                );
+                                                last_sign_warn = Some(Instant::now());
+                                            }
+                                            None
+                                        }
+                                    }
                                 }
                                 SeiKind::SignedNew => {
-                                    stats.signed_nals += 1;
                                     let refresh = signer
                                         .should_refresh_signature(tag.timestamp_ms, 30_000)
                                         .await;
-                                    signer.signed_payload(None, refresh).await?
+                                    match signer.signed_payload(None, refresh).await {
+                                        Ok(p) => {
+                                            stats.signed_nals += 1;
+                                            Some(p)
+                                        }
+                                        Err(err) => {
+                                            stats.sign_skips += 1;
+                                            if last_sign_warn.is_none_or(|t| {
+                                                t.elapsed() >= Duration::from_secs(10)
+                                            }) {
+                                                tracing::warn!(
+                                                    target: "sei_proxy",
+                                                    error = %err,
+                                                    "SEI signed payload skipped; continuing FLV relay"
+                                                );
+                                                last_sign_warn = Some(Instant::now());
+                                            }
+                                            None
+                                        }
+                                    }
                                 }
                             };
-                            nals.push(if hevc {
-                                build_hevc_sei100(&payload)
-                            } else {
-                                build_h264_sei100(&payload)
-                            });
+                            if let Some(payload) = maybe_payload {
+                                nals.push(if hevc {
+                                    build_hevc_sei100(&payload)
+                                } else {
+                                    build_h264_sei100(&payload)
+                                });
+                            }
                         }
-                        let (injected_data, ok) = inject_sei_into_tag(&tag.data, &nals);
-                        if ok {
-                            stats.injected_nals += nals.len() as u64;
-                            tag.data = Bytes::from(injected_data);
+                        if !nals.is_empty() {
+                            let (injected_data, ok) = inject_sei_into_tag(&tag.data, &nals);
+                            if ok {
+                                stats.injected_nals += nals.len() as u64;
+                                tag.data = Bytes::from(injected_data);
+                            }
                         }
                     }
                 }
@@ -745,6 +804,180 @@ impl SeiProxyHandle {
     }
 }
 
+/// Builds FFmpeg CLI arguments for a single-process transparent RTMP/RTMPS relay
+/// (zero SEI injection, zero `XFrameSign`, `-c copy`) used for `--proxy-only` and Streamlabs.
+pub fn build_transparent_relay_args(
+    listen_url: &str,
+    output_url: &str,
+    listen_timeout_secs: u32,
+) -> Vec<String> {
+    vec![
+        "-hide_banner".to_string(),
+        "-loglevel".to_string(),
+        "warning".to_string(),
+        "-listen".to_string(),
+        "1".to_string(),
+        "-timeout".to_string(),
+        listen_timeout_secs.max(1).to_string(),
+        "-i".to_string(),
+        listen_url.to_string(),
+        "-map".to_string(),
+        "0:v:0?".to_string(),
+        "-map".to_string(),
+        "0:a:0?".to_string(),
+        "-c".to_string(),
+        "copy".to_string(),
+        "-f".to_string(),
+        "flv".to_string(),
+        output_url.to_string(),
+    ]
+}
+
+/// Redacts RTMP/RTMPS stream keys & query parameters before writing FFmpeg stderr to `daemon.log`.
+pub fn sanitize_ffmpeg_stderr_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(pos) = rest.find("rtmp://").or_else(|| rest.find("rtmps://")) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || c == '\'' || c == '"' || c == ')')
+            .unwrap_or(after.len());
+        let url = &after[..end];
+        // Keep scheme://host[:port]/app and redact stream key / query string
+        let mut slash_count = 0usize;
+        let mut cut = url.len();
+        for (idx, ch) in url.char_indices() {
+            if ch == '?' {
+                cut = cut.min(idx);
+                break;
+            }
+            if ch == '/' {
+                slash_count += 1;
+                if slash_count == 4 {
+                    cut = idx + 1;
+                    break;
+                }
+            }
+        }
+        if cut < url.len() {
+            out.push_str(&url[..cut]);
+            out.push_str("***");
+        } else {
+            out.push_str(url);
+        }
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn spawn_stderr_logger(
+    role: &'static str,
+    stderr: tokio::process::ChildStderr,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                tracing::warn!(
+                    target: "sei_proxy",
+                    role = role,
+                    "ffmpeg: {}",
+                    sanitize_ffmpeg_stderr_line(trimmed)
+                );
+            }
+        }
+    })
+}
+
+/// Start an in-process transparent RTMP/RTMPS relay (`-c copy`, no SEI/XFrameSign) that listens
+/// on `rtmp://{listen_host}:{listen_port}/live/obs` and forwards directly to `output_url`.
+pub fn spawn_transparent_rtmp_relay(
+    ffmpeg_bin: String,
+    listen_host: String,
+    listen_port: u16,
+    output_url: String,
+    listen_timeout_secs: u32,
+) -> SeiProxyHandle {
+    let (stop_tx, mut stop_rx) = watch::channel(false);
+    let alive = Arc::new(AtomicBool::new(true));
+    let alive_clone = Arc::clone(&alive);
+    let listen_url = format!("rtmp://{listen_host}:{listen_port}/live/obs");
+    let listen_url_task = listen_url.clone();
+
+    tokio::spawn(async move {
+        let mut recover_count = 0usize;
+        let mut last_recover = Instant::now();
+
+        while !*stop_rx.borrow() {
+            let args = build_transparent_relay_args(
+                &listen_url_task,
+                &output_url,
+                listen_timeout_secs,
+            );
+            let mut cmd = Command::new(&ffmpeg_bin);
+            cmd.args(&args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+
+            let Ok(mut child) = cmd.spawn() else {
+                tracing::error!("Failed to spawn transparent FFmpeg RTMP relay");
+                break;
+            };
+            let stderr_task = child
+                .stderr
+                .take()
+                .map(|s| spawn_stderr_logger("transparent_relay", s));
+
+            tokio::select! {
+                res = child.wait() => {
+                    if let Some(t) = stderr_task {
+                        let _ = tokio::time::timeout(Duration::from_millis(200), t).await;
+                    }
+                    if *stop_rx.borrow() {
+                        break;
+                    }
+                    if last_recover.elapsed().as_secs_f64() > PUSH_RECOVERY_COOLDOWN_SECS {
+                        recover_count = 0;
+                    }
+                    recover_count += 1;
+                    last_recover = Instant::now();
+                    tracing::warn!(status = ?res, attempt = recover_count, "Transparent RTMP relay cycle ended");
+                    if recover_count > MAX_PUSH_RECOVERIES {
+                        break;
+                    }
+                    let delay = PUSH_RECOVERY_BACKOFF_SECS[(recover_count - 1).min(PUSH_RECOVERY_BACKOFF_SECS.len() - 1)];
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                        _ = stop_rx.changed() => break,
+                    }
+                }
+                _ = stop_rx.changed() => {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    if let Some(t) = stderr_task {
+                        t.abort();
+                    }
+                    break;
+                }
+            }
+        }
+
+        alive_clone.store(false, Ordering::Relaxed);
+    });
+
+    SeiProxyHandle {
+        stop_tx,
+        alive,
+        listen_url,
+        listen_port,
+    }
+}
+
 /// Start an in-process SEI proxy that listens via FFmpeg RTMP listener, pipes FLV through
 /// the pure-Rust `inject_flv_stream` engine, and pushes to TikTok RTMP with keyframe recovery.
 pub fn spawn_sei_proxy(config: SeiProxyConfig, xframe: XFrameSign) -> SeiProxyHandle {
@@ -787,14 +1020,20 @@ pub fn spawn_sei_proxy(config: SeiProxyConfig, xframe: XFrameSign) -> SeiProxyHa
                     "pipe:1",
                 ])
                 .stdout(Stdio::piped())
-                .stderr(Stdio::null());
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
 
             let Ok(mut listen_child) = listen_cmd.spawn() else {
                 tracing::error!("Failed to spawn FFmpeg RTMP listener");
                 break;
             };
+            let listen_stderr_task = listen_child
+                .stderr
+                .take()
+                .map(|s| spawn_stderr_logger("listen", s));
             let Some(listen_stdout) = listen_child.stdout.take() else {
                 let _ = listen_child.kill().await;
+                let _ = listen_child.wait().await;
                 break;
             };
 
@@ -821,22 +1060,38 @@ pub fn spawn_sei_proxy(config: SeiProxyConfig, xframe: XFrameSign) -> SeiProxyHa
                     &config.output_url,
                 ])
                 .stdin(Stdio::piped())
-                .stderr(Stdio::null());
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
 
             let Ok(mut push_child) = push_cmd.spawn() else {
                 let _ = listen_child.kill().await;
+                let _ = listen_child.wait().await;
                 break;
             };
+            let push_stderr_task = push_child
+                .stderr
+                .take()
+                .map(|s| spawn_stderr_logger("push", s));
             let Some(push_stdin) = push_child.stdin.take() else {
                 let _ = listen_child.kill().await;
+                let _ = listen_child.wait().await;
                 let _ = push_child.kill().await;
+                let _ = push_child.wait().await;
                 break;
             };
 
             tokio::select! {
                 res = inject_flv_stream(listen_stdout, push_stdin, &signer) => {
                     let _ = listen_child.kill().await;
+                    let _ = listen_child.wait().await;
                     let _ = push_child.kill().await;
+                    let _ = push_child.wait().await;
+                    if let Some(t) = listen_stderr_task {
+                        let _ = tokio::time::timeout(Duration::from_millis(200), t).await;
+                    }
+                    if let Some(t) = push_stderr_task {
+                        let _ = tokio::time::timeout(Duration::from_millis(200), t).await;
+                    }
                     if let Err(err) = res {
                         if last_recover.elapsed().as_secs_f64() > PUSH_RECOVERY_COOLDOWN_SECS {
                             recover_count = 0;
@@ -848,12 +1103,23 @@ pub fn spawn_sei_proxy(config: SeiProxyConfig, xframe: XFrameSign) -> SeiProxyHa
                             break;
                         }
                         let delay = PUSH_RECOVERY_BACKOFF_SECS[(recover_count - 1).min(PUSH_RECOVERY_BACKOFF_SECS.len() - 1)];
-                        tokio::time::sleep(Duration::from_secs(delay)).await;
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                            _ = stop_rx.changed() => break,
+                        }
                     }
                 }
                 _ = stop_rx.changed() => {
                     let _ = listen_child.kill().await;
+                    let _ = listen_child.wait().await;
                     let _ = push_child.kill().await;
+                    let _ = push_child.wait().await;
+                    if let Some(t) = listen_stderr_task {
+                        t.abort();
+                    }
+                    if let Some(t) = push_stderr_task {
+                        t.abort();
+                    }
                     break;
                 }
             }
@@ -1032,5 +1298,73 @@ mod tests {
         let out_tag = out_demux.next_tag().expect("decoded output tag");
         assert_eq!(out_tag.tag_type, 9);
         assert!(out_tag.data.len() > tag.data.len());
+    }
+
+    #[test]
+    fn test_build_transparent_relay_args_copy_without_sei() {
+        let args = build_transparent_relay_args(
+            "rtmp://10.200.9.2:19355/live",
+            "rtmps://live.example.com:443/app/key",
+            300,
+        );
+        assert!(args.windows(2).any(|w| w == ["-listen", "1"]));
+        assert!(args.windows(2).any(|w| w == ["-i", "rtmp://10.200.9.2:19355/live"]));
+        assert!(args.windows(2).any(|w| w == ["-c", "copy"]));
+        assert!(args.windows(2).any(|w| w == ["-f", "flv"]));
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("rtmps://live.example.com:443/app/key")
+        );
+        assert!(!args.iter().any(|a| a.contains("filter_units") || a.contains("sei_user_data")));
+    }
+
+    #[test]
+    fn test_sanitize_ffmpeg_stderr_redacts_stream_keys() {
+        let raw = "Error writing to 'rtmps://push-rtmp.tiktokcdn.com/stage/secret_stream_key_123?expire=999': Broken pipe";
+        let safe = sanitize_ffmpeg_stderr_line(raw);
+        assert!(safe.contains("rtmps://push-rtmp.tiktokcdn.com/stage/***"));
+        assert!(!safe.contains("secret_stream_key_123"));
+        assert!(!safe.contains("expire=999"));
+        assert!(safe.contains("Broken pipe"));
+    }
+
+    #[tokio::test]
+    async fn test_inject_flv_stream_survives_xframesign_outage_without_abort() {
+        let mut input = BytesMut::new();
+        input.put_slice(b"FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00");
+        let tag = FlvTag {
+            tag_type: 9,
+            timestamp_ms: 0,
+            data: Bytes::from_static(&[0x17, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x65]),
+        };
+        tag.encode_into(&mut input);
+
+        // No XFrameSign client and no cached signature -> must NOT abort the FLV relay
+        let signer = LocalSeiSigner::new(
+            SeiSignerParams {
+                uid: "100".into(),
+                device_id: "200".into(),
+                room_id: "300".into(),
+                aid: "8311".into(),
+                width: 1080,
+                height: 1920,
+            },
+            None,
+        );
+
+        let mut output = Vec::new();
+        let stats = inject_flv_stream(&input[..], &mut output, &signer)
+            .await
+            .expect("FLV stream must survive XFrameSign outage");
+        assert_eq!(stats.video_tags, 1);
+        assert_eq!(stats.signed_nals, 0);
+        assert_eq!(stats.small_nals, 1);
+        assert_eq!(stats.sign_skips, 1);
+        assert_eq!(stats.injected_nals, 1);
+
+        let mut out_demux = FlvDemuxer::new();
+        out_demux.push_bytes(&output);
+        assert!(out_demux.try_read_header().unwrap().is_some());
+        assert!(out_demux.next_tag().is_some());
     }
 }

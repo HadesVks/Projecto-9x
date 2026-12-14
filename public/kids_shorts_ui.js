@@ -9,8 +9,38 @@
 
   let deps = {
     apiJson: null,
-    notify: null
+    notify: null,
+    refreshAccounts: null
   };
+
+  const DEFAULT_CHANNELS = [
+    { id: 'hades', channelName: 'Hades', niche: 'Terror & Lore' },
+    { id: 'angel', channelName: 'Angel', niche: 'Speedrun & Retos' },
+    { id: 'itskacks', channelName: 'Itskacks', niche: 'Glitches & Circus' }
+  ];
+
+  function getChannelList() {
+    if (Array.isArray(ksState?.channels) && ksState.channels.length > 0) {
+      return ksState.channels;
+    }
+    return DEFAULT_CHANNELS;
+  }
+
+  function applyApiStateResponse(res) {
+    if (!res || typeof res !== 'object') return;
+    if (Array.isArray(res.channels) || Array.isArray(res.videos) || res.settings) {
+      const prevLogs = Array.isArray(ksState?.logs) ? ksState.logs : [];
+      ksState = {
+        ...res,
+        logs: Array.isArray(res.logs) ? res.logs : prevLogs
+      };
+    } else if (ksState) {
+      ksState = { ...ksState, ...res };
+    } else {
+      ksState = res;
+    }
+    window.Projecto9xHub?.updateData?.({ kidsShorts: ksState });
+  }
 
   let ksState = null;
   let channelChart = null;
@@ -52,21 +82,76 @@
     return d.toLocaleString([], { month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit' });
   }
 
+  function syncDynamicChannelSelects() {
+    const channels = getChannelList();
+    const sig = channels.map((c) => `${c.id}:${c.channelName || ''}:${c.youtubeHandle || ''}`).join('|');
+
+    const updateSelect = (selId, optionsHtml) => {
+      const sel = el(selId);
+      if (!sel || sel.dataset.chSig === sig) return;
+      const prev = sel.value;
+      sel.dataset.chSig = sig;
+      sel.innerHTML = optionsHtml;
+      if (prev && Array.from(sel.options).some((o) => o.value === prev)) {
+        sel.value = prev;
+      }
+    };
+
+    const chOpts = channels
+      .map((c) => {
+        const extra = c.niche ? ` (${c.niche})` : '';
+        return `<option value="${esc(c.id)}">${esc(c.channelName || c.id)}${esc(extra)}</option>`;
+      })
+      .join('');
+    updateSelect(
+      'ksProduceAccount',
+      `<option value="rotate">Rotar automáticamente (el siguiente)</option>${chOpts}<option value="all">Crear 1 para cada canal (todos · ${channels.length})</option>`
+    );
+
+    const simpleOpts = channels
+      .map((c) => `<option value="${esc(c.id)}">${esc(c.channelName || c.id)}</option>`)
+      .join('');
+    updateSelect('ksRemAccount', simpleOpts);
+    updateSelect('ksVideosFilterChannel', `<option value="">Todos los canales</option>${simpleOpts}`);
+    updateSelect('ksTrendingChannelFilter', `<option value="">Todos los canales</option>${simpleOpts}`);
+    updateSelect(
+      'ksCustomCharChannel',
+      channels.map((c) => `<option value="${esc(c.id)}">Canal: ${esc(c.channelName || c.id)}</option>`).join('')
+    );
+    updateSelect(
+      'ksAnalyticsChannelFilter',
+      `<option value="">Todos los canales</option>` +
+        channels
+          .map((c) => {
+            const h = c.youtubeHandle ? ` (${c.youtubeHandle})` : '';
+            return `<option value="${esc(c.id)}">${esc(c.channelName || c.id)}${esc(h)}</option>`;
+          })
+          .join('')
+    );
+  }
+
   function renderCharacterSelect() {
     const charSel = el('ksProduceCharacter');
     if (!charSel || !ksState || !Array.isArray(ksState.characters)) return;
     const acc = (el('ksProduceAccount')?.value || 'rotate').toLowerCase();
     const prevVal = charSel.value;
     const allChars = ksState.characters;
-    const filtered = ['hades', 'angel', 'itskacks'].includes(acc)
-      ? allChars.filter((c) => String(c.group || '').toLowerCase() === acc)
+    const knownIds = new Set(getChannelList().map((c) => String(c.id || '').toLowerCase()));
+    const isSpecificChannel = knownIds.has(acc);
+    const filtered = isSpecificChannel
+      ? allChars.filter((c) => String(c.group || c.channel || '').toLowerCase() === acc)
       : allChars;
-    const sig = `${acc}:${filtered.map((c) => c.id).join(',')}`;
+    const listToShow = filtered.length > 0 ? filtered : allChars;
+    const sig = `${acc}:${listToShow.map((c) => `${c.id}:${c.dynamic ? 1 : 0}`).join(',')}`;
     if (charSel.dataset.sig === sig) return;
     charSel.dataset.sig = sig;
-    charSel.innerHTML = `<option value="">Automático (rotación justa LRU · ${filtered.length} personajes)</option>` +
-      filtered.map((c) => `<option value="${esc(c.id)}">${esc(c.label)}${['hades', 'angel', 'itskacks'].includes(acc) ? '' : ` (${esc(c.group)})`}</option>`).join('');
-    if (prevVal && filtered.some((c) => c.id === prevVal)) {
+    charSel.innerHTML = `<option value="">Automático (rotación justa LRU · ${listToShow.length} personajes)</option>` +
+      listToShow.map((c) => {
+        const grp = c.group || c.channel || '';
+        const dynTag = c.dynamic ? ' ★' : '';
+        return `<option value="${esc(c.id)}">${esc(c.label || c.name || c.id)}${dynTag}${isSpecificChannel || !grp ? '' : ` (${esc(grp)})`}</option>`;
+      }).join('');
+    if (prevVal && listToShow.some((c) => c.id === prevVal)) {
       charSel.value = prevVal;
     } else {
       charSel.value = '';
@@ -75,6 +160,7 @@
 
   function renderSelectsOnce() {
     if (!ksState) return;
+    syncDynamicChannelSelects();
     const tplSel = el('ksProduceTemplate');
     if (tplSel && tplSel.options.length <= 1 && Array.isArray(ksState.templates)) {
       tplSel.innerHTML = '<option value="">Automática (anti-repetición)</option>' +
@@ -92,6 +178,7 @@
     if (el('ksKpiToday')) el('ksKpiToday').textContent = `${ksState.producedToday || 0} hoy · Hist. ${ksState.antiBot?.structuredHistoryCount || 0}/600`;
 
     const nextSlot = ksState.nextSlotInfo;
+    const chCount = getChannelList().length;
     if (el('ksKpiNext')) {
       el('ksKpiNext').textContent = nextSlot
         ? `${nextSlot.effectiveTime || nextSlot.time}`
@@ -100,7 +187,7 @@
     if (el('ksKpiNextSub')) {
       el('ksKpiNextSub').textContent = nextSlot
         ? `${String(nextSlot.account || '').toUpperCase()}${nextSlot.tomorrow ? ' (mañana)' : ' (hoy con jitter)'}`
-        : '3 canales gaming';
+        : `${chCount} canales gaming`;
     }
 
     const vidCount = (ksState.videos || []).length;
@@ -134,12 +221,17 @@
       const chs = Array.isArray(ksState.channels) ? ksState.channels : [];
       const ready = chs.filter((c) => c.canUpload || (c.connected && !c.oauthExpired)).length;
       const zdCount = chs.filter((c) => c.mode === 'zendriver_fallback').length;
-      const blocked = chs.filter((c) => c.oauthExpired && !c.hasZendriverCookies).length;
-      oauthVal.textContent = blocked > 0 ? `${ready}/${chs.length || 3} (Renovar)` : `${ready}/${chs.length || 3} OK`;
-      oauthVal.style.color = blocked > 0 || ready === 0 ? '#f87171' : '';
+      const blocked = Number(ksState.oauthExpiredCount ?? chs.filter((c) => c.oauthExpired && !c.hasZendriverCookies).length);
+      const quotaBlocked = Number(ksState.quotaBlockedCount ?? chs.filter((c) => c.quotaBlocked).length);
+      oauthVal.textContent = blocked > 0
+        ? `${ready}/${chs.length || 3} (Renovar)`
+        : (quotaBlocked > 0 ? `${ready}/${chs.length || 3} (Cuota)` : `${ready}/${chs.length || 3} OK`);
+      oauthVal.style.color = blocked > 0 || ready === 0 ? 'var(--studio-danger, #f87171)' : (quotaBlocked > 0 ? 'var(--studio-warn, #fbbf24)' : '');
       if (oauthSub) {
         if (blocked > 0) {
           oauthSub.textContent = `${blocked} canal(es) OAuth expirado(s) · Reconecta o pega cookies Zendriver`;
+        } else if (quotaBlocked > 0) {
+          oauthSub.textContent = `${quotaBlocked} canal(es) con cuota pausada · Revisa Canales de YouTube`;
         } else if (zdCount > 0) {
           oauthSub.textContent = `${ready - zdCount} OAuth2 + ${zdCount} Zendriver · Qwen3-TTS 1.7B`;
         } else {
@@ -165,16 +257,30 @@
         : 'Generar Short Ahora';
     }
 
+    const cancelBtn = el('ksCancelProduceBtn');
+    if (cancelBtn) {
+      const producing = Boolean(ksState.isProducing);
+      cancelBtn.style.display = producing ? '' : 'none';
+      if (!producing) {
+        cancelBtn.disabled = false;
+        cancelBtn.textContent = 'Cancelar producción';
+      }
+    }
+
     const banner = el('ksLiveJobBanner');
     if (banner) {
       if (ksState.isProducing && ksState.currentJob) {
         banner.style.display = 'block';
         banner.className = 'cookies-detect-box detect-ok';
-        banner.innerHTML = `<strong>Producción en curso:</strong> Canal <code>${esc(ksState.currentJob.account)}</code> · Plantilla <code>${esc(ksState.currentJob.template)}</code> · Personaje <code>${esc(ksState.currentJob.character)}</code>`;
+        banner.innerHTML = `<strong>Producción en curso:</strong> Canal <code>${esc(ksState.currentJob.account)}</code> · Plantilla <code>${esc(ksState.currentJob.template || 'auto')}</code> · Personaje <code>${esc(ksState.currentJob.character || 'auto')}</code>`;
       } else if (ksState.lastResult?.status === 'error') {
         banner.style.display = 'block';
         banner.className = 'cookies-detect-box detect-err';
         banner.innerHTML = `<strong>Último error:</strong> ${esc(ksState.lastResult.error || 'Fallo en producción')}`;
+      } else if (ksState.lastResult?.status === 'cancelled') {
+        banner.style.display = 'block';
+        banner.className = 'cookies-detect-box detect-warn';
+        banner.innerHTML = `<strong>Producción cancelada:</strong> ${esc(ksState.lastResult.message || 'El proceso fue detenido limpiamente.')}`;
       } else {
         banner.style.display = 'none';
       }
@@ -231,10 +337,14 @@
       return;
     }
 
+    const channels = getChannelList();
     list.innerHTML = slots.map((s, idx) => {
-      const effBadge = (s.effectiveTime && Number(ksState.settings?.jitterMin || 0) > 0)
+      const effBadge = (s.effectiveTime && (Number(ksState.settings?.jitterMin || 0) > 0 || s.effectiveTime !== s.time))
         ? `<span class="hint p9x-accent-title" style="font-size:0.7rem;line-height:1.1;" title="Hora real con jitter humano para hoy">Hoy ~${esc(s.effectiveTime)}</span>`
         : '';
+      const chOptions = channels.map((c) => `<option value="${esc(c.id)}" ${s.account === c.id ? 'selected' : ''}>${esc(c.channelName || c.id)}</option>`).join('');
+      const hasMatch = channels.some((c) => c.id === s.account);
+      const extraOpt = !hasMatch && s.account ? `<option value="${esc(s.account)}" selected>${esc(s.account)}</option>` : '';
       return `
       <div class="ks-sched-row" data-idx="${idx}">
         <label class="checkbox-container" style="margin:0;">
@@ -245,9 +355,7 @@
           ${effBadge}
         </div>
         <select class="ks-slot-account">
-          <option value="hades" ${s.account === 'hades' ? 'selected' : ''}>Hades</option>
-          <option value="angel" ${s.account === 'angel' ? 'selected' : ''}>Angel</option>
-          <option value="itskacks" ${s.account === 'itskacks' ? 'selected' : ''}>Itskacks</option>
+          ${chOptions}${extraOpt}
         </select>
         <select class="ks-slot-template">
           <option value="">Plantilla Auto</option>
@@ -291,7 +399,7 @@
     const channels = Array.isArray(ksState.channels) ? ksState.channels : [];
     const hasApp = Boolean(ksState.googleApp?.configured);
     const sig = `${hasApp ? 1 : 0}|${Array.from(openCallbackChannels).join(',')}|` + channels.map((c) =>
-      `${c.id}:${c.connected}:${c.oauthExpired}:${c.quotaBlocked}:${c.quotaBlockedUntil}:${c.hasZendriverCookies}:${c.zendriverCookieCount}:${c.youtubeTitle}:${c.subscriberCount}`
+      `${c.id}:${c.connected}:${c.oauthExpired}:${c.lastOAuthError || ''}:${c.quotaBlocked}:${c.quotaBlockedUntil || ''}:${c.lastQuotaError || ''}:${c.hasZendriverCookies}:${c.zendriverCookieCount || 0}:${c.zendriverUpdatedAt || ''}:${c.youtubeTitle || ''}:${c.subscriberCount ?? ''}`
     ).join('|');
     if (!force && sig === lastOAuthSig) return;
     lastOAuthSig = sig;
@@ -315,15 +423,16 @@
           : (ch.oauthExpired
             ? 'background:var(--studio-danger-bg);color:var(--studio-danger);border:1px solid var(--studio-danger-border);'
             : ''));
-      const errBanner = ch.oauthExpired
-        ? `<div class="error-text" style="margin-top:6px;font-size:0.76rem;">⚠️ ${esc(ch.lastOAuthError || 'Token OAuth expirado (Google Testing 7d). Reconecta con Google o guarda cookies de respaldo Zendriver.')}</div>`
+      const errBanner = (ch.oauthExpired || ch.lastOAuthError)
+        ? `<div class="error-text ks-wrap-text" style="margin-top:6px;font-size:0.76rem;">⚠️ ${esc(ch.lastOAuthError || 'Token OAuth expirado (Google Testing 7d). Reconecta con Google o guarda cookies de respaldo Zendriver.')}</div>`
         : '';
       const quotaBanner = ch.quotaBlocked
-        ? `<div class="hint" style="margin-top:6px;color:var(--studio-warn);font-size:0.76rem;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        ? `<div class="hint ks-wrap-text" style="margin-top:6px;color:var(--studio-warn);font-size:0.76rem;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
             <span>🛑 Circuit Breaker de cuota activo hasta ${esc(fmtDateShort(ch.quotaBlockedUntil))} (${esc(ch.lastQuotaError || 'límite diario YouTube API')}).</span>
             <button type="button" class="btn btn-sm btn-neutral-sm ks-oa-reset-quota" data-channel="${esc(ch.id)}">Reiniciar Cuota</button>
           </div>`
         : '';
+      const zdUpdatedTxt = ch.zendriverUpdatedAt ? ` · act. ${fmtDateShort(ch.zendriverUpdatedAt)}` : '';
       return `
       <div class="ks-oauth-card">
         <div class="ks-oauth-head">
@@ -354,7 +463,7 @@
         </div>
 
         <details class="adv-drawer" style="margin-top:8px;">
-          <summary>${ch.hasZendriverCookies ? `Respaldo Zendriver listo (${Number(ch.zendriverCookieCount || 0)} cookies)` : 'Respaldo sin OAuth (Cookies YouTube Studio · Zendriver)'}</summary>
+          <summary>${ch.hasZendriverCookies ? `Respaldo Zendriver listo (${Number(ch.zendriverCookieCount || 0)} cookies${esc(zdUpdatedTxt)})` : 'Respaldo sin OAuth (Cookies YouTube Studio · Zendriver)'}</summary>
           <div class="adv-drawer-body ks-zd-form" data-channel="${esc(ch.id)}">
             <div class="hint" style="margin-bottom:6px;font-size:0.75rem;">
               Si el token OAuth caduca cada 7 días, pega aquí las cookies exportadas de <code>studio.youtube.com</code> (JSON de Cookie-Editor o header <code>SID=...; SAPISID=...</code>) para que publique automáticamente vía Zendriver.
@@ -398,20 +507,31 @@
   function renderChart() {
     const canvas = el('ksChannelChart');
     if (!canvas || !window.Chart || !ksState) return;
-    const stats = ksState.accountStats || { hades: 0, angel: 0, itskacks: 0 };
+    const stats = ksState.accountStats || {};
     const tplStats = ksState.templateStats || {};
+    const chList = getChannelList();
+    const chIds = Array.from(new Set([...chList.map((c) => c.id), ...Object.keys(stats)]));
+    const chPalette = [
+      'rgba(239, 68, 68, 0.8)',
+      'rgba(56, 189, 248, 0.8)',
+      'rgba(192, 132, 252, 0.8)',
+      'rgba(245, 158, 11, 0.8)'
+    ];
+    const chLabels = chIds.map((id) => {
+      const found = chList.find((c) => c.id === id);
+      return found?.channelName || id;
+    });
+    const chCounts = chIds.map((id) => Number(stats[id] || 0));
     const tplLabels = Object.keys(tplStats);
-    const tplCounts = tplLabels.map((k) => tplStats[k]);
+    const tplCounts = tplLabels.map((k) => Number(tplStats[k] || 0));
 
     const data = {
-      labels: ['Hades', 'Angel', 'Itskacks', ...tplLabels.map((t) => t.replace(/_/g, ' '))],
+      labels: [...chLabels, ...tplLabels.map((t) => t.replace(/_/g, ' '))],
       datasets: [{
         label: 'Shorts Producidos',
-        data: [stats.hades || 0, stats.angel || 0, stats.itskacks || 0, ...tplCounts],
+        data: [...chCounts, ...tplCounts],
         backgroundColor: [
-          'rgba(239, 68, 68, 0.8)',
-          'rgba(56, 189, 248, 0.8)',
-          'rgba(192, 132, 252, 0.8)',
+          ...chIds.map((_, i) => chPalette[i % chPalette.length]),
           ...tplLabels.map(() => 'rgba(34, 197, 94, 0.55)')
         ],
         borderRadius: 6
@@ -465,12 +585,12 @@
     if (channelChart) {
       try { channelChart.destroy(); } catch {}
       channelChart = null;
-      renderChannelChart();
+      renderChart();
     }
   });
 
   function _videoStatusMeta(v) {
-    const raw = String(v.status || '').toLowerCase();
+    const raw = String(v.status || v.uploadStatus || '').toLowerCase();
     const ytId = String(v.youtubeVideoId || '');
     const isRealPublished = (raw === 'success' || raw === 'published') && ytId && !ytId.startsWith('simulated') && !ytId.startsWith('oauth_expired') && !ytId.startsWith('local_');
     if (isRealPublished) return { label: 'Publicado ✓', cls: 'is-ok', published: true, ytId };
@@ -499,13 +619,14 @@
       return true;
     });
 
-    // No interrumpir si hay un <video> reproduciéndose o el usuario está editando un campo (INPUT/SELECT/TEXTAREA)
+    // No interrumpir si hay un <video> reproduciéndose, el usuario edita un campo o tiene abierto el drawer de metadatos
     const hasPlaying = Array.from(grid.querySelectorAll('video')).some((vid) => !vid.paused && !vid.ended);
     const activeEl = document.activeElement;
     const activeTag = activeEl?.tagName || '';
     const isEditingField = Boolean(activeEl && grid.contains(activeEl) && (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT'));
-    const sig = `${chFilter}:${stFilter}|` + videos.slice(0, 24).map((v) => `${v.filename}:${v.status}:${v.youtubeVideoId || ''}:${v.sizeMb}`).join('|');
-    if (!force && (hasPlaying || isEditingField || (sig && sig === lastVideosSig))) return;
+    const hasOpenDrawer = Boolean(grid.querySelector('details.ks-vid-meta-drawer[open]'));
+    const sig = `${chFilter}:${stFilter}|` + videos.slice(0, 24).map((v) => `${v.filename}:${v.status || v.uploadStatus || ''}:${v.youtubeVideoId || ''}:${v.sizeMb}:${v.vlmScore ?? ''}:${v.thumbUrl || ''}`).join('|');
+    if (!force && (hasPlaying || isEditingField || hasOpenDrawer || (sig && sig === lastVideosSig))) return;
     lastVideosSig = sig;
 
     if (videos.length === 0) {
@@ -513,23 +634,52 @@
       return;
     }
 
-    const recentSimCount = allVideos.slice(0, 5).filter((v) => v.status === 'simulated' || String(v.youtubeVideoId || '').startsWith('simulated')).length;
+    const recentSimCount = allVideos.slice(0, 5).filter((v) => {
+      const st = String(v.status || v.uploadStatus || '').toLowerCase();
+      return st === 'simulated' || String(v.youtubeVideoId || '').startsWith('simulated');
+    }).length;
     const simBanner = recentSimCount >= 2
-      ? '<div class="error-text" style="grid-column:1/-1;padding:10px 12px;border-radius:8px;border:1px solid rgba(239,68,68,0.4);background:rgba(239,68,68,0.1);">Aviso: los últimos Shorts se marcaron como <strong>simulated</strong> (no se subieron a YouTube) porque el token OAuth de Google caducó. Reconecta los canales en la pestaña "Canales &amp; OAuth".</div>'
+      ? '<div class="error-text ks-wrap-text" style="grid-column:1/-1;padding:10px 12px;border-radius:8px;border:1px solid rgba(239,68,68,0.4);background:rgba(239,68,68,0.1);">Aviso: los últimos Shorts se marcaron como <strong>simulated</strong> (no se subieron a YouTube) porque el token OAuth de Google caducó. Reconecta los canales en la pestaña "Canales de YouTube".</div>'
       : '';
 
+    const chList = getChannelList();
     grid.innerHTML = simBanner + videos.slice(0, 24).map((v) => {
       const sm = _videoStatusMeta(v);
+      const videoUrl = v.url || v.videoUrl || '';
+      const thumbUrl = String(v.thumbUrl || '').trim();
+      const posterAttr = thumbUrl ? ` poster="${esc(thumbUrl)}"` : '';
+      const noThumbPlaceholder = thumbUrl
+        ? ''
+        : `<span class="ks-video-poster-placeholder" aria-hidden="true">MP4 9:16 · ${esc((v.account || 'YT').toUpperCase())}</span>`;
       const ytLink = sm.ytId
         ? `<a href="https://www.youtube.com/shorts/${encodeURIComponent(sm.ytId)}" target="_blank" rel="noopener" class="btn btn-sm btn-accent-sm" style="text-decoration:none;">YouTube ↗</a>`
         : '';
+      const chOptions = chList
+        .map((c) => `<option value="${esc(c.id)}" ${v.account === c.id ? 'selected' : ''}>${esc(c.channelName || c.id)}</option>`)
+        .join('');
+      const extraChOpt = v.account && !chList.some((c) => c.id === v.account)
+        ? `<option value="${esc(v.account)}" selected>${esc(v.account)}</option>`
+        : '';
+      const revealHtml = v.revealText && v.revealText !== v.hookText
+        ? `<div class="ks-video-reveal ks-wrap-text" title="${esc(v.revealText)}">Reveal: ${esc(v.revealText.slice(0, 110))}${v.revealText.length > 110 ? '…' : ''}</div>`
+        : '';
+      const descHtml = v.description
+        ? `<div class="ks-video-desc ks-wrap-text" title="${esc(v.description)}">${esc(v.description.slice(0, 140))}${v.description.length > 140 ? '…' : ''}</div>`
+        : '';
+      const qaNoteHtml = v.qaNote
+        ? `<div class="ks-video-qa-note ks-wrap-text">QA: ${esc(v.qaNote)}</div>`
+        : '';
+      const aiChip = v.aiUsed === true
+        ? '<span class="tag tag-accent">IA</span>'
+        : (v.aiUsed === false ? '<span class="tag">Curado</span>' : '');
       return `
-      <article class="ks-video-card">
-        <div class="ks-video-player-wrap">
-          <video controls preload="none" playsinline src="${esc(v.url)}"></video>
+      <article class="ks-video-card" data-file="${esc(v.filename)}">
+        <div class="ks-video-player-wrap${thumbUrl ? '' : ' is-no-thumb'}">
+          ${noThumbPlaceholder}
+          <video controls preload="none" playsinline${posterAttr} src="${esc(videoUrl)}"></video>
         </div>
         <div class="ks-video-meta">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
             <span class="ks-status-pill ${sm.cls}">${esc(sm.label)}</span>
             <span class="hint" style="font-size:0.72rem;">${esc(fmtDateShort(v.createdAt))}</span>
           </div>
@@ -537,23 +687,50 @@
           <div class="ks-video-chips">
             <span class="tag">${esc((v.account || 'yt').toUpperCase())}</span>
             ${v.game ? `<span class="tag">${esc(v.game)}</span>` : ''}
-            ${v.template ? `<span class="tag">${esc(v.template.replace(/_/g, ' '))}</span>` : ''}
-            ${v.vlmScore ? `<span class="tag tag-accent">QA ${esc(v.vlmScore)}</span>` : ''}
+            ${v.template ? `<span class="tag">${esc(String(v.template).replace(/_/g, ' '))}</span>` : ''}
+            ${v.vlmScore !== null && v.vlmScore !== undefined && v.vlmScore !== '' ? `<span class="tag tag-accent">QA ${esc(v.vlmScore)}</span>` : ''}
+            ${aiChip}
             <span class="tag">${esc(v.sizeMb)} MB</span>
           </div>
-          ${v.hookText ? `<div class="hint" style="font-size:11px;margin-top:2px;opacity:0.88;">🎙️ ${esc(v.hookText.slice(0, 110))}${v.hookText.length > 110 ? '…' : ''}</div>` : ''}
+          ${v.hookText ? `<div class="hint ks-wrap-text" style="font-size:11px;margin-top:2px;opacity:0.9;">🎙️ ${esc(v.hookText.slice(0, 110))}${v.hookText.length > 110 ? '…' : ''}</div>` : ''}
+          ${revealHtml}
+          ${descHtml}
+          ${qaNoteHtml}
           <div class="ks-video-actions" style="flex-wrap:wrap;">
             <input type="text" class="ks-vid-title-inp" value="${esc(v.title)}" maxlength="100" aria-label="Título para YouTube" style="width:100%;font-size:12px;padding:4px 8px;margin-bottom:4px;" />
             <select class="ks-vid-upload-ch" data-file="${esc(v.filename)}" aria-label="Canal YouTube destino">
-              <option value="hades" ${v.account === 'hades' ? 'selected' : ''}>Hades</option>
-              <option value="angel" ${v.account === 'angel' ? 'selected' : ''}>Angel</option>
-              <option value="itskacks" ${v.account === 'itskacks' ? 'selected' : ''}>Itskacks</option>
+              ${chOptions}${extraChOpt}
             </select>
             <button type="button" class="btn btn-sm ${sm.published ? 'btn-neutral-sm' : 'btn-primary'} ks-vid-upload-btn" data-file="${esc(v.filename)}">${sm.published ? 'Re-subir' : 'Subir'}</button>
             ${ytLink}
-            <a href="${esc(v.url)}" download="${esc(v.filename)}" class="btn btn-sm btn-neutral-sm" style="text-decoration:none;">MP4</a>
-            <button type="button" class="btn btn-sm btn-danger-sm ks-vid-del-btn" data-file="${esc(v.filename)}" title="Borrar MP4">✕</button>
+            <a href="${esc(videoUrl)}" download="${esc(v.filename)}" class="btn btn-sm btn-neutral-sm" style="text-decoration:none;">MP4</a>
+            <button type="button" class="btn btn-sm btn-danger-sm ks-vid-del-btn" data-file="${esc(v.filename)}" title="Borrar MP4" aria-label="Borrar MP4">✕</button>
           </div>
+          <details class="adv-drawer ks-vid-meta-drawer">
+            <summary>Opciones de subida (privacidad, descripción, tags)</summary>
+            <div class="adv-drawer-body ks-vid-meta-fields">
+              <label>
+                <span>Privacidad</span>
+                <select class="ks-vid-privacy-sel" aria-label="Privacidad YouTube">
+                  <option value="public" selected>Público</option>
+                  <option value="unlisted">Oculto (Unlisted)</option>
+                  <option value="private">Privado</option>
+                </select>
+              </label>
+              <label>
+                <span>Descripción</span>
+                <textarea class="ks-vid-desc-inp" rows="2" maxlength="4000" placeholder="Descripción opcional del Short...">${esc(v.description || '')}</textarea>
+              </label>
+              <label>
+                <span>Tags (separados por coma)</span>
+                <input type="text" class="ks-vid-tags-inp" placeholder="shorts, gaming, roblox" />
+              </label>
+              <label>
+                <span>Comentario fijado (opcional)</span>
+                <input type="text" class="ks-vid-comment-inp" maxlength="500" placeholder="¿Qué personaje ganó para ti?" />
+              </label>
+            </div>
+          </details>
         </div>
       </article>
     `;
@@ -591,7 +768,10 @@
     const fmt = (n) => Number(n || 0).toLocaleString();
     if (totalsEl && ksAnalytics.totals) {
       const t = ksAnalytics.totals;
-      totalsEl.textContent = `Total: ${fmt(t.subscribers)} subs · ${fmt(t.views)} vistas · ${fmt(t.likes)} likes · ${fmt(t.comments)} comentarios (${fmt(t.videos)} Shorts)`;
+      const syncTag = ksAnalytics.fetchedAt
+        ? ` · ${ksAnalytics.fromCache ? 'caché' : 'en vivo'} ${fmtDateShort(ksAnalytics.fetchedAt)}`
+        : '';
+      totalsEl.textContent = `Total: ${fmt(t.subscribers)} subs · ${fmt(t.views)} vistas · ${fmt(t.likes)} likes · ${fmt(t.comments)} comentarios (${fmt(t.videos)} Shorts)${syncTag}`;
     }
     chBox.innerHTML = ksAnalytics.channels.map((c) => {
       const eng = c.engagementRate !== undefined
@@ -651,18 +831,34 @@
 
   async function loadYoutubeAnalytics(forceRefresh = false) {
     const btn = el('ksRefreshAnalyticsBtn');
-    if (btn) btn.disabled = true;
+    const prevHtml = btn ? btn.innerHTML : '';
+    if (btn) {
+      btn.disabled = true;
+      if (forceRefresh) btn.textContent = 'Actualizando...';
+    }
     try {
       const res = await deps.apiJson(`/api/kids-shorts/analytics${forceRefresh ? '?refresh=1' : ''}`);
-      if (res?.ok) {
-        ksAnalytics = res;
+      const payload = Array.isArray(res?.channels)
+        ? res
+        : (res?.analytics && Array.isArray(res.analytics.channels) ? { ...res.analytics, fromCache: res.fromCache, fetchedAt: res.fetchedAt } : null);
+      if (payload) {
+        ksAnalytics = payload;
         renderYoutubeAnalytics();
+        if (forceRefresh) {
+          deps.notify?.('Analítica de YouTube actualizada.');
+        }
       }
     } catch (err) {
       const chBox = el('ksAnalyticsChannelsGrid');
-      if (chBox) chBox.innerHTML = `<div class="hint">Error cargando analítica: ${esc(err.message)}</div>`;
+      if (chBox) chBox.innerHTML = `<div class="hint ks-wrap-text">Error cargando analítica: ${esc(err.message)}</div>`;
+      if (forceRefresh) {
+        deps.notify?.(err.message || 'Error actualizando analítica YouTube', true);
+      }
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn) {
+        btn.disabled = false;
+        if (forceRefresh && prevHtml) btn.innerHTML = prevHtml;
+      }
     }
   }
 
@@ -782,11 +978,33 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ account, template, character, noUpload })
         });
-        ksState = res;
+        applyApiStateResponse(res);
         renderAll();
         deps.notify?.(`Producción iniciada para: ${(res.job?.queue || [account]).join(', ')}.`);
       } catch (err) {
         deps.notify?.(err.message, true);
+      }
+    });
+
+    el('ksCancelProduceBtn')?.addEventListener('click', async () => {
+      const btn = el('ksCancelProduceBtn');
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'Cancelando...';
+      }
+      try {
+        const res = await deps.apiJson('/api/kids-shorts/cancel', { method: 'POST' });
+        applyApiStateResponse(res);
+        lastVideosSig = '';
+        renderAll();
+        const msg = res.result?.message || res.message || 'Producción cancelada limpiamente.';
+        deps.notify?.(msg);
+      } catch (err) {
+        deps.notify?.(err.message || 'No se pudo cancelar la producción.', true);
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = 'Cancelar producción';
+        }
       }
     });
 
@@ -1044,11 +1262,14 @@
         if (ev.data.channelId) openCallbackChannels.delete(ev.data.channelId);
         try {
           const fresh = await deps.apiJson('/api/kids-shorts/state');
-          ksState = fresh;
+          applyApiStateResponse(fresh);
+          lastOAuthSig = '';
           renderAll();
-          window.Projecto9xHub?.updateData({ kidsShorts: fresh });
         } catch {}
+        deps.refreshAccounts?.();
         deps.notify?.(`¡Canal ${ev.data.youtubeTitle || ev.data.channelId || 'YouTube'} conectado!`);
+      } else if (ev.data.error) {
+        deps.notify?.(String(ev.data.error), true);
       }
     });
 
@@ -1072,9 +1293,10 @@
         if (resetQuotaBtn) {
           resetQuotaBtn.disabled = true;
           const res = await deps.apiJson(`/api/kids-shorts/oauth/${encodeURIComponent(chId)}/reset-quota`, { method: 'POST' });
-          ksState = res;
+          applyApiStateResponse(res);
           lastOAuthSig = '';
           renderAll();
+          deps.refreshAccounts?.();
           deps.notify?.(`Circuit Breaker de cuota reiniciado para ${chId}.`);
           return;
         }
@@ -1091,8 +1313,10 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ cookies: rawCookies })
           });
-          ksState = res;
+          applyApiStateResponse(res);
+          lastOAuthSig = '';
           renderAll();
+          deps.refreshAccounts?.();
           deps.notify?.(`Cookies Zendriver guardadas para ${chId} (${res.result?.count || 0} cookies).`);
           return;
         }
@@ -1100,8 +1324,10 @@
           zdVerifyBtn.disabled = true;
           zdVerifyBtn.textContent = 'Probando...';
           const res = await deps.apiJson(`/api/kids-shorts/zendriver/${encodeURIComponent(chId)}/verify`, { method: 'POST' });
-          ksState = res;
+          applyApiStateResponse(res);
+          lastOAuthSig = '';
           renderAll();
+          deps.refreshAccounts?.();
           deps.notify?.(
             res.result?.ok
               ? `Sesión Zendriver YouTube Studio activa para ${chId}.`
@@ -1113,8 +1339,10 @@
         if (zdDelBtn) {
           zdDelBtn.disabled = true;
           const res = await deps.apiJson(`/api/kids-shorts/zendriver/${encodeURIComponent(chId)}/cookies`, { method: 'DELETE' });
-          ksState = res;
+          applyApiStateResponse(res);
+          lastOAuthSig = '';
           renderAll();
+          deps.refreshAccounts?.();
           deps.notify?.(`Cookies Zendriver eliminadas para ${chId}.`);
           return;
         }
@@ -1131,8 +1359,8 @@
             body: JSON.stringify({ redirectUri })
           });
           openCallbackChannels.add(chId);
-          renderOAuthChannels();
-          window.open(res.authUrl, '_blank', 'noopener');
+          renderOAuthChannels(true);
+          window.open(res.authUrl, '_blank');
           deps.notify?.('Se abrió Google para autorizar el canal. Si no cierra solo (LAN), pega la URL de retorno abajo.');
           return;
         }
@@ -1150,9 +1378,10 @@
             body: JSON.stringify({ codeOrUrl })
           });
           openCallbackChannels.delete(chId);
-          ksState = res;
+          applyApiStateResponse(res);
+          lastOAuthSig = '';
           renderAll();
-          window.Projecto9xHub?.updateData({ kidsShorts: res });
+          deps.refreshAccounts?.();
           const title = res.result?.youtubeTitle || chId;
           deps.notify?.(`¡Canal ${title} conectado por OAuth2 oficial!`);
           return;
@@ -1160,8 +1389,10 @@
         if (verifyBtn) {
           verifyBtn.disabled = true;
           const res = await deps.apiJson(`/api/kids-shorts/oauth/${encodeURIComponent(chId)}/verify`, { method: 'POST' });
-          ksState = res;
+          applyApiStateResponse(res);
+          lastOAuthSig = '';
           renderAll();
+          deps.refreshAccounts?.();
           const m = res.result?.meta;
           deps.notify?.(m?.title ? `Verificado: ${m.title} (${m.subscribers} subs)` : `Token de ${chId} válido.`);
           return;
@@ -1172,8 +1403,10 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ clear: true })
           });
-          ksState = res;
+          applyApiStateResponse(res);
+          lastOAuthSig = '';
           renderAll();
+          deps.refreshAccounts?.();
           deps.notify?.(`Credenciales OAuth2 de ${chId} eliminadas.`);
           return;
         }
@@ -1188,8 +1421,10 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(payload)
         });
-        ksState = res;
+        applyApiStateResponse(res);
+        lastOAuthSig = '';
         renderAll();
+        deps.refreshAccounts?.();
         deps.notify?.(`Credenciales OAuth2 de ${chId} guardadas.`);
       } catch (err) {
         deps.notify?.(err.message, true);
@@ -1213,15 +1448,23 @@
         const card = upBtn.closest('.ks-video-card');
         const account = card?.querySelector('.ks-vid-upload-ch')?.value || 'hades';
         const customTitle = card?.querySelector('.ks-vid-title-inp')?.value?.trim() || '';
+        const privacy = card?.querySelector('.ks-vid-privacy-sel')?.value || 'public';
+        const description = card?.querySelector('.ks-vid-desc-inp')?.value?.trim() || '';
+        const tags = card?.querySelector('.ks-vid-tags-inp')?.value?.trim() || '';
+        const pinnedComment = card?.querySelector('.ks-vid-comment-inp')?.value?.trim() || '';
+        const uploadPayload = { account, title: customTitle, privacy };
+        if (description) uploadPayload.description = description;
+        if (tags) uploadPayload.tags = tags;
+        if (pinnedComment) uploadPayload.pinnedComment = pinnedComment;
         upBtn.disabled = true;
         upBtn.textContent = 'Subiendo...';
         try {
           const res = await deps.apiJson(`/api/kids-shorts/videos/${encodeURIComponent(file)}/upload`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ account, title: customTitle })
+            body: JSON.stringify(uploadPayload)
           });
-          ksState = res;
+          applyApiStateResponse(res);
           upBtn.blur();
           lastVideosSig = '';
           renderAll();
@@ -1239,7 +1482,7 @@
         } catch (err) {
           deps.notify?.(err.message, true);
           upBtn.disabled = false;
-          upBtn.textContent = 'Subir a YouTube';
+          upBtn.textContent = 'Subir';
         }
         return;
       }
@@ -1250,7 +1493,7 @@
         delBtn.disabled = true;
         try {
           const res = await deps.apiJson(`/api/kids-shorts/videos/${encodeURIComponent(file)}`, { method: 'DELETE' });
-          ksState = res;
+          applyApiStateResponse(res);
           delBtn.blur();
           lastVideosSig = '';
           renderAll();
@@ -1287,11 +1530,15 @@
     if (cancelBtn) {
       cancelBtn.style.display = st.running ? 'inline-flex' : 'none';
     }
-    if (st.job && pBox) {
+    if (pBox && (st.job || st.cancelled || st.error || st.lastResult)) {
       pBox.style.display = 'block';
-      if (pBar) pBar.style.width = `${Math.max(0, Math.min(100, Number(st.job.pct || 0)))}%`;
-      if (pStage) pStage.textContent = st.job.message || st.job.stage || 'Procesando...';
-      if (pPct) pPct.textContent = `${Number(st.job.pct || 0)}%`;
+      const pct = st.job ? Number(st.job.pct || 0) : (st.lastResult && !st.running ? 100 : 0);
+      if (pBar) pBar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+      if (pStage) {
+        pStage.textContent = st.job?.message || st.job?.stage
+          || (st.cancelled ? (st.message || 'Render cancelado') : (st.error || (st.lastResult ? 'Render completado' : 'Procesando...')));
+      }
+      if (pPct) pPct.textContent = `${pct}%`;
     }
     if (goBtn) {
       goBtn.style.display = st.lastResult && !st.running ? 'inline-flex' : 'none';
@@ -1353,7 +1600,7 @@
       try {
         const st = await deps.apiJson('/api/kids-shorts/remotion/cancel', { method: 'POST' });
         renderRemotionState(st);
-        deps.notify?.('Render de Remotion cancelado.');
+        deps.notify?.(st.message || (st.cancelled ? 'Render de Remotion cancelado.' : 'No había render de Remotion activo.'));
       } catch (err) {
         deps.notify?.(err.message, true);
       }
@@ -1392,14 +1639,25 @@
       bindEvents();
       bindRemotionEvents();
     },
+    getState() {
+      return ksState;
+    },
+    openSubView(viewName) {
+      setActiveSubView(viewName);
+      if (viewName === 'radar') loadTrendingCharacters();
+    },
     applySnapshot(snap) {
       if (!snap) return;
-      ksState = snap;
+      applyApiStateResponse(snap);
       renderAll();
-      window.Projecto9xHub?.updateData({ kidsShorts: snap });
+    },
+    applyRemotionState(st) {
+      if (!st) return;
+      renderRemotionState(st);
     },
     appendLog(item) {
-      if (!item || !ksState) return;
+      if (!item) return;
+      if (!ksState) ksState = { logs: [] };
       if (!Array.isArray(ksState.logs)) ksState.logs = [];
       ksState.logs.unshift(item);
       if (ksState.logs.length > 60) ksState.logs.length = 60;

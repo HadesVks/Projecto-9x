@@ -500,3 +500,1041 @@ print(json.dumps({'ok':True,'part':1,'total_parts':1}))
     let _ = daemon_task.await;
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn phase1_contracts_no_422_and_partial_patches() {
+    let root = std::env::temp_dir().join(p9x_core::short_id("p9x-p1-contracts"));
+    let mut paths = AppPaths::new(&root);
+    paths.kids_shorts_base_dir = root.join("kids");
+    let mut state = AppState::bootstrap(paths.clone()).unwrap();
+    state.vpn = std::sync::Arc::new(p9x_core::VpnManager::new(Some(root.join("no-vpn.sock"))));
+    state.use_vpn = false;
+    state.sync_stream_hooks();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, build_app(state)).await.unwrap() });
+
+    // 1. POST /api/monitors without `id`, using `tiktokTitle` alias and `useVpn`
+    let (status, mon_res) = post(
+        addr,
+        "/api/monitors",
+        json!({
+            "name": "Mon UI",
+            "accountId": "acc_1",
+            "sourceChannelUrl": "https://www.youtube.com/@demo",
+            "tiktokTitle": "Live Auto UI",
+            "useVpn": true
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{mon_res}");
+    assert_eq!(mon_res["monitor"]["titleTemplate"], "Live Auto UI");
+    assert_eq!(mon_res["monitor"]["useVpn"], true);
+    assert!(!mon_res["monitor"]["id"].as_str().unwrap().is_empty());
+
+    // 2. POST /api/schedules without `id` -> partial PATCH preserving all fields
+    let (status, sched_res) = post(
+        addr,
+        "/api/schedules",
+        json!({
+            "name": "Noche Dance",
+            "accountId": "acc_1",
+            "extraAccountIds": ["acc_2"],
+            "mode": "dance_party",
+            "danceStyle": "neon_club",
+            "startTime": "20:00",
+            "endTime": "23:00",
+            "daysOfWeek": [1, 3, 5],
+            "useVpn": false
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{sched_res}");
+    let sched_id = sched_res["schedule"]["id"].as_str().unwrap().to_string();
+    assert!(!sched_id.is_empty());
+    assert!(sched_res["schedules"].is_array());
+
+    let (status, patched_sched) = request(
+        addr,
+        "PATCH",
+        &format!("/api/schedules/{sched_id}"),
+        &json!({ "enabled": false }).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "{patched_sched}");
+    assert_eq!(patched_sched["schedule"]["enabled"], false);
+    assert_eq!(patched_sched["schedule"]["name"], "Noche Dance");
+    assert_eq!(patched_sched["schedule"]["accountId"], "acc_1");
+    assert_eq!(patched_sched["schedule"]["extraAccountIds"], json!(["acc_2"]));
+    assert_eq!(patched_sched["schedule"]["danceStyle"], "neon_club");
+    assert_eq!(patched_sched["schedule"]["startTime"], "20:00");
+    assert_eq!(patched_sched["schedule"]["endTime"], "23:00");
+    assert_eq!(patched_sched["schedule"]["daysOfWeek"], json!([1, 3, 5]));
+    assert_eq!(patched_sched["schedule"]["useVpn"], false);
+    assert!(patched_sched["schedules"].is_array());
+
+    // 3. POST & partial PATCH /api/discovery/radar/{handle} without 422
+    let (status, radar_add) = post(
+        addr,
+        "/api/discovery/radar",
+        json!({ "handle": "@creador_demo", "note": "nota inicial", "category": "music" }),
+    )
+    .await;
+    assert_eq!(status, 200, "{radar_add}");
+    assert!(radar_add["radar"].is_array());
+
+    let (status, radar_patch) = request(
+        addr,
+        "PATCH",
+        "/api/discovery/radar/creador_demo",
+        &json!({ "note": "nota actualizada" }).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "{radar_patch}");
+    assert_eq!(radar_patch["creator"]["handle"], "creador_demo");
+    assert_eq!(radar_patch["creator"]["notes"], "nota actualizada");
+    assert_eq!(radar_patch["creator"]["category"], "music");
+    assert!(radar_patch["radar"].is_array());
+
+    // 4. PATCH /api/tts/config with comma-separated blockedWords string (no 422)
+    let (status, tts_res) = request(
+        addr,
+        "PATCH",
+        "/api/tts/config",
+        &json!({ "enabled": true, "blockedWords": "spam, link, promo" }).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "{tts_res}");
+    assert_eq!(
+        tts_res["config"]["blockedWords"],
+        json!(["spam", "link", "promo"])
+    );
+
+    // 5. GET/PATCH /api/vpn/watchdog returns `watchdog` object
+    let (status, wd_patch) = request(
+        addr,
+        "PATCH",
+        "/api/vpn/watchdog",
+        &json!({ "enabled": true, "failThreshold": 3, "cooldownSec": 120 }).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "{wd_patch}");
+    assert_eq!(wd_patch["watchdog"]["config"]["enabled"], true);
+    assert_eq!(wd_patch["watchdog"]["config"]["failThreshold"], 3);
+
+    server.abort();
+    let _ = server.await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn phase1_vpn_routing_503_no_fallback_proxy_only_streamlabs_and_summary() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    let root = std::env::temp_dir().join(p9x_core::short_id("p9x-p1-vpn"));
+    let mut paths = AppPaths::new(&root);
+    paths.kids_shorts_base_dir = root.join("kids");
+    let mut state = AppState::bootstrap(paths.clone()).unwrap();
+
+    let socket = root.join("vpnd-mock.sock");
+    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let tun_up = Arc::new(AtomicBool::new(false));
+    let recorded_calls: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let tun_up_srv = Arc::clone(&tun_up);
+    let calls_srv = Arc::clone(&recorded_calls);
+    let daemon_task = tokio::spawn(async move {
+        let app = axum::Router::new()
+            .route(
+                "/status",
+                axum::routing::get({
+                    let tun_up = Arc::clone(&tun_up_srv);
+                    move || {
+                        let up = tun_up.load(Ordering::Relaxed);
+                        async move {
+                            axum::Json(json!({
+                                "tunUp": up,
+                                "active": "a",
+                                "profiles": [{"id": "a", "active": true}]
+                            }))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/tiktok",
+                axum::routing::post({
+                    let tun_up = Arc::clone(&tun_up_srv);
+                    let calls = Arc::clone(&calls_srv);
+                    move |axum::Json(body): axum::Json<Value>| {
+                        let up = tun_up.load(Ordering::Relaxed);
+                        let calls = Arc::clone(&calls);
+                        async move {
+                            let args: Vec<String> = body["args"]
+                                .as_array()
+                                .cloned()
+                                .unwrap_or_default()
+                                .into_iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect();
+                            calls.lock().unwrap().push(args.clone());
+                            if !up {
+                                return (
+                                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                    axum::Json(json!({ "ok": false, "error": "VPN no activa" })),
+                                );
+                            }
+                            if args.iter().any(|a| a == "--verify") {
+                                return (
+                                    axum::http::StatusCode::OK,
+                                    axum::Json(json!({
+                                        "success": true,
+                                        "exitCode": 0,
+                                        "stdout": json!({
+                                            "valid": true,
+                                            "auth_mode": "streamlabs",
+                                            "can_go_live": true,
+                                            "username": "sl_fixture"
+                                        }).to_string()
+                                    })),
+                                );
+                            }
+                            if args.iter().any(|a| a == "--proxy-only") {
+                                let port: u16 = args
+                                    .iter()
+                                    .position(|a| a == "--listen-port")
+                                    .and_then(|i| args.get(i + 1))
+                                    .and_then(|p| p.parse().ok())
+                                    .unwrap_or(19350);
+                                return (
+                                    axum::http::StatusCode::OK,
+                                    axum::Json(json!({
+                                        "success": true,
+                                        "exitCode": 0,
+                                        "stdout": json!({
+                                            "ok": true,
+                                            "auth_mode": "proxy_only",
+                                            "local_proxy_url": format!("rtmp://10.200.9.2:{port}/live"),
+                                            "listen_port": port
+                                        }).to_string()
+                                    })),
+                                );
+                            }
+                            if args.iter().any(|a| a == "--create") {
+                                let port: u16 = args
+                                    .iter()
+                                    .position(|a| a == "--listen-port")
+                                    .and_then(|i| args.get(i + 1))
+                                    .and_then(|p| p.parse().ok())
+                                    .unwrap_or(19351);
+                                return (
+                                    axum::http::StatusCode::OK,
+                                    axum::Json(json!({
+                                        "success": true,
+                                        "exitCode": 0,
+                                        "stdout": json!({
+                                            "ok": true,
+                                            "auth_mode": "streamlabs",
+                                            "room_id": "room_sl_1",
+                                            "local_proxy_url": format!("rtmp://10.200.9.2:{port}/live"),
+                                            "listen_port": port,
+                                            "stream_url": "rtmp://secret-upstream/live/key-should-not-leak"
+                                        }).to_string()
+                                    })),
+                                );
+                            }
+                            (
+                                axum::http::StatusCode::OK,
+                                axum::Json(json!({
+                                    "success": true,
+                                    "exitCode": 0,
+                                    "stdout": json!({ "ended": true }).to_string()
+                                })),
+                            )
+                        }
+                    }
+                }),
+            );
+        axum::serve(daemon, app).await.unwrap();
+    });
+
+    state.vpn = Arc::new(p9x_core::VpnManager::new(Some(socket)));
+    state.use_vpn = true;
+    state.sync_stream_hooks();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, build_app(state)).await.unwrap() });
+
+    // Create YouTube account & TikTok Streamlabs account
+    let (status, yt_res) = post(
+        addr,
+        "/api/accounts",
+        json!({
+            "id": "yt1",
+            "name": "YouTube Demo",
+            "platform": "youtube",
+            "rtmpServer": "rtmp://127.0.0.1:1/live",
+            "streamKey": "fixture-yt-key"
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{yt_res}");
+
+    let (status, sl_res) = post(
+        addr,
+        "/api/accounts",
+        json!({
+            "id": "sl1",
+            "name": "TikTok SL",
+            "platform": "tiktok",
+            "authType": "streamlabs",
+            "streamlabsToken": "fixture-sl-token",
+            "useVpn": true
+        }),
+    )
+    .await;
+    assert_eq!(status, 200, "{sl_res}");
+    assert_eq!(sl_res["account"]["hasStreamlabsToken"], true);
+    assert_eq!(sl_res["account"]["useVpn"], true);
+    let sl_file = root.join("tiktok/accounts/sl1/streamlabs.json");
+    assert!(sl_file.is_file());
+
+    // With tunUp == false: strict 503 vpnDown, zero silent fallback
+    let (status, err_yt) = post(
+        addr,
+        "/api/streams",
+        json!({
+            "accountId": "yt1",
+            "sourceUrl": "/tmp/nonexistent-p9x-fixture.mp4",
+            "mode": "vertical_crop",
+            "useVpn": true
+        }),
+    )
+    .await;
+    assert_eq!(status, 503, "{err_yt}");
+    assert_eq!(err_yt["vpnDown"], true);
+
+    let (status, err_verify) = post(addr, "/api/accounts/sl1/verify", json!({})).await;
+    assert_eq!(status, 503, "{err_verify}");
+    assert_eq!(err_verify["vpnDown"], true);
+
+    // Without an active PC capture on 19550, /api/roblox/go-live cleanly returns 400
+    let (status, err_roblox) = post(
+        addr,
+        "/api/roblox/go-live",
+        json!({ "accountId": "yt1", "useVpn": true }),
+    )
+    .await;
+    assert_eq!(status, 400, "{err_roblox}");
+
+    // Bring tun-p9x UP
+    tun_up.store(true, Ordering::Relaxed);
+
+    // Verify Streamlabs account & verify-all contract
+    let (status, ver_res) = post(addr, "/api/accounts/sl1/verify", json!({})).await;
+    assert_eq!(status, 200, "{ver_res}");
+    assert_eq!(ver_res["result"]["valid"], true);
+    {
+        let calls = recorded_calls.lock().unwrap();
+        let last = calls.last().unwrap();
+        assert!(last.windows(2).any(|w| w == ["--auth-mode", "streamlabs"]));
+        assert!(last.iter().any(|a| a == "--token-file"));
+    }
+
+    let (status, ver_all) = post(addr, "/api/accounts/verify-all", json!({})).await;
+    assert_eq!(status, 200, "{ver_all}");
+    assert!(ver_all["results"].is_array());
+    assert!(ver_all["cookieHealth"].is_object());
+
+    // Start YouTube stream over p9x-vpn (--proxy-only) and verify enriched StreamSummary
+    let (status, yt_stream) = post(
+        addr,
+        "/api/streams",
+        json!({
+            "accountId": "yt1",
+            "sourceUrl": "/tmp/nonexistent-p9x-fixture.mp4",
+            "mode": "vertical_crop",
+            "quality": "1080p30",
+            "useVpn": true,
+            "donation": { "enabled": true, "message": "Apoya" }
+        }),
+    )
+    .await;
+    assert_eq!(status, 202, "{yt_stream}");
+    let yt_stream_id = yt_stream["stream"]["id"].as_str().unwrap().to_string();
+    assert_eq!(yt_stream["stream"]["requestedRoute"], "p9x-vpn");
+    assert_eq!(yt_stream["stream"]["effectiveRoute"], "p9x-vpn");
+    assert!(yt_stream["stream"]["listenPort"].as_u64().unwrap() >= 19350);
+    assert_eq!(
+        yt_stream["stream"]["listenPort"],
+        yt_stream["stream"]["seiPort"]
+    );
+    assert_eq!(yt_stream["stream"]["config"]["useVpn"], true);
+    assert!(yt_stream["stream"]["hasDrawtextFilter"].is_boolean());
+    {
+        let calls = recorded_calls.lock().unwrap();
+        let proxy_call = calls
+            .iter()
+            .find(|c| c.first().map(String::as_str) == Some("--proxy-only"))
+            .expect("debe invocar --proxy-only en p9x-vpnd");
+        assert_eq!(proxy_call[1], "rtmp://127.0.0.1:1/live/fixture-yt-key");
+        assert!(proxy_call.windows(2).any(|w| w == ["--listen-host", "10.200.9.2"]));
+    }
+
+    // PATCH /api/streams/{id}/donation accepts `enabled` and returns `donation`
+    let (status, don_res) = request(
+        addr,
+        "PATCH",
+        &format!("/api/streams/{yt_stream_id}/donation"),
+        &json!({ "enabled": false, "text": "Pausado" }).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "{don_res}");
+    assert_eq!(don_res["donation"]["enabled"], false);
+    assert_eq!(don_res["donation"]["text"], "Pausado");
+    assert_eq!(don_res["stream"]["donationPaused"], true);
+
+    // Stop stream -> must send --end over VPN using stored used_vpn
+    let (status, stop_yt) = post(addr, &format!("/api/streams/{yt_stream_id}/stop"), json!({})).await;
+    assert_eq!(status, 200, "{stop_yt}");
+    {
+        let calls = recorded_calls.lock().unwrap();
+        assert!(calls.iter().any(|c| {
+            c.first().map(String::as_str) == Some("--end")
+                && c.windows(2).any(|w| w == ["--session-id", yt_stream_id.as_str()])
+        }));
+    }
+
+    // Start Streamlabs TikTok stream (inherits Account.use_vpn == true)
+    let (status, sl_stream) = post(
+        addr,
+        "/api/streams",
+        json!({
+            "accountId": "sl1",
+            "sourceUrl": "/tmp/nonexistent-p9x-fixture.mp4",
+            "mode": "vertical_crop",
+            "quality": "1080p30"
+        }),
+    )
+    .await;
+    assert_eq!(status, 202, "{sl_stream}");
+    let sl_stream_id = sl_stream["stream"]["id"].as_str().unwrap().to_string();
+    assert_eq!(sl_stream["stream"]["effectiveRoute"], "p9x-vpn");
+    assert_eq!(sl_stream["stream"]["tiktokSession"]["roomId"], "room_sl_1");
+    assert_eq!(sl_stream["stream"]["tiktokSession"]["authMode"], "streamlabs");
+    assert!(
+        sl_stream["stream"]["tiktokSession"].get("stream_url").is_none(),
+        "stream_url no debe filtrarse en tiktokSession"
+    );
+    let _ = post(addr, &format!("/api/streams/{sl_stream_id}/stop"), json!({})).await;
+
+    server.abort();
+    daemon_task.abort();
+    let _ = server.await;
+    let _ = daemon_task.await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn phase1_watchdog_failover_and_scheduler_window_close() {
+    use chrono::Datelike;
+    use std::sync::{Arc, Mutex};
+
+    let root = std::env::temp_dir().join(p9x_core::short_id("p9x-p1-wd-sched"));
+    let mut paths = AppPaths::new(&root);
+    paths.kids_shorts_base_dir = root.join("kids");
+    let mut state = AppState::bootstrap(paths.clone()).unwrap();
+
+    let socket = root.join("vpnd-wd.sock");
+    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let activated_profiles: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let act_srv = Arc::clone(&activated_profiles);
+    let daemon_task = tokio::spawn(async move {
+        let app = axum::Router::new()
+            .route(
+                "/status",
+                axum::routing::get(|| async {
+                    axum::Json(json!({
+                        "tunUp": false,
+                        "activeProfileId": "a",
+                        "profiles": [
+                            {"id": "a", "active": true},
+                            {"id": "b", "active": false}
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/activate",
+                axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+                    let act_srv = Arc::clone(&act_srv);
+                    async move {
+                        let p = body["id"].as_str().unwrap_or("").to_string();
+                        act_srv.lock().unwrap().push(p.clone());
+                        axum::Json(json!({ "ok": true, "activeProfileId": p, "tunUp": true }))
+                    }
+                }),
+            );
+        axum::serve(daemon, app).await.unwrap();
+    });
+
+    state.vpn = Arc::new(p9x_core::VpnManager::new(Some(socket)));
+    state.use_vpn = false;
+    state.sync_stream_hooks();
+
+    // 1. Watchdog failover activation after fail_threshold consecutive tunUp=false checks
+    state
+        .store
+        .update_config(|cfg| {
+            cfg.vpn_watchdog.enabled = true;
+            cfg.vpn_watchdog.fail_threshold = 2;
+            cfg.vpn_watchdog.cooldown_sec = 0;
+            Ok(())
+        })
+        .unwrap();
+
+    let snap_1 = crate::sse::evaluate_vpn_watchdog_once(&state).await;
+    assert_eq!(snap_1["consecutiveFailures"], 1);
+    assert_eq!(snap_1["failoverCount"], 0);
+    assert!(activated_profiles.lock().unwrap().is_empty());
+
+    let snap_2 = crate::sse::evaluate_vpn_watchdog_once(&state).await;
+    assert_eq!(activated_profiles.lock().unwrap().as_slice(), ["b"]);
+    assert_eq!(snap_2["failoverCount"], 1);
+    assert_eq!(snap_2["lastResult"], "failover_ok:b");
+
+    // 2. Scheduler window open -> starts stream with dance_style & extra_account_ids; window close -> stops it
+    state
+        .store
+        .upsert_account(
+            p9x_core::Account {
+                id: "yt_sched".into(),
+                name: "YT Sched".into(),
+                platform: "youtube".into(),
+                rtmp_server: "rtmp://127.0.0.1:1/live".into(),
+                stream_key: "sched-key".into(),
+                use_vpn: Some(false),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    // 2026-05-04T14:30:00Z == Monday 10:30 America/Santo_Domingo (UTC-4)
+    let now_open = chrono::DateTime::parse_from_rfc3339("2026-05-04T14:30:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let now_closed = chrono::DateTime::parse_from_rfc3339("2026-05-04T16:30:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    let open_day = now_open.weekday().num_days_from_sunday();
+    let start_hm = "10:00".to_string();
+    let end_hm = "11:00".to_string();
+
+    state
+        .store
+        .upsert_live_schedule(p9x_core::LiveSchedule {
+            id: "sched_1".into(),
+            name: "Ventana Prueba".into(),
+            enabled: true,
+            account_id: "yt_sched".into(),
+            extra_account_ids: vec!["yt_extra".into()],
+            source_url: "/tmp/nonexistent-p9x-fixture.mp4".into(),
+            mode: "dance_party".into(),
+            dance_style: "neon_club".into(),
+            quality: "720p30".into(),
+            use_vpn: Some(false),
+            days_of_week: vec![open_day],
+            start_time: start_hm,
+            end_time: end_hm,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let started = crate::sse::tick_live_schedules_at(&state, now_open)
+        .await
+        .unwrap();
+    assert_eq!(started.len(), 1);
+    let stream_id = started[0].clone();
+    let summary = state.streams.get_stream(&stream_id).expect("stream activo");
+    assert_eq!(summary.effective_route, "direct");
+    assert_eq!(summary.config.extra_account_ids, vec!["yt_extra"]);
+    assert_eq!(
+        summary
+            .config
+            .dance_party
+            .as_ref()
+            .and_then(|v| v.get("style"))
+            .and_then(|v| v.as_str()),
+        Some("neon_club")
+    );
+    let sched_after_open = state
+        .store
+        .list_live_schedules()
+        .into_iter()
+        .find(|s| s.id == "sched_1")
+        .unwrap();
+    assert_eq!(
+        sched_after_open.active_stream_id.as_deref(),
+        Some(stream_id.as_str())
+    );
+
+    let started_closed = crate::sse::tick_live_schedules_at(&state, now_closed)
+        .await
+        .unwrap();
+    assert!(started_closed.is_empty());
+    let sched_after_close = state
+        .store
+        .list_live_schedules()
+        .into_iter()
+        .find(|s| s.id == "sched_1")
+        .unwrap();
+    assert!(sched_after_close.active_stream_id.is_none());
+    assert!(sched_after_close.last_stopped_at.is_some());
+    assert!(!state.streams.is_stream_active(&stream_id));
+
+    daemon_task.abort();
+    let _ = daemon_task.await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn phase2_multistream_tee_routes_and_nonblocking_dance_preview() {
+    use std::sync::Arc;
+
+    let root = std::env::temp_dir().join(p9x_core::short_id("p9x-p2-tee-preview"));
+    let mut paths = AppPaths::new(&root);
+    paths.kids_shorts_base_dir = root.join("kids");
+    let mut state = AppState::bootstrap(paths).unwrap();
+
+    let socket = root.join("vpnd-p2.sock");
+    let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
+    let daemon_task = tokio::spawn(async move {
+        let app = axum::Router::new()
+            .route(
+                "/status",
+                axum::routing::get(|| async {
+                    axum::Json(json!({ "tunUp": true, "activeProfileId": "p1", "profiles": [] }))
+                }),
+            )
+            .route(
+                "/tiktok",
+                axum::routing::post(|axum::Json(body): axum::Json<Value>| async move {
+                    let args: Vec<String> = body["args"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let listen_port = args
+                        .windows(2)
+                        .find(|w| w[0] == "--listen-port")
+                        .and_then(|w| w[1].parse::<u16>().ok())
+                        .unwrap_or(19350);
+                    let stdout = if args.first().map(String::as_str) == Some("--proxy-only") {
+                        json!({
+                            "ok": true,
+                            "local_proxy_url": format!("rtmp://10.200.9.2:{listen_port}/live/obs"),
+                            "listen_port": listen_port
+                        })
+                        .to_string()
+                    } else {
+                        json!({ "ok": true }).to_string()
+                    };
+                    axum::Json(json!({ "success": true, "exitCode": 0, "stdout": stdout, "stderr": "" }))
+                }),
+            );
+        axum::serve(daemon, app).await.unwrap();
+    });
+
+    state.vpn = Arc::new(p9x_core::VpnManager::new(Some(socket)));
+    state.use_vpn = true;
+    state.sync_stream_hooks();
+
+    state
+        .store
+        .upsert_account(
+            p9x_core::Account {
+                id: "yt_primary".into(),
+                name: "YT Primary".into(),
+                platform: "youtube".into(),
+                rtmp_server: "rtmp://127.0.0.1:1/live".into(),
+                stream_key: "primary-key".into(),
+                use_vpn: Some(true),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    state
+        .store
+        .upsert_account(
+            p9x_core::Account {
+                id: "kick_extra".into(),
+                name: "Kick Extra".into(),
+                platform: "kick".into(),
+                rtmp_server: "rtmp://127.0.0.1:1/app".into(),
+                stream_key: "extra-key".into(),
+                use_vpn: Some(false),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = build_app(state);
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // 1. Start stream in copy mode without donation -> primary p9x-vpn + extra direct (tee fan-out)
+    let (st, created) = post(
+        addr,
+        "/api/streams",
+        json!({
+            "accountId": "yt_primary",
+            "extraAccountIds": ["kick_extra"],
+            "sourceUrl": "rtmp://127.0.0.1:1/in/src",
+            "mode": "copy",
+            "quality": "720p30",
+            "encoder": "auto",
+            "autoReconnect": false,
+            "reconnectDelay": 5,
+            "donation": { "enabled": false, "text": "" }
+        }),
+    )
+    .await;
+    assert_eq!(st, 202, "body={created}");
+    let stream_id = created["stream"]["id"].as_str().unwrap().to_string();
+    assert_eq!(created["stream"]["effectiveRoute"], "p9x-vpn");
+    assert_eq!(created["stream"]["hasDrawtextFilter"], false);
+    assert_eq!(created["stream"]["extraRoutes"].as_array().map(|a| a.len()), Some(1));
+    assert_eq!(created["stream"]["extraRoutes"][0]["accountId"], "kick_extra");
+    assert_eq!(created["stream"]["extraRoutes"][0]["effectiveRoute"], "direct");
+
+    let (st_stop, _) = post(addr, &format!("/api/streams/{stream_id}/stop"), json!({})).await;
+    assert_eq!(st_stop, 200);
+
+    // 2. Non-blocking GET /api/dance-party/preview returns valid PNG
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "GET /api/dance-party/preview?style=arena_royale&lang=es HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw_resp = Vec::new();
+    timeout(Duration::from_secs(10), stream.read_to_end(&mut raw_resp))
+        .await
+        .unwrap()
+        .unwrap();
+    let split_pos = raw_resp
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP header separator");
+    let headers = String::from_utf8_lossy(&raw_resp[..split_pos]);
+    let body = &raw_resp[split_pos + 4..];
+    assert!(headers.starts_with("HTTP/1.1 200"), "headers={headers}");
+    assert!(
+        headers.to_ascii_lowercase().contains("content-type: image/png"),
+        "headers={headers}"
+    );
+    assert!(body.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    server.abort();
+    daemon_task.abort();
+    let _ = server.await;
+    let _ = daemon_task.await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn kids_shorts_phase1_api_contracts_cancel_and_unified_accounts() {
+    let root = std::env::temp_dir().join(p9x_core::short_id("p9x-kids-p1"));
+    let kids_base = root.join("kids");
+    std::fs::create_dir_all(kids_base.join("config")).unwrap();
+    std::fs::create_dir_all(kids_base.join("data")).unwrap();
+    std::fs::create_dir_all(kids_base.join("output")).unwrap();
+    std::fs::create_dir_all(kids_base.join("scripts")).unwrap();
+    std::fs::create_dir_all(root.join("growth_clips")).unwrap();
+
+    // Fixture youtube_accounts.json with live OAuth2, expired OAuth2, and dynamic channel
+    std::fs::write(
+        kids_base.join("config/youtube_accounts.json"),
+        json!({
+            "hades": {
+                "channel_name": "Hades Terror",
+                "client_id": "cid-hades-1234567890",
+                "client_secret": "secret-hades-never-leak",
+                "refresh_token": "refresh-hades-never-leak",
+                "access_token": "access-hades-never-leak",
+                "oauth_expired": false,
+                "youtube_title": "Hades VKS",
+                "youtube_handle": "@hadesvks",
+                "subscriber_count": 12
+            },
+            "angel": {
+                "channel_name": "Angel",
+                "client_id": "cid-angel-1234567890",
+                "client_secret": "secret-angel-never-leak",
+                "refresh_token": "refresh-angel-never-leak",
+                "access_token": "",
+                "oauth_expired": true,
+                "last_oauth_error": "Google rechazó el token de renovación. Reconecta el canal.",
+                "youtube_title": "Angel VKS",
+                "youtube_handle": "@angelvks"
+            },
+            "dyn_yt": {
+                "channel_name": "Dynamic YT",
+                "client_id": "cid-dyn-1234567890",
+                "client_secret": "secret-dyn-never-leak",
+                "refresh_token": "refresh-dyn-never-leak",
+                "oauth_expired": false,
+                "youtube_title": "Dynamic YT Official",
+                "youtube_handle": "@dynamicyt"
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Fixture output video + meta
+    std::fs::write(kids_base.join("output/short_shadow_guess_hades_99.mp4"), b"mp4-bytes").unwrap();
+    std::fs::write(
+        kids_base.join("output/short_shadow_guess_hades_99.mp4.meta.json"),
+        json!({
+            "title": "Shadow Test #Shorts",
+            "account": "hades",
+            "template": "shadow_guess",
+            "game": "Roblox Doors",
+            "vlm_score": 9,
+            "hook_text": "¿Quién es?",
+            "description": "Desc",
+            "upload_status": "simulated",
+            "youtube_video_id": "simulated_hades_99"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Fixture ai_viral_director.py placeholder + slow kids_shorts_worker.mjs to verify log streaming & cancel
+    std::fs::write(kids_base.join("scripts/ai_viral_director.py"), "# fixture\n").unwrap();
+    std::fs::write(
+        root.join("kids_shorts_worker.mjs"),
+        r#"
+import fs from 'fs';
+import path from 'path';
+const [,, op, baseDir] = process.argv;
+const chunks = [];
+for await (const c of process.stdin) chunks.push(c);
+const partPath = path.join(baseDir, 'output', 'cancelled_render.mp4.part');
+fs.writeFileSync(partPath, 'partial');
+process.stderr.write(JSON.stringify({ __p9x_log: true, level: 'info', message: 'Fixture worker iniciado: ' + op }) + '\n');
+process.on('SIGTERM', () => {
+  process.stderr.write(JSON.stringify({ __p9x_log: true, level: 'warn', message: 'Fixture SIGTERM recibido' }) + '\n');
+  process.exit(130);
+});
+setTimeout(() => {
+  process.stdout.write(JSON.stringify({ ok: true, result: { status: 'success' } }) + '\n');
+}, 15000);
+"#,
+    )
+    .unwrap();
+
+    // Fixture youtube_analytics.py for ?refresh=1
+    std::fs::write(
+        root.join("youtube_analytics.py"),
+        r#"#!/usr/bin/env python3
+import json
+print(json.dumps({
+    "ok": True,
+    "fromCache": False,
+    "fetchedAt": "2026-12-14T00:00:00Z",
+    "fetchedAtEpoch": 1797206400.0,
+    "totals": {"subscribers": 69, "views": 1200, "likes": 85, "comments": 9, "videos": 3},
+    "channels": [{"id": "hades", "name": "Hades", "ok": True, "subscribers": 12, "totalViews": 500}]
+}))
+"#,
+    )
+    .unwrap();
+
+    // Fixture youtube_publisher.py for OAuth2 clip upload
+    std::fs::write(
+        kids_base.join("scripts/youtube_publisher.py"),
+        r#"#!/usr/bin/env python3
+import json, sys
+print("PUBLISH_RESULT:", json.dumps({"status": "success", "video_id": "yt_oauth_vid_123", "channel": "hades"}))
+sys.exit(0)
+"#,
+    )
+    .unwrap();
+
+    // Fixture growth clip before bootstrap so GrowthStudio indexes it
+    std::fs::write(root.join("growth_clips/clip_demo.mp4"), b"clip-mp4").unwrap();
+    std::fs::write(
+        root.join("growth_clips/clips_index.json"),
+        json!([{
+            "id": "clip-yt-1",
+            "filename": "clip_demo.mp4",
+            "hookText": "Clip OAuth2",
+            "sourceTitle": "Fuente",
+            "caption": "Descripción",
+            "hashtags": ["#Shorts", "#Gaming"]
+        }])
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut paths = AppPaths::new(&root);
+    paths.kids_shorts_base_dir = kids_base.clone();
+    let state = AppState::bootstrap(paths.clone()).unwrap();
+    let bootstrap_accounts = state.build_bootstrap_payload()["accounts"].clone();
+
+    let mut main_rx = state.bus.subscribe_main();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, build_app(state)).await.unwrap() });
+
+    // 1. Unified accounts projection on GET /api/accounts & bootstrap.accounts (without mutating AccountStore)
+    let (st, acc_res) = request(addr, "GET", "/api/accounts", "").await;
+    assert_eq!(st, 200, "{acc_res}");
+    assert_eq!(acc_res["accounts"], bootstrap_accounts);
+    let accs = acc_res["accounts"].as_array().unwrap();
+    assert!(accs.iter().any(|a| a["id"] == "yt-ks-hades" && a["platform"] == "youtube" && a["source"] == "kids_shorts_oauth" && a["verified"] == true));
+    assert!(accs.iter().any(|a| a["id"] == "yt-ks-angel" && a["oauthExpired"] == true && a["verified"] == false));
+    assert!(accs.iter().any(|a| a["id"] == "yt-ks-dyn_yt" && a["name"] == "Dynamic YT Official"));
+    let acc_str = acc_res.to_string();
+    assert!(!acc_str.contains("never-leak"));
+    assert!(p9x_core::AccountStore::load(paths.clone()).unwrap().list_accounts_safe().is_empty());
+
+    // 2. Kids Shorts state snapshot parity
+    let (st, ks) = request(addr, "GET", "/api/kids-shorts/state", "").await;
+    assert_eq!(st, 200);
+    assert!(ks["characters"].as_array().unwrap().len() >= 25);
+    assert_eq!(ks["pendingUploadCount"], 1);
+    assert_eq!(ks["videos"][0]["url"], "/kids-shorts-videos/short_shadow_guess_hades_99.mp4");
+    assert_eq!(ks["videos"][0]["status"], "simulated");
+    assert_eq!(ks["videos"][0]["game"], "Roblox Doors");
+    assert_eq!(ks["videos"][0]["vlmScore"], "9/10");
+    assert!(ks["settings"]["schedule"][0]["effectiveTime"].is_string());
+
+    // 3. Zendriver save & delete return full snapshot (never wiping UI state)
+    let (st, zd_save) = post(
+        addr,
+        "/api/kids-shorts/zendriver/hades/cookies",
+        json!({ "cookies": "SID=aaa; SAPISID=bbb" }),
+    )
+    .await;
+    assert_eq!(st, 200, "{zd_save}");
+    assert_eq!(zd_save["ok"], true);
+    assert_eq!(zd_save["result"]["count"], 2);
+    assert!(zd_save["channels"].is_array());
+    assert!(zd_save["videos"].is_array());
+    let (st, zd_del) = request(addr, "DELETE", "/api/kids-shorts/zendriver/hades/cookies", "").await;
+    assert_eq!(st, 200, "{zd_del}");
+    assert_eq!(zd_del["ok"], true);
+    assert!(zd_del["channels"].is_array());
+
+    // 4. Delete video returns full snapshot + deleted
+    let (st, del_vid) = request(
+        addr,
+        "DELETE",
+        "/api/kids-shorts/videos/short_shadow_guess_hades_99.mp4",
+        "",
+    )
+    .await;
+    assert_eq!(st, 200, "{del_vid}");
+    assert_eq!(del_vid["ok"], true);
+    assert_eq!(del_vid["result"]["deleted"], true);
+    assert_eq!(del_vid["videos"].as_array().unwrap().len(), 0);
+
+    // 5. Analytics ?refresh=1 runs script and exposes top-level channels + totals + analytics
+    let (st, ana) = request(addr, "GET", "/api/kids-shorts/analytics?refresh=1", "").await;
+    assert_eq!(st, 200, "{ana}");
+    assert_eq!(ana["ok"], true);
+    assert_eq!(ana["totals"]["subscribers"], 69);
+    assert_eq!(ana["channels"][0]["id"], "hades");
+    assert_eq!(ana["analytics"]["totals"]["views"], 1200);
+
+    // 6. Remotion produce + cancel return full RemotionBridgeState
+    let (st, rem_prod) = post(
+        addr,
+        "/api/kids-shorts/remotion/produce",
+        json!({ "topic": "Top 3 secretos de Roblox Doors", "account": "hades" }),
+    )
+    .await;
+    assert_eq!(st, 200, "{rem_prod}");
+    assert_eq!(rem_prod["ok"], true);
+    assert_eq!(rem_prod["running"], true);
+    assert!(rem_prod["job"].is_object());
+    let (st, rem_can) = post(addr, "/api/kids-shorts/remotion/cancel", json!({})).await;
+    assert_eq!(st, 200, "{rem_can}");
+    assert_eq!(rem_can["ok"], true);
+    assert_eq!(rem_can["running"], false);
+    assert_eq!(rem_can["cancelled"], true);
+
+    // 7. OAuth callback HTML emits postMessage
+    let mut cb_stream = TcpStream::connect(addr).await.unwrap();
+    cb_stream
+        .write_all(format!("GET /oauth/youtube/callback HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let mut cb_resp = String::new();
+    timeout(Duration::from_secs(5), cb_stream.read_to_string(&mut cb_resp))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(cb_resp.contains("p9x_youtube_oauth_done"), "cb={cb_resp}");
+
+    // 8. Live log streaming + POST /api/kids-shorts/cancel cleans .mp4.part
+    let (st, prod) = post(
+        addr,
+        "/api/kids-shorts/produce",
+        json!({ "account": "hades", "noUpload": true }),
+    )
+    .await;
+    assert_eq!(st, 202, "{prod}");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Ok(ev) = main_rx.recv().await
+                && ev.event == "kids_shorts_log"
+                && ev.data["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Fixture worker iniciado"))
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("live kids_shorts_log event received");
+    assert!(kids_base.join("output/cancelled_render.mp4.part").is_file());
+    let (st, cancelled) = post(addr, "/api/kids-shorts/cancel", json!({})).await;
+    assert_eq!(st, 200, "{cancelled}");
+    assert_eq!(cancelled["ok"], true);
+    assert_eq!(cancelled["result"]["cancelled"], true);
+    assert!(!kids_base.join("output/cancelled_render.mp4.part").exists());
+
+    // 9. POST /api/youtube/clips/{id}/upload prefers OAuth2 when channel OAuth2 is active (no cookies needed)
+    let (st, up_res) = post(
+        addr,
+        "/api/youtube/clips/clip-yt-1/upload",
+        json!({ "account": "hades", "privacy": "public" }),
+    )
+    .await;
+    assert_eq!(st, 200, "{up_res}");
+    assert_eq!(up_res["ok"], true);
+    assert_eq!(up_res["result"]["video_id"], "yt_oauth_vid_123");
+    assert_eq!(up_res["result"]["engine"], "oauth2");
+
+    server.abort();
+    let _ = server.await;
+    std::fs::remove_dir_all(root).unwrap();
+}

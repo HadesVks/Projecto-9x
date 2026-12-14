@@ -203,7 +203,7 @@ pub struct TtsConfig {
     pub cooldown_sec: u32,
     #[serde(default = "default_8")]
     pub max_queue: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
     pub blocked_words: Vec<String>,
     #[serde(default = "default_gift_tpl")]
     pub gift_template: String,
@@ -293,13 +293,16 @@ pub struct Account {
     pub topic_id: String,
     #[serde(default)]
     pub streamlabs_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_vpn: Option<bool>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", from = "AutoMonitorWire")]
 pub struct AutoMonitor {
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub name: String,
@@ -319,13 +322,76 @@ pub struct AutoMonitor {
     pub quality: String,
     #[serde(default = "default_true")]
     pub alerts_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_vpn: Option<bool>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct AutoMonitorWire {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    channel_url: String,
+    #[serde(default)]
+    account_id: String,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_60")]
+    check_interval_sec: u64,
+    #[serde(default)]
+    title_template: Option<String>,
+    #[serde(default)]
+    tiktok_title: Option<String>,
+    #[serde(default)]
+    mode: String,
+    #[serde(default)]
+    quality: String,
+    #[serde(default = "default_true")]
+    alerts_enabled: bool,
+    #[serde(default)]
+    use_vpn: Option<bool>,
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
+}
+
+impl From<AutoMonitorWire> for AutoMonitor {
+    fn from(mut w: AutoMonitorWire) -> Self {
+        let title_template = match (w.title_template, w.tiktok_title) {
+            (Some(t), Some(tt)) if !t.is_empty() => {
+                w.extra
+                    .insert("tiktokTitle".to_string(), serde_json::Value::String(tt));
+                t
+            }
+            (Some(t), None) => t,
+            (_, Some(tt)) => tt,
+            (None, None) => String::new(),
+        };
+        Self {
+            id: w.id,
+            name: w.name,
+            channel_url: w.channel_url,
+            account_id: w.account_id,
+            enabled: w.enabled,
+            check_interval_sec: w.check_interval_sec,
+            title_template,
+            mode: w.mode,
+            quality: w.quality,
+            alerts_enabled: w.alerts_enabled,
+            use_vpn: w.use_vpn,
+            extra: w.extra,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", from = "RadarCreatorWire")]
 pub struct RadarCreator {
+    #[serde(default)]
     pub handle: String,
     #[serde(default)]
     pub label: String,
@@ -335,6 +401,45 @@ pub struct RadarCreator {
     pub notes: String,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RadarCreatorWire {
+    #[serde(default)]
+    handle: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    category: String,
+    #[serde(default)]
+    notes: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
+}
+
+impl From<RadarCreatorWire> for RadarCreator {
+    fn from(mut w: RadarCreatorWire) -> Self {
+        let notes = match (w.notes, w.note) {
+            (Some(n), Some(alt)) if !n.is_empty() => {
+                w.extra
+                    .insert("note".to_string(), serde_json::Value::String(alt));
+                n
+            }
+            (Some(n), None) => n,
+            (_, Some(alt)) => alt,
+            (None, None) => String::new(),
+        };
+        Self {
+            handle: w.handle,
+            label: w.label,
+            category: w.category,
+            notes,
+            extra: w.extra,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -362,6 +467,7 @@ pub struct GrowthTarget {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveSchedule {
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub name: String,
@@ -369,7 +475,7 @@ pub struct LiveSchedule {
     pub account_id: String,
     #[serde(default)]
     pub extra_account_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(default)]
     pub start_time: String,
@@ -389,6 +495,8 @@ pub struct LiveSchedule {
     pub topic_id: String,
     #[serde(default)]
     pub dance_style: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_vpn: Option<bool>,
     #[serde(default)]
     pub active_stream_id: Option<String>,
     #[serde(default)]
@@ -477,6 +585,8 @@ pub struct AccountSafe {
     pub verified: bool,
     pub username: String,
     pub topic_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_vpn: Option<bool>,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
 }
@@ -542,8 +652,45 @@ impl AccountStore {
         self.paths.account_cookies_path(&account.id)
     }
 
+    pub fn account_streamlabs_abs_path(&self, account: &Account) -> PathBuf {
+        if let Some(rel) = account
+            .extra
+            .get("streamlabsFile")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let p = PathBuf::from(rel);
+            if p.is_absolute() {
+                return p;
+            }
+            return self.paths.root.join(p);
+        }
+        self.paths
+            .tiktok_accounts_dir
+            .join(&account.id)
+            .join("streamlabs.json")
+    }
+
+    /// Ensures a `0600` `tiktok/accounts/{id}/streamlabs.json` file exists for `p9x-vpnd`
+    /// (`--token-file`) when the account holds a Streamlabs OAuth token.
+    pub fn ensure_streamlabs_token_file(&self, account: &Account) -> P9xResult<Option<PathBuf>> {
+        let token = account.streamlabs_token.trim();
+        let abs_path = self.account_streamlabs_abs_path(account);
+        if !token.is_empty() {
+            let payload = serde_json::json!({ "oauth_token": token });
+            atomic_write_json(&abs_path, &payload, Some(0o600))?;
+            return Ok(Some(abs_path));
+        }
+        if abs_path.is_file() {
+            return Ok(Some(abs_path));
+        }
+        Ok(None)
+    }
+
     pub fn to_safe(&self, acc: &Account) -> AccountSafe {
         let cookies_path = self.account_cookies_abs_path(acc);
+        let streamlabs_path = self.account_streamlabs_abs_path(acc);
         let mut extra = acc.extra.clone();
         if let Some(token) = extra.remove("fbAccessToken").and_then(|value| value.as_str().map(str::to_owned)) {
             extra.insert("hasFbToken".into(), serde_json::json!(!token.trim().is_empty()));
@@ -558,10 +705,11 @@ impl AccountStore {
             stream_key_masked: mask_secret(&acc.stream_key),
             has_stream_key: !acc.stream_key.trim().is_empty(),
             has_cookies: cookies_path.exists(),
-            has_streamlabs_token: !acc.streamlabs_token.trim().is_empty(),
+            has_streamlabs_token: !acc.streamlabs_token.trim().is_empty() || streamlabs_path.is_file(),
             verified: acc.verified,
             username: acc.username.clone(),
             topic_id: acc.topic_id.clone(),
+            use_vpn: acc.use_vpn,
             extra,
         }
     }
@@ -592,6 +740,14 @@ impl AccountStore {
             let abs_path = self.paths.account_cookies_path(&acc.id);
             atomic_write_json(&abs_path, &parsed, Some(0o600))?;
             acc.cookies_file = format!("tiktok/accounts/{}/cookies.json", acc.id);
+        }
+        if !acc.streamlabs_token.trim().is_empty() {
+            let rel = format!("tiktok/accounts/{}/streamlabs.json", acc.id);
+            let abs_path = self.paths.root.join(&rel);
+            let payload = serde_json::json!({ "oauth_token": acc.streamlabs_token.trim() });
+            atomic_write_json(&abs_path, &payload, Some(0o600))?;
+            acc.extra
+                .insert("streamlabsFile".into(), serde_json::json!(rel));
         }
         let safe = self.to_safe(&acc);
         self.update_config(|cfg| {
@@ -804,6 +960,32 @@ impl AccountStore {
     }
 }
 
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum StringOrVec {
+        Vec(Vec<String>),
+        Str(String),
+    }
+
+    match Option::<StringOrVec>::deserialize(deserializer)? {
+        Some(StringOrVec::Vec(list)) => Ok(list
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()),
+        Some(StringOrVec::Str(raw)) => Ok(raw
+            .split([',', '\n', ';'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()),
+        None => Ok(Vec::new()),
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -928,4 +1110,115 @@ fn default_saved_presets() -> HashMap<String, SavedPreset> {
         );
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn streamlabs_account_writes_0600_json_and_preserves_use_vpn() {
+        let root = std::env::temp_dir().join(crate::short_id("p9x-acc-test"));
+        let paths = AppPaths::new(&root);
+        let store = AccountStore::load(paths.clone()).unwrap();
+
+        let mut extra = HashMap::new();
+        extra.insert("customFlag".to_string(), json!("keep-me"));
+        let acc = Account {
+            id: "sl_acc".into(),
+            name: "TikTok SL".into(),
+            platform: "tiktok".into(),
+            auth_type: "streamlabs".into(),
+            streamlabs_token: "fixture-oauth-token".into(),
+            use_vpn: Some(false),
+            extra,
+            ..Default::default()
+        };
+        let saved_safe = store.upsert_account(acc, None).unwrap();
+        assert!(saved_safe.has_streamlabs_token);
+        assert_eq!(saved_safe.use_vpn, Some(false));
+
+        let raw = store.get_account_raw("sl_acc").unwrap();
+        assert_eq!(raw.use_vpn, Some(false));
+        assert_eq!(
+            raw.extra.get("customFlag").and_then(|v| v.as_str()),
+            Some("keep-me")
+        );
+
+        let token_path = store.account_streamlabs_abs_path(&raw);
+        assert!(token_path.is_file(), "streamlabs.json debe existir");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&token_path).unwrap()).unwrap();
+        assert_eq!(parsed["oauth_token"], "fixture-oauth-token");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&token_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let safe = store.to_safe(&raw);
+        assert!(safe.has_streamlabs_token);
+        assert_eq!(safe.use_vpn, Some(false));
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn deserializes_ui_payloads_for_monitors_schedules_radar_and_tts() {
+        let mon: AutoMonitor = serde_json::from_value(json!({
+            "name": "Mon 1",
+            "accountId": "acc1",
+            "tiktokTitle": "Titulo desde UI",
+            "useVpn": true
+        }))
+        .unwrap();
+        assert!(mon.id.is_empty());
+        assert_eq!(mon.title_template, "Titulo desde UI");
+        assert_eq!(mon.use_vpn, Some(true));
+
+        let mon_both: AutoMonitor = serde_json::from_value(json!({
+            "titleTemplate": "Canonico",
+            "tiktokTitle": "Legacy"
+        }))
+        .unwrap();
+        assert_eq!(mon_both.title_template, "Canonico");
+        assert_eq!(
+            mon_both.extra.get("tiktokTitle").and_then(|v| v.as_str()),
+            Some("Legacy")
+        );
+
+        let sched: LiveSchedule = serde_json::from_value(json!({
+            "name": "Noche",
+            "accountId": "acc1",
+            "startTime": "20:00",
+            "endTime": "22:00",
+            "useVpn": false
+        }))
+        .unwrap();
+        assert!(sched.id.is_empty());
+        assert!(sched.enabled);
+        assert_eq!(sched.use_vpn, Some(false));
+
+        let radar: RadarCreator = serde_json::from_value(json!({
+            "note": "creador top"
+        }))
+        .unwrap();
+        assert!(radar.handle.is_empty());
+        assert_eq!(radar.notes, "creador top");
+
+        let tts_str: TtsConfig = serde_json::from_value(json!({
+            "blockedWords": "spam, link\nhttp"
+        }))
+        .unwrap();
+        assert_eq!(tts_str.blocked_words, vec!["spam", "link", "http"]);
+
+        let tts_vec: TtsConfig = serde_json::from_value(json!({
+            "blockedWords": ["uno", "dos"]
+        }))
+        .unwrap();
+        assert_eq!(tts_vec.blocked_words, vec!["uno", "dos"]);
+    }
 }

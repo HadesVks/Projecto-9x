@@ -82,22 +82,32 @@ const GREET_LINES_EN: &[&str] = &[
     "Hello {u}! Drop a message in chat!",
 ];
 
-/// Fast fixed-point smoothstep S-curve crossfade between two RGB24 frames.
-pub fn smoothstep_blend(prev: &[u8], curr: &[u8], step: usize, total: usize) -> Vec<u8> {
+/// Fast fixed-point smoothstep S-curve crossfade between two RGB24 frames written in-place
+/// into a pre-allocated destination buffer (zero per-frame heap allocations).
+pub fn smoothstep_blend_into(prev: &[u8], curr: &[u8], step: usize, total: usize, dst: &mut [u8]) {
+    let len = prev.len().min(curr.len()).min(dst.len());
     let u = (step as f32 / (total + 1) as f32).clamp(0.0, 1.0);
     let alpha = u * u * (3.0 - 2.0 * u);
     let w1 = (alpha * 256.0).round() as u16;
     let w0 = 256u16.saturating_sub(w1);
     if w1 == 0 {
-        return prev.to_vec();
+        dst[..len].copy_from_slice(&prev[..len]);
+        return;
     }
     if w1 >= 256 {
-        return curr.to_vec();
+        dst[..len].copy_from_slice(&curr[..len]);
+        return;
     }
-    prev.iter()
-        .zip(curr.iter())
-        .map(|(&a, &b)| (((a as u16) * w0 + (b as u16) * w1) >> 8) as u8)
-        .collect()
+    for i in 0..len {
+        dst[i] = (((prev[i] as u16) * w0 + (curr[i] as u16) * w1) >> 8) as u8;
+    }
+}
+
+/// Fast fixed-point smoothstep S-curve crossfade between two RGB24 frames.
+pub fn smoothstep_blend(prev: &[u8], curr: &[u8], step: usize, total: usize) -> Vec<u8> {
+    let mut out = vec![0u8; prev.len().min(curr.len())];
+    smoothstep_blend_into(prev, curr, step, total, &mut out);
+    out
 }
 
 /// Discover multi-variant MP4 clips (`{state}_1.mp4`, `{state}.mp4`) in a profile directory.
@@ -139,7 +149,9 @@ pub fn discover_state_clips(pdir: &Path, state: &str) -> Vec<PathBuf> {
 struct ClipStreamReader {
     path: PathBuf,
     child: Option<Child>,
-    last_frame: Option<Vec<u8>>,
+    /// Pre-allocated single RGB24 buffer reused across all frames (zero per-frame allocations).
+    frame_buf: Vec<u8>,
+    has_frame: bool,
 }
 
 impl ClipStreamReader {
@@ -147,7 +159,8 @@ impl ClipStreamReader {
         Self {
             path,
             child: None,
-            last_frame: None,
+            frame_buf: Vec::new(),
+            has_frame: false,
         }
     }
 
@@ -180,17 +193,26 @@ impl ClipStreamReader {
         self.child = child;
     }
 
-    fn read_frame(&mut self) -> Option<&[u8]> {
+    fn read_frame_into(&mut self, dst: &mut [u8]) -> bool {
         self.ensure_proc();
-        let child = self.child.as_mut()?;
-        let stdout = child.stdout.as_mut()?;
-        let mut buf = vec![0u8; FRAME_RGB_BYTES];
-        if stdout.read_exact(&mut buf).is_ok() {
-            self.last_frame = Some(buf);
-            self.last_frame.as_deref()
-        } else {
+        if let Some(child) = self.child.as_mut()
+            && let Some(stdout) = child.stdout.as_mut()
+        {
+            if self.frame_buf.len() != FRAME_RGB_BYTES {
+                self.frame_buf.resize(FRAME_RGB_BYTES, 0);
+            }
+            if stdout.read_exact(&mut self.frame_buf).is_ok() {
+                self.has_frame = true;
+                dst[..FRAME_RGB_BYTES].copy_from_slice(&self.frame_buf);
+                return true;
+            }
             self.close();
-            self.last_frame.as_deref()
+        }
+        if self.has_frame && self.frame_buf.len() == FRAME_RGB_BYTES {
+            dst[..FRAME_RGB_BYTES].copy_from_slice(&self.frame_buf);
+            true
+        } else {
+            false
         }
     }
 
@@ -238,8 +260,13 @@ pub struct VtuberFlowState {
 
     pub active_state: VtuberStateKind,
     pub active_clip_path: Option<PathBuf>,
-    prev_frame: Option<Vec<u8>>,
-    last_rendered_raw: Option<Vec<u8>>,
+    prev_clip_path: Option<PathBuf>,
+    /// Reusable pre-allocated RGB24 buffers (zero per-frame heap allocations).
+    raw_frame_buf: Vec<u8>,
+    prev_frame_buf: Vec<u8>,
+    has_prev_frame: bool,
+    out_frame_buf: Vec<u8>,
+    has_out_frame: bool,
     blend_frames_left: usize,
     blend_total: usize,
 
@@ -278,8 +305,12 @@ impl VtuberFlowState {
             readers: HashMap::new(),
             active_state: VtuberStateKind::Idle,
             active_clip_path: None,
-            prev_frame: None,
-            last_rendered_raw: None,
+            prev_clip_path: None,
+            raw_frame_buf: Vec::new(),
+            prev_frame_buf: Vec::new(),
+            has_prev_frame: false,
+            out_frame_buf: Vec::new(),
+            has_out_frame: false,
             blend_frames_left: 0,
             blend_total: BLEND_FRAMES,
             state_until: 0.0,
@@ -356,6 +387,10 @@ impl VtuberFlowState {
         self.clip_variants.clear();
         self.last_variant.clear();
         self.active_clip_path = None;
+        self.prev_clip_path = None;
+        self.has_prev_frame = false;
+        self.has_out_frame = false;
+        self.blend_frames_left = 0;
 
         for st in [
             VtuberStateKind::Idle,
@@ -407,9 +442,38 @@ impl VtuberFlowState {
         Some(chosen)
     }
 
+    /// Number of currently live clip decoders (guaranteed <= 2: active + transition).
+    pub fn active_reader_count(&self) -> usize {
+        self.readers.len()
+    }
+
+    /// Prunes decoder processes so ONLY the active clip (and optionally the previous clip
+    /// during crossfade) stays alive — at most 2 FFmpeg decoders instead of 5+.
+    fn prune_readers(&mut self) {
+        let keep_active = self.active_clip_path.clone();
+        let keep_prev = if self.blend_frames_left > 0 {
+            self.prev_clip_path.clone()
+        } else {
+            self.prev_clip_path = None;
+            None
+        };
+        let to_remove: Vec<PathBuf> = self
+            .readers
+            .keys()
+            .filter(|p| Some(*p) != keep_active.as_ref() && Some(*p) != keep_prev.as_ref())
+            .cloned()
+            .collect();
+        for path in to_remove {
+            if let Some(mut r) = self.readers.remove(&path) {
+                r.close();
+            }
+        }
+    }
+
     pub fn switch_state(&mut self, desired: VtuberStateKind, now: f64, duration: f64) {
-        if desired == self.active_state {
+        if desired == self.active_state && self.active_clip_path.is_some() {
             self.state_until = self.state_until.max(now + duration);
+            self.prune_readers();
             return;
         }
         self.state_until = now + duration;
@@ -417,12 +481,18 @@ impl VtuberFlowState {
             && let Some(next_path) = self.pick_variant(resolved, None)
             && self.active_clip_path.as_ref() != Some(&next_path)
         {
-            if let Some(src) = &self.last_rendered_raw {
-                self.prev_frame = Some(src.clone());
+            self.prev_clip_path = self.active_clip_path.clone();
+            if self.has_out_frame && self.out_frame_buf.len() == FRAME_RGB_BYTES {
+                if self.prev_frame_buf.len() != FRAME_RGB_BYTES {
+                    self.prev_frame_buf.resize(FRAME_RGB_BYTES, 0);
+                }
+                self.prev_frame_buf.copy_from_slice(&self.out_frame_buf);
+                self.has_prev_frame = true;
                 self.blend_total = BLEND_FRAMES;
                 self.blend_frames_left = BLEND_FRAMES;
             }
             self.active_clip_path = Some(next_path);
+            self.prune_readers();
         }
         self.active_state = desired;
     }
@@ -556,27 +626,46 @@ impl VtuberFlowState {
         }
     }
 
-    fn next_video_frame(&mut self) -> Option<Vec<u8>> {
+    fn next_video_frame(&mut self) -> Option<&[u8]> {
         let path = self.active_clip_path.clone()?;
+        self.prune_readers();
+        if self.raw_frame_buf.len() != FRAME_RGB_BYTES {
+            self.raw_frame_buf.resize(FRAME_RGB_BYTES, 0);
+        }
+        if self.out_frame_buf.len() != FRAME_RGB_BYTES {
+            self.out_frame_buf.resize(FRAME_RGB_BYTES, 0);
+        }
+
         let reader = self
             .readers
             .entry(path.clone())
             .or_insert_with(|| ClipStreamReader::new(path));
-        let raw = reader.read_frame()?.to_vec();
-        let out = if self.blend_frames_left > 0 {
-            if let Some(prev) = &self.prev_frame {
-                let step = self.blend_total.saturating_sub(self.blend_frames_left) + 1;
-                self.blend_frames_left -= 1;
-                smoothstep_blend(prev, &raw, step, self.blend_total)
-            } else {
-                self.blend_frames_left = 0;
-                raw
+        if !reader.read_frame_into(&mut self.raw_frame_buf) {
+            return None;
+        }
+
+        if self.blend_frames_left > 0 && self.has_prev_frame && self.prev_frame_buf.len() == FRAME_RGB_BYTES {
+            let step = self.blend_total.saturating_sub(self.blend_frames_left) + 1;
+            self.blend_frames_left -= 1;
+            smoothstep_blend_into(
+                &self.prev_frame_buf,
+                &self.raw_frame_buf,
+                step,
+                self.blend_total,
+                &mut self.out_frame_buf,
+            );
+            if self.blend_frames_left == 0 {
+                self.prune_readers();
             }
         } else {
-            raw
-        };
-        self.last_rendered_raw = Some(out.clone());
-        Some(out)
+            self.blend_frames_left = 0;
+            self.out_frame_buf.copy_from_slice(&self.raw_frame_buf);
+            if self.prev_clip_path.is_some() {
+                self.prune_readers();
+            }
+        }
+        self.has_out_frame = true;
+        Some(&self.out_frame_buf)
     }
 }
 
@@ -592,7 +681,7 @@ pub fn render_vtuber_frame(
     let is_en = state.lang == "en";
 
     if let Some(rgb) = state.next_video_frame() {
-        canvas.copy_rgb24_fullscreen(&rgb);
+        canvas.copy_rgb24_fullscreen(rgb);
     } else {
         // Stylized studio backdrop placeholder when MP4 clips are not on disk
         let t = now as f32;
@@ -679,5 +768,67 @@ pub fn render_vtuber_frame(
             let clipped: String = line.chars().take(40).collect();
             canvas.draw_text(fonts, &clipped, 28.0, y + 7.0, 15.0, (245, 248, 255, 255), true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn smoothstep_blend_into_reuses_destination_buffer_accurately() {
+        let prev = vec![0u8; 16];
+        let curr = vec![200u8; 16];
+        let mut dst = vec![99u8; 16];
+
+        smoothstep_blend_into(&prev, &curr, 0, 10, &mut dst);
+        assert_eq!(dst, prev);
+
+        smoothstep_blend_into(&prev, &curr, 5, 9, &mut dst);
+        assert!(dst.iter().all(|&b| (90..=110).contains(&b)));
+
+        smoothstep_blend_into(&prev, &curr, 11, 10, &mut dst);
+        assert_eq!(dst, curr);
+    }
+
+    #[test]
+    fn vtuber_prunes_readers_to_at_most_two_across_all_state_switches() {
+        let mut st = VtuberFlowState::new(PathBuf::from("/nonexistent"), "default", "es");
+        let states = [
+            VtuberStateKind::Idle,
+            VtuberStateKind::Listen,
+            VtuberStateKind::Wave,
+            VtuberStateKind::Talk,
+            VtuberStateKind::Happy,
+            VtuberStateKind::Hype,
+        ];
+        for s in states {
+            let p = PathBuf::from(format!("/tmp/mock_{}.mp4", s.as_str()));
+            st.clip_variants.insert(s, vec![p.clone()]);
+            // Pre-populate reader entries (no subprocess spawned) to simulate 6 cached decoders.
+            st.readers.insert(p, ClipStreamReader::new(PathBuf::from("/tmp/none")));
+        }
+        // Seed a rendered frame so switch_state activates crossfade blending.
+        st.out_frame_buf = vec![128u8; FRAME_RGB_BYTES];
+        st.has_out_frame = true;
+
+        let mut t = 1.0;
+        for s in states {
+            t += 1.0;
+            st.switch_state(s, t, 4.0);
+            assert!(
+                st.active_reader_count() <= 2,
+                "active readers must stay <= 2 during transition, got {}",
+                st.active_reader_count()
+            );
+        }
+        // Once transition completes, pruning leaves at most 1 active decoder.
+        st.blend_frames_left = 0;
+        st.prune_readers();
+        assert!(
+            st.active_reader_count() <= 1,
+            "steady state must keep <= 1 decoder, got {}",
+            st.active_reader_count()
+        );
     }
 }

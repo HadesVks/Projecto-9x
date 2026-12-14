@@ -108,6 +108,9 @@ const dom = {
   streamForm: document.getElementById('streamForm'),
   accountSelect: document.getElementById('accountSelect'),
   streamNoAccountNotice: document.getElementById('streamNoAccountNotice'),
+  streamUseVpn: document.getElementById('streamUseVpn'),
+  streamRouteEffectiveHint: document.getElementById('streamRouteEffectiveHint'),
+  streamLaunchErrorBanner: document.getElementById('streamLaunchErrorBanner'),
   sourceKindSwitch: document.getElementById('sourceKindSwitch'),
   sourceUrlGroup: document.getElementById('sourceUrlGroup'),
   sourceUrl: document.getElementById('sourceUrl'),
@@ -202,6 +205,7 @@ const dom = {
   monMode: document.getElementById('monMode'),
   monQuality: document.getElementById('monQuality'),
   monEncoder: document.getElementById('monEncoder'),
+  monUseVpn: document.getElementById('monUseVpn'),
   monIntervalSec: document.getElementById('monIntervalSec'),
   monAlertsGroup: document.getElementById('monAlertsGroup'),
   monAlertsEnabled: document.getElementById('monAlertsEnabled'),
@@ -254,6 +258,7 @@ const dom = {
   accFbAccessToken: document.getElementById('accFbAccessToken'),
   accYouTubeArea: document.getElementById('accYouTubeArea'),
   accYtChannelKey: document.getElementById('accYtChannelKey'),
+  accUseVpn: document.getElementById('accUseVpn'),
   saveAccountBtn: document.getElementById('saveAccountBtn'),
   accountsListTitle: document.getElementById('accountsListTitle'),
   accountsListHint: document.getElementById('accountsListHint'),
@@ -388,10 +393,65 @@ function getPlatformDisplayName(p) {
   return 'esta plataforma';
 }
 
+function isProjectedKidsShortsAccount(acc) {
+  return Boolean(acc && (acc.source === 'kids_shorts_oauth' || acc.readOnly === true));
+}
+
+function getStreamableAccounts() {
+  return state.accounts.filter((a) => !isProjectedKidsShortsAccount(a));
+}
+
 function getFilteredAccountsForActivePlatform() {
   const plat = getActivePlatformFilter();
   if (!plat) return state.accounts;
   return state.accounts.filter((a) => a.platform === plat);
+}
+
+async function refreshAccountsFromServer() {
+  try {
+    const res = await apiJson('/api/accounts');
+    if (Array.isArray(res?.accounts)) {
+      state.accounts = res.accounts;
+      renderAccounts();
+      renderAccountSelect();
+      window.Projecto9xHub?.refresh?.();
+    }
+  } catch {}
+}
+
+function openKidsShortsChannels() {
+  if (window.Projecto9xHub?.openPlatform) {
+    window.Projecto9xHub.openPlatform('youtube', 'kids-shorts');
+  } else {
+    switchTab('kids-shorts');
+  }
+  window.Projecto9xKidsShorts?.openSubView?.('channels');
+}
+
+async function startProjectedYouTubeOAuth(channelId, btn) {
+  if (!channelId) return;
+  if (btn) btn.disabled = true;
+  try {
+    const ksSnap = window.Projecto9xKidsShorts?.getState?.();
+    const clientType = ksSnap?.googleApp?.clientType || 'installed';
+    const port = window.location.port ? `:${window.location.port}` : '';
+    const redirectUri = clientType === 'web'
+      ? `${window.location.origin}/oauth/youtube/callback`
+      : `http://127.0.0.1${port}/oauth/youtube/callback`;
+    const res = await apiJson(`/api/kids-shorts/oauth/${encodeURIComponent(channelId)}/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ redirectUri })
+    });
+    if (res?.authUrl) {
+      window.open(res.authUrl, '_blank');
+    }
+    notify('Se abrió Google para autorizar el canal YouTube. Al finalizar se actualizarán tus cuentas automáticamente.');
+  } catch (err) {
+    notify(err.message || 'No se pudo iniciar OAuth de YouTube. Revisa la App de Google en Kids Shorts.', true);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function formatUptime(totalSec) {
@@ -429,6 +489,75 @@ function isRustPanel() {
   return document.documentElement.dataset.backend === 'rust';
 }
 
+function parseUseVpnValue(raw) {
+  if (raw === true || raw === 'true') return true;
+  if (raw === false || raw === 'false') return false;
+  return null;
+}
+
+function formatUseVpnValue(val) {
+  if (val === true) return 'true';
+  if (val === false) return 'false';
+  return '';
+}
+
+function resolveRouteFromAccount(overrideUseVpn, account) {
+  if (overrideUseVpn === true) return { route: 'p9x-vpn', source: 'override directo' };
+  if (overrideUseVpn === false) return { route: 'direct', source: 'override directo' };
+  const accVpn = account?.useVpn ?? account?.use_vpn;
+  if (accVpn === true) return { route: 'p9x-vpn', source: 'heredada de cuenta' };
+  if (accVpn === false) return { route: 'direct', source: 'heredada de cuenta' };
+  if (account?.platform === 'tiktok') return { route: 'p9x-vpn', source: 'default TikTok' };
+  return { route: 'direct', source: 'default plataforma' };
+}
+
+function formatRoutePillHtml(effectiveRoute, requestedRoute, listenPort = null) {
+  const eff = effectiveRoute === 'p9x-vpn' ? 'p9x-vpn' : 'direct';
+  const req = requestedRoute === 'p9x-vpn' || requestedRoute === 'direct' ? requestedRoute : eff;
+  const cls = eff === 'p9x-vpn' ? 'route-pill route-pill-vpn' : 'route-pill route-pill-direct';
+  const portTxt = eff === 'p9x-vpn' && listenPort ? ` :${esc(listenPort)}` : '';
+  const label = eff === 'p9x-vpn' ? `VPN (p9x-vpn${portTxt})` : 'Directo (sin VPN)';
+  const reqTitle = `Ruta solicitada: ${req} · Ruta efectiva: ${eff}`;
+  const reqNote = req !== eff ? ` <span class="hint">(solicitada: ${esc(req)})</span>` : '';
+  return `<span class="${cls}" data-route-effective="${esc(eff)}" data-route-requested="${esc(req)}" title="${esc(reqTitle)}">${label}</span>${reqNote}`;
+}
+
+function renderStreamLaunchError(err) {
+  const box = dom.streamLaunchErrorBanner;
+  if (!box) return;
+  if (!err) {
+    box.style.display = 'none';
+    box.innerHTML = '';
+    return;
+  }
+  const isVpnDown = Boolean(err.vpnDown || (err.status === 503 && /vpn|tun-p9x/i.test(String(err.message || ''))));
+  const title = isVpnDown
+    ? 'HTTP 503 · VPN (p9x-vpn) caída — transmisión bloqueada sin fuga a IP local'
+    : `Error al iniciar transmisión${err.status ? ` (HTTP ${err.status})` : ''}`;
+  box.innerHTML = `
+    <strong>${esc(title)}</strong>
+    <div>${esc(err.message || 'No se pudo iniciar la transmisión.')}</div>
+    ${isVpnDown ? `
+      <div class="live-error-banner-actions">
+        <button type="button" class="btn btn-sm btn-accent-sm" data-err-act="open-vpn">Abrir VPN y Red</button>
+        <button type="button" class="btn btn-sm btn-neutral-sm" data-err-act="force-direct">Usar Sin VPN (directo)</button>
+      </div>
+    ` : ''}
+  `;
+  box.style.display = 'block';
+}
+
+function updateStreamRouteHint() {
+  if (!dom.streamRouteEffectiveHint) return;
+  const acc = state.accounts.find((a) => a.id === dom.accountSelect?.value);
+  const overrideVal = parseUseVpnValue(dom.streamUseVpn?.value);
+  const info = resolveRouteFromAccount(overrideVal, acc);
+  const label = info.route === 'p9x-vpn'
+    ? 'Con VPN (p9x-vpn — bloquea con 503 si el túnel cae)'
+    : 'Sin VPN (directo por red del host)';
+  dom.streamRouteEffectiveHint.textContent = `Ruta efectiva: ${label} · ${info.source}`;
+}
+
 async function apiJson(url, options = {}) {
   const res = await fetch(url, {
     credentials: 'same-origin',
@@ -440,21 +569,33 @@ async function apiJson(url, options = {}) {
     state.auth.authenticated = false;
     closeSSE();
     openPinLockModal('Sesión expirada o bloqueada. Ingresa tu PIN.');
-    throw new Error(data?.error || 'Autenticación requerida');
+    const err = new Error(data?.error || 'Autenticación requerida');
+    err.status = 401;
+    err.data = data;
+    throw err;
   }
   if (res.status === 501) {
-    throw new Error(data?.error || 'El servidor aún no admite esta operación.');
+    const err = new Error(data?.error || 'El servidor aún no admite esta operación.');
+    err.status = 501;
+    err.data = data;
+    throw err;
   }
   if (!res.ok || !data || data.ok === false || data.success === false) {
+    const isVpnDown = Boolean(data?.vpnDown || (res.status === 503 && /vpn|tun-p9x/i.test(String(data?.error || ''))));
     const dependencyErrors = {
+      422: 'Datos de formulario inválidos o incompletos (HTTP 422).',
       424: 'Falta una dependencia para completar esta acción.',
       502: 'El servicio externo no confirmó la operación.',
-      503: 'El servicio no está disponible en este momento.'
+      503: isVpnDown
+        ? 'VPN (p9x-vpn) caída o desconectada: transmisión bloqueada sin fallback a IP local.'
+        : 'El servicio no está disponible en este momento.'
     };
     const fallback = res.ok ? 'El servidor no devolvió una respuesta válida.'
       : (dependencyErrors[res.status] || (res.status === 404 || res.status === 405
         ? 'Esta acción no está disponible.' : `Error HTTP ${res.status}`));
     const err = new Error(data?.error || fallback);
+    err.status = res.status;
+    err.vpnDown = isVpnDown;
     err.data = data;
     throw err;
   }
@@ -1527,7 +1668,8 @@ function renderAccountDropdown(sel, { disableBtn = null, syncUI = null, emptyNot
   sel.innerHTML = '';
 
   const plat = platformFilter === undefined ? getActivePlatformFilter() : platformFilter;
-  const accounts = plat ? state.accounts.filter((a) => a.platform === plat) : state.accounts;
+  const streamable = getStreamableAccounts();
+  const accounts = plat ? streamable.filter((a) => a.platform === plat) : streamable;
 
   if (accounts.length === 0) {
     const platName = plat ? getPlatformDisplayName(plat) : 'tu plataforma';
@@ -1600,6 +1742,9 @@ function syncSelectedAccountUI() {
       ? `Chat @${acc.username} (vacío = automático)`
       : '@usuario TikTok (opcional si no es cuenta TikTok)';
   }
+  updateStreamRouteHint();
+  renderStreamLaunchError(null);
+  window.Projecto9xPro?.refreshAccountsDropdown?.();
   updateLayoutPreview();
   updateAlertsGlobalHints();
 }
@@ -1717,6 +1862,86 @@ function renderAccounts() {
   }
 
   dom.accountsContainer.innerHTML = accountsList.map((acc) => {
+    if (isProjectedKidsShortsAccount(acc)) {
+      const chKey = acc.ytChannelKey || String(acc.id || '').replace(/^yt-ks-/, '');
+      const handleStr = acc.youtubeHandle
+        ? (String(acc.youtubeHandle).startsWith('@') ? acc.youtubeHandle : `@${acc.youtubeHandle}`)
+        : (acc.username ? `@${String(acc.username).replace(/^@/, '')}` : '');
+      const subsNum = Number(acc.subscriberCount);
+      const subsStr = Number.isFinite(subsNum) && acc.subscriberCount !== null && acc.subscriberCount !== undefined
+        ? `${subsNum.toLocaleString()} subs`
+        : '';
+      const zdCount = Number(acc.zendriverCookieCount || 0);
+      const hasZd = Boolean(acc.hasZendriverCookies || zdCount > 0);
+      const isExpired = Boolean(acc.oauthExpired);
+      const isQuotaBlocked = Boolean(acc.quotaBlocked);
+      const isOAuthOk = Boolean((acc.connected || acc.verified) && !isExpired);
+
+      let badgeClass = 'badge-idle';
+      let badgeText = 'Sin conectar';
+      if (isQuotaBlocked) {
+        badgeClass = 'badge-warn';
+        badgeText = 'Cuota pausada';
+      } else if (isOAuthOk) {
+        badgeClass = 'badge-running';
+        badgeText = 'OAuth2 Activo';
+      } else if (hasZd) {
+        badgeClass = 'badge-warn';
+        badgeText = `Respaldo Zendriver (${zdCount})`;
+      } else if (isExpired) {
+        badgeClass = 'badge-error';
+        badgeText = 'OAuth expirado';
+      }
+
+      const modeLabel = isOAuthOk
+        ? 'OAuth2 YouTube Data API'
+        : (hasZd ? `Zendriver Studio (${zdCount} cookies)` : 'OAuth2 pendiente');
+      const metaParts = [
+        `Canal: <strong>${esc(chKey)}</strong>`,
+        handleStr ? esc(handleStr) : '',
+        subsStr ? esc(subsStr) : '',
+        acc.niche ? esc(acc.niche) : '',
+        hasZd ? `Zendriver: ${zdCount} cookies` : ''
+      ].filter(Boolean);
+
+      const errMsg = isExpired && acc.lastOAuthError
+        ? `<div class="acc-cookie-meta acc-cookie-meta-err">${esc(acc.lastOAuthError)}</div>`
+        : (isExpired && !hasZd
+          ? `<div class="acc-cookie-meta acc-cookie-meta-err">Token OAuth expirado. Renueva con Google o configura cookies Zendriver en Kids Shorts.</div>`
+          : '');
+      const quotaMsg = isQuotaBlocked
+        ? `<div class="acc-cookie-meta acc-cookie-meta-warn">Cuota YouTube pausada${acc.quotaBlockedUntil ? ` hasta ${esc(formatRelativeTime(acc.quotaBlockedUntil))}` : ''}${acc.lastQuotaError ? ` · ${esc(acc.lastQuotaError)}` : ''}</div>`
+        : '';
+
+      return `
+        <div class="account-card is-projected-yt" data-acc-id="${esc(acc.id)}" data-source="kids_shorts_oauth" data-readonly="true">
+          <div class="acc-head-row">
+            <div class="acc-info">
+              <div class="acc-title-row">
+                <h3>${esc(acc.name || acc.youtubeTitle || chKey)}</h3>
+                <span class="tag tag-accent acc-origin-badge">YouTube / Kids Shorts</span>
+              </div>
+              <div class="acc-sub">
+                YouTube Shorts • ${esc(modeLabel)} • Solo lectura (gestionado en Kids Shorts)
+              </div>
+              <div class="acc-cookie-meta">${metaParts.join(' • ')}</div>
+              ${errMsg}
+              ${quotaMsg}
+            </div>
+            <div class="acc-actions">
+              <span class="badge ${badgeClass}"><span class="dot"></span>${esc(badgeText)}</span>
+              <button type="button" class="btn btn-sm btn-primary btn-acc-yt-oauth" data-id="${esc(acc.id)}" data-channel="${esc(chKey)}">
+                ${isExpired ? 'Renovar OAuth' : (isOAuthOk ? 'Reconectar OAuth' : 'Conectar OAuth')}
+              </button>
+              <button type="button" class="btn btn-sm btn-neutral-sm btn-acc-open-ks" data-id="${esc(acc.id)}" data-channel="${esc(chKey)}">
+                Abrir Kids Shorts
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
     const platName = state.presets[acc.platform]?.name || acc.platform;
     const methodLabel = acc.authType === 'streamlabs'
       ? 'Streamlabs API (Gratis • 0 RapidAPI)'
@@ -1846,13 +2071,17 @@ function renderAccounts() {
           ` : ''}
         `;
 
+    const accUseVpnVal = acc.useVpn ?? acc.use_vpn;
+    const accRouteInfo = resolveRouteFromAccount(null, acc);
+    const accRoutePill = formatRoutePillHtml(accRouteInfo.route, accRouteInfo.route);
+
     return `
       <div class="account-card" data-acc-id="${esc(acc.id)}">
         <div class="acc-head-row">
           <div class="acc-info">
             <h3>${esc(acc.name)}</h3>
             <div class="acc-sub">
-              ${esc(platName)} • ${esc(methodLabel)}${acc.platform === 'tiktok' ? ` • ${esc(userLabel)}` : ''}
+              ${esc(platName)} • ${esc(methodLabel)}${acc.platform === 'tiktok' ? ` • ${esc(userLabel)}` : ''} • ${accRoutePill}
             </div>
             ${cookieMetaHtml}
           </div>
@@ -1867,6 +2096,14 @@ function renderAccounts() {
           <div class="field">
             <label>Nombre de la cuenta</label>
             <input type="text" class="acc-edit-name" value="${esc(acc.name)}" />
+          </div>
+          <div class="field">
+            <label>Enrutamiento de red (VPN)</label>
+            <select class="acc-edit-use-vpn">
+              <option value="" ${accUseVpnVal === null || accUseVpnVal === undefined ? 'selected' : ''}>Automático por plataforma (${acc.platform === 'tiktok' ? 'p9x-vpn' : 'directo'})</option>
+              <option value="true" ${accUseVpnVal === true ? 'selected' : ''}>Con VPN (p9x-vpn)</option>
+              <option value="false" ${accUseVpnVal === false ? 'selected' : ''}>Sin VPN (directo)</option>
+            </select>
           </div>
           ${acc.platform === 'tiktok' ? `
             <div class="field">
@@ -1937,7 +2174,8 @@ async function handleSaveAccount() {
         ytChannelKey: dom.accYtChannelKey?.value || '',
         cookiesJson: rawCookies,
         streamlabsToken: rawStreamlabsToken,
-        streamlabsCategory
+        streamlabsCategory,
+        useVpn: parseUseVpnValue(dom.accUseVpn?.value)
       })
     });
 
@@ -1961,6 +2199,7 @@ async function handleSaveAccount() {
     if (dom.accFbPageId) dom.accFbPageId.value = '';
     if (dom.accFbAccessToken) dom.accFbAccessToken.value = '';
     if (dom.accYtChannelKey) dom.accYtChannelKey.value = '';
+    if (dom.accUseVpn) dom.accUseVpn.value = '';
 
     if (data.warning) {
       notify(`Cuenta "${data.account.name}" guardada. ${data.warning}`, true);
@@ -1976,6 +2215,11 @@ async function handleSaveAccount() {
 }
 
 async function handleSaveAccountEdit(id, btn) {
+  const existing = state.accounts.find((a) => a.id === id);
+  if (isProjectedKidsShortsAccount(existing)) {
+    notify('Los canales YouTube de Kids Shorts se gestionan desde OAuth/Zendriver en Kids Shorts.', true);
+    return;
+  }
   const card = btn.closest('.account-card');
   if (!card) return;
 
@@ -2033,6 +2277,10 @@ async function handleSaveAccountEdit(id, btn) {
   if (ytKeySel) {
     payload.ytChannelKey = ytKeySel.value || '';
   }
+  const useVpnSel = card.querySelector('.acc-edit-use-vpn');
+  if (useVpnSel) {
+    payload.useVpn = parseUseVpnValue(useVpnSel.value);
+  }
 
   btn.disabled = true;
   btn.textContent = 'Guardando...';
@@ -2074,8 +2322,8 @@ async function handleVerifyAccount(id, btn) {
     renderAccountSelect();
 
     const r = data.result || {};
-    if (r.valid && r.can_stream) {
-      notify(`Cuenta @${r.account || 'TikTok'} verificada: lista para emitir.`);
+    if (r.valid && (r.can_stream || r.can_go_live)) {
+      notify(`Cuenta @${r.account || r.username || 'TikTok'} verificada: lista para emitir.`);
     } else {
       notify(r.error || `Estado: ${r.status_text || 'No apta para live'}`, true);
     }
@@ -2096,6 +2344,10 @@ async function handleVerifyAccount(id, btn) {
 
 async function handleDeleteAccount(id) {
   const acc = state.accounts.find((a) => a.id === id);
+  if (isProjectedKidsShortsAccount(acc)) {
+    notify('Los canales YouTube de Kids Shorts se desconectan desde la pestaña Canales de YouTube en Kids Shorts.', true);
+    return;
+  }
   if (!confirm(`¿Eliminar la cuenta "${acc ? acc.name : id}"?`)) return;
 
   try {
@@ -2210,6 +2462,11 @@ function renderMonitors(force = false) {
     const isEditOpen = state.openMonitorEdits.has(m.id);
     const alertsOn = m.alertsEnabled !== undefined ? m.alertsEnabled !== false : (m.alerts?.enabled !== false);
 
+    const monTitleVal = m.tiktokTitle || m.titleTemplate || '{title}';
+    const monUseVpnVal = m.useVpn ?? m.use_vpn;
+    const monRouteInfo = resolveRouteFromAccount(parseUseVpnValue(monUseVpnVal), acc);
+    const monRoutePill = formatRoutePillHtml(monRouteInfo.route, monRouteInfo.route);
+
     return `
       <div class="monitor-card" data-monitor-id="${esc(m.id)}">
         <div class="stream-card-head">
@@ -2217,13 +2474,14 @@ function renderMonitors(force = false) {
             <span class="slot-id">${m.enabled ? 'AUTO' : 'PAUSA'}</span>
             <strong>${esc(m.name)}</strong>
             <span class="tag">${esc(accLabel)} • ${esc(m.quality || '720p30')} • ${esc(m.encoder || 'auto')} • c/${esc(m.checkIntervalSec || 60)}s</span>
+            ${monRoutePill}
           </div>
           <span class="badge ${badge.cls}"><span class="dot"></span>${esc(badge.label)}</span>
         </div>
 
         <div class="stream-meta">
           <span>Canal: <a href="${esc(m.channelUrl)}" target="_blank" rel="noopener">${esc(m.channelUrl)}</a></span>
-          ${isMonTikTok ? `<span>Título TikTok: <strong>${esc(m.tiktokTitle || '{title}')}</strong></span>` : ''}
+          ${isMonTikTok ? `<span>Título TikTok: <strong>${esc(monTitleVal)}</strong></span>` : ''}
           ${isMonTikTok ? `<span>Categoría: <strong>${esc((state.tiktokTopics || []).find((t) => String(t.id ?? t.value) === String(m.topicId || '5'))?.name || m.topicId || 'Gaming')}</strong></span>` : ''}
           <span>Modo: <strong>${esc(m.mode || 'vertical_blur')}</strong></span>
           <span>Última revisión: <strong>${esc(checkStr)}</strong></span>
@@ -2259,7 +2517,7 @@ function renderMonitors(force = false) {
             </div>
             <div class="form-group col-half" style="${isMonTikTok ? '' : 'display:none;'}">
               <label>Título TikTok</label>
-              <input type="text" data-mon-field="tiktokTitle" value="${esc(m.tiktokTitle || '{title}')}" />
+              <input type="text" data-mon-field="tiktokTitle" value="${esc(monTitleVal)}" />
             </div>
           </div>
           <div class="form-row">
@@ -2272,7 +2530,7 @@ function renderMonitors(force = false) {
               <select data-mon-field="mode">
                 <option value="vertical_blur" ${m.mode === 'vertical_blur' ? 'selected' : ''}>Vertical Blur</option>
                 <option value="vertical_crop" ${m.mode === 'vertical_crop' ? 'selected' : ''}>Vertical Crop</option>
-                <option value="copy" ${m.mode === 'copy' ? 'selected' : ''}>${isRustPanel() ? 'Vertical sin recorte' : 'Copia horizontal'}</option>
+                <option value="copy" ${m.mode === 'copy' ? 'selected' : ''}>Horizontal 16:9 / Copia directa</option>
               </select>
             </div>
           </div>
@@ -2291,10 +2549,20 @@ function renderMonitors(force = false) {
           </div>
           <div class="form-row">
             <div class="form-group col-half">
+              <label>Enrutamiento de red (VPN)</label>
+              <select data-mon-field="useVpn">
+                <option value="" ${monUseVpnVal === null || monUseVpnVal === undefined ? 'selected' : ''}>Heredar de la cuenta</option>
+                <option value="true" ${monUseVpnVal === true ? 'selected' : ''}>Con VPN (p9x-vpn)</option>
+                <option value="false" ${monUseVpnVal === false ? 'selected' : ''}>Sin VPN (directo)</option>
+              </select>
+            </div>
+            <div class="form-group col-half">
               <label>Revisar cada (seg, mín 30)</label>
               <input type="number" data-mon-field="checkIntervalSec" value="${esc(m.checkIntervalSec || 60)}" min="30" max="600" />
             </div>
-            <div class="form-group col-half" style="${isMonTikTok ? '' : 'display:none;'}">
+          </div>
+          <div class="form-row" style="${isMonTikTok ? '' : 'display:none;'}">
+            <div class="form-group col-half">
               <label>@Usuario Chat Alertas (opcional)</label>
               <input type="text" data-mon-field="alertsTarget" value="${esc(m.alertsTarget || '')}" placeholder="@usuario TikTok (vacío = cuenta)" />
             </div>
@@ -2396,11 +2664,13 @@ async function handleSaveMonitor() {
         name,
         channelUrl,
         accountId,
+        titleTemplate: dom.monTitle.value.trim(),
         tiktokTitle: dom.monTitle.value.trim(),
         topicId: dom.monTopic?.value || '5',
         mode: dom.monMode.value,
         quality: dom.monQuality.value,
         encoder: dom.monEncoder?.value || 'auto',
+        useVpn: parseUseVpnValue(dom.monUseVpn?.value),
         checkIntervalSec: Math.max(30, Number(dom.monIntervalSec.value) || 60),
         alertsEnabled: dom.monAlertsEnabled ? dom.monAlertsEnabled.checked : true,
         alertsTarget: dom.monAlertsTarget?.value.trim() || '',
@@ -2463,11 +2733,13 @@ async function handleSaveMonitorEdit(id, btn) {
         name,
         channelUrl,
         accountId: val('accountId'),
+        titleTemplate: val('tiktokTitle'),
         tiktokTitle: val('tiktokTitle'),
         topicId: val('topicId') || '5',
         mode: val('mode') || 'vertical_blur',
         quality: val('quality') || '720p30',
         encoder: val('encoder') || 'auto',
+        useVpn: parseUseVpnValue(val('useVpn')),
         checkIntervalSec: Math.max(30, Number(val('checkIntervalSec')) || 60),
         alertsEnabled: chk('alertsEnabled'),
         alertsTarget: val('alertsTarget'),
@@ -2991,7 +3263,7 @@ function updateLayoutPreview() {
 
   const ratioCls = isDance
     ? 'ratio-dance'
-    : (mode === 'copy' && !isRustPanel() ? 'ratio-horizontal' : (mode === 'vertical_crop' ? 'ratio-crop' : 'ratio-vertical'));
+    : (mode === 'copy' ? 'ratio-horizontal' : (mode === 'vertical_crop' ? 'ratio-crop' : 'ratio-vertical'));
   dom.layoutPreviewCanvas.className = `layout-preview-canvas ${ratioCls}`;
 
   const dpShortMap = {
@@ -3011,7 +3283,7 @@ function updateLayoutPreview() {
   const labelMap = {
     vertical_blur: 'Vertical 9:16 con fondo blur',
     vertical_crop: 'Vertical 9:16 con recorte centrado',
-    copy: isRustPanel() ? 'Vertical 9:16 sin recorte' : 'Horizontal 16:9 / copia directa',
+    copy: 'Horizontal 16:9 / copia directa',
     dance_party: `Show Interactivo 9:16 (${dpStyle.replace('_', ' ').toUpperCase()})`
   };
   if (dom.layoutPreviewLabel) {
@@ -3059,9 +3331,9 @@ function updateLayoutPreview() {
   }
 
   if (dom.layoutPreviewWarn) {
-    const needsTranscode = !isRustPanel() && mode === 'copy' && (donOn || (alOn && alCfg.burnIn !== false));
+    const needsTranscode = mode === 'copy' && (donOn || (!isRustPanel() && alOn && alCfg.burnIn !== false));
     if (needsTranscode) {
-      dom.layoutPreviewWarn.textContent = 'Copia Directa no incrusta overlays sin recodificar: con Banner o Burn-In GIF activos se recodificará el video.';
+      dom.layoutPreviewWarn.textContent = 'Copia Directa (16:9 passthrough) requiere recodificar en 16:9 VAAPI si el Banner de donación está activo.';
       dom.layoutPreviewWarn.style.display = 'block';
     } else {
       dom.layoutPreviewWarn.style.display = 'none';
@@ -3094,28 +3366,37 @@ function statusBadgeInfo(status) {
 
 function storeStreamSnapshot(stream) {
   if (!stream?.id) return;
-  if (stream.accountId != null) {
-    const account = state.accounts.find((entry) => entry.id === stream.accountId);
-    stream = {
-      ...stream,
-      config: {
-        accountId: stream.accountId,
-        accountName: stream.accountName,
-        accountAuthType: account?.authType,
-        platform: stream.platform,
-        mode: stream.mode,
-        quality: stream.quality,
-        sourceUrl: stream.sourceUrl,
-        tiktokTitle: stream.title,
-        ...stream.config
-      },
-      stats: {
-        ...stream.stats,
-        bitrate: stream.stats?.bitrate ?? stream.stats?.bitrateKbps,
-        uptimeSeconds: stream.stats?.uptimeSeconds ?? stream.stats?.uptimeSec
-      }
-    };
+  const account = state.accounts.find((entry) => entry.id === (stream.accountId ?? stream.config?.accountId));
+  const mergedConfig = {
+    accountId: stream.accountId ?? stream.config?.accountId,
+    accountName: stream.accountName ?? stream.config?.accountName ?? account?.name,
+    accountAuthType: account?.authType ?? stream.config?.accountAuthType,
+    platform: stream.platform ?? stream.config?.platform ?? account?.platform,
+    mode: stream.mode ?? stream.config?.mode,
+    quality: stream.quality ?? stream.config?.quality,
+    sourceUrl: stream.sourceUrl ?? stream.config?.sourceUrl,
+    tiktokTitle: stream.title ?? stream.config?.tiktokTitle,
+    ...(stream.config || {})
+  };
+  if (mergedConfig.donation == null && typeof stream.donationPaused === 'boolean') {
+    mergedConfig.donation = { enabled: !stream.donationPaused, text: '' };
   }
+  const listenPort = stream.listenPort ?? stream.seiPort ?? null;
+  const inferredRoute = stream.effectiveRoute
+    || (mergedConfig.useVpn === true ? 'p9x-vpn' : (mergedConfig.useVpn === false ? 'direct' : (listenPort ? 'p9x-vpn' : resolveRouteFromAccount(null, account).route)));
+  stream = {
+    ...stream,
+    listenPort,
+    requestedRoute: stream.requestedRoute || inferredRoute,
+    effectiveRoute: stream.effectiveRoute || inferredRoute,
+    extraRoutes: Array.isArray(stream.extraRoutes) ? stream.extraRoutes : [],
+    config: mergedConfig,
+    stats: {
+      ...(stream.stats || {}),
+      bitrate: stream.stats?.bitrate ?? stream.stats?.bitrateKbps,
+      uptimeSeconds: stream.stats?.uptimeSeconds ?? stream.stats?.uptimeSec
+    }
+  };
   trackDonationCapability(stream);
   state.streams.set(stream.id, stream);
 }
@@ -3172,6 +3453,20 @@ function buildStreamCardHtml(s) {
     })
     .join('');
 
+  const routePort = s.listenPort ?? s.seiPort ?? null;
+  const routeBadgeHtml = formatRoutePillHtml(s.effectiveRoute, s.requestedRoute, routePort);
+  const extraRoutesHtml = Array.isArray(s.extraRoutes) && s.extraRoutes.length > 0
+    ? s.extraRoutes.map((er) => {
+      const lbl = `${er.accountName || er.accountId || 'Extra'} (${er.platform || 'rtmp'})`;
+      if (er.error) {
+        return `<span class="route-pill route-pill-err" title="${esc(er.error)}">+ ${esc(lbl)}: Error</span>`;
+      }
+      const isVpn = er.effectiveRoute === 'p9x-vpn';
+      const pTxt = isVpn && (er.listenPort || er.proxyPort) ? ` :${esc(er.listenPort || er.proxyPort)}` : '';
+      return `<span class="route-pill ${isVpn ? 'route-pill-vpn' : 'route-pill-direct'}">+ ${esc(lbl)} · ${isVpn ? `p9x-vpn${pTxt}` : 'directo'}</span>`;
+    }).join(' ')
+    : '';
+
   return `
     <div class="stream-card ${active ? 'is-running' : ''}" data-stream-id="${esc(s.id)}">
       <div class="stream-card-head">
@@ -3179,6 +3474,7 @@ function buildStreamCardHtml(s) {
           <span class="slot-id">#${esc(s.id)}</span>
           <strong>${esc(cfg.accountName || cfg.accountId || 'Stream')}</strong>
           <span class="tag">${esc(platName)} • ${esc(cfg.quality || '1080p30')}</span>
+          ${routeBadgeHtml}
         </div>
         <div class="stream-card-controls">
           <span class="badge ${badge.cls}" data-role="badge"><span class="dot"></span>${esc(badge.label)}</span>
@@ -3192,7 +3488,9 @@ function buildStreamCardHtml(s) {
         <span>Modo: <strong>${esc(cfg.mode || '-')}</strong> (${esc(stats.encoder || cfg.encoder || 'auto')})</span>
         ${isDance ? `<span>Show 3D: <strong>${esc(cfg.danceParty?.style || 'arena_royale')}</strong> · Meta: <strong>${esc(cfg.danceParty?.goalCoins || 500)}</strong> · Pista: <strong>${esc(cfg.danceParty?.musicTrack || 'default_club_128bpm.wav')}</strong> (${esc((cfg.danceParty?.lang || 'en').toUpperCase())})</span>` : ''}
         ${cfg.antiRestriction ? '<span>🛡️ <strong>Escudo Anti-Restricción</strong></span>' : ''}
-        ${cfg.platform === 'tiktok' ? `<span>Proxy VPN: <code>:${esc(s.listenPort ?? '--')}</code></span>` : ''}
+        ${routePort ? `<span>Proxy RTMP: <code>:${esc(routePort)}</code></span>` : ''}
+        ${s.tiktokSession?.authMode ? `<span>Auth: <strong>${esc(s.tiktokSession.authMode)}</strong></span>` : ''}
+        ${extraRoutesHtml ? `<span>Simulcast: ${extraRoutesHtml}</span>` : ''}
         ${liveGoalBadge}
         <span>${esc(alertsBadge)}</span>
         ${cfg.sourceUrl ? `<span>Origen: <a href="${esc(cfg.sourceUrl)}" target="_blank" rel="noopener">${esc(cfg.sourceUrl)}</a></span>` : ''}
@@ -3517,10 +3815,13 @@ async function handleLaunchStream() {
 
   dom.launchStreamBtn.disabled = true;
   dom.launchStreamBtn.textContent = 'Iniciando transmisión...';
+  renderStreamLaunchError(null);
 
   try {
+    const useVpnOverride = parseUseVpnValue(dom.streamUseVpn?.value);
     const payload = {
       accountId,
+      ...(useVpnOverride !== null ? { useVpn: useVpnOverride } : {}),
       sourceUrl,
       mode,
       quality: dom.qualitySelect.value,
@@ -3534,7 +3835,7 @@ async function handleLaunchStream() {
       autoReconnect: dom.autoReconnect.checked,
       reconnectDelay: Number(dom.reconnectDelay.value) || 5,
       antiRestriction: dom.antiRestrictionChk ? dom.antiRestrictionChk.checked : true,
-      extraAccountIds: window.Projecto9xPro?.getSelectedSimulcastIds?.() || [],
+      extraAccountIds: (window.Projecto9xPro?.getSelectedSimulcastIds?.() || []).filter((id) => id && id !== accountId),
       ...(isDance ? {
         danceParty: {
           style: dom.dpStyleSelect?.value || 'faction_war',
@@ -3595,8 +3896,11 @@ async function handleLaunchStream() {
       renderStreams();
     }
     if (!isDance) dom.sourceUrl.value = '';
-    notify(`Slot #${data.stream?.id || ''} iniciado.`);
+    renderStreamLaunchError(null);
+    const routeTxt = data.stream?.effectiveRoute ? ` [${data.stream.effectiveRoute}]` : '';
+    notify(`Slot #${data.stream?.id || ''} iniciado${routeTxt}.`);
   } catch (err) {
+    renderStreamLaunchError(err);
     notify(err.message, true);
   } finally {
     dom.launchStreamBtn.disabled = false;
@@ -3615,10 +3919,13 @@ async function handleRelaunchStream(id, btn) {
 
   btn.disabled = true;
   btn.textContent = 'Relanzando...';
+  renderStreamLaunchError(null);
 
   try {
+    const useVpnVal = parseUseVpnValue(cfg.useVpn ?? cfg.use_vpn);
     const payload = {
       accountId: cfg.accountId,
+      ...(useVpnVal !== null ? { useVpn: useVpnVal } : {}),
       extraAccountIds: Array.isArray(cfg.extraAccountIds) ? cfg.extraAccountIds : [],
       sourceUrl: isDance ? '' : cfg.sourceUrl,
       mode: cfg.mode || 'vertical_blur',
@@ -3650,6 +3957,7 @@ async function handleRelaunchStream(id, btn) {
     }
     notify(`Relanzado en nuevo slot #${data.stream?.id || ''}.`);
   } catch (err) {
+    renderStreamLaunchError(err);
     notify(err.message, true);
     btn.disabled = false;
     btn.innerHTML = `${uiIcon('refresh')} Relanzar`;
@@ -3727,6 +4035,13 @@ function handleCloneStreamToForm(id) {
   if (cfg.mode && dom.modeSelect) dom.modeSelect.value = cfg.mode;
   if (cfg.quality && dom.qualitySelect) dom.qualitySelect.value = cfg.quality;
   if (cfg.encoder && dom.encoderSelect) dom.encoderSelect.value = cfg.encoder;
+  if (dom.streamUseVpn) {
+    dom.streamUseVpn.value = formatUseVpnValue(cfg.useVpn ?? cfg.use_vpn);
+    updateStreamRouteHint();
+  }
+  if (Array.isArray(cfg.extraAccountIds)) {
+    window.Projecto9xPro?.setSelectedSimulcastIds?.(cfg.extraAccountIds);
+  }
   if (dom.streamAlertsEnabled) dom.streamAlertsEnabled.checked = cfg.alerts?.enabled !== false;
   if (dom.streamAlertsTarget) dom.streamAlertsTarget.value = cfg.alertsTarget || '';
   if (dom.autoReconnect) dom.autoReconnect.checked = cfg.autoReconnect !== false;
@@ -3831,9 +4146,14 @@ async function handleUpdateDonationText(id, btn) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text })
     });
-    const st = state.streams.get(id);
-    if (st && st.config?.donation) {
-      st.config.donation = { ...st.config.donation, ...data.donation };
+    if (data.stream) {
+      storeStreamSnapshot(data.stream);
+    } else {
+      const st = state.streams.get(id);
+      if (st) {
+        st.config = st.config || {};
+        st.config.donation = { ...(st.config.donation || {}), ...(data.donation || { text }) };
+      }
     }
     renderStreams();
     notify('Texto de donación actualizado en vivo.');
@@ -3846,7 +4166,7 @@ async function handleUpdateDonationText(id, btn) {
 
 async function handleToggleDonationBanner(id, btn) {
   const st = state.streams.get(id);
-  const currentEnabled = Boolean(st?.config?.donation?.enabled);
+  const currentEnabled = Boolean(st?.config?.donation?.enabled ?? !st?.donationPaused);
   const nextEnabled = !currentEnabled;
 
   btn.disabled = true;
@@ -3854,11 +4174,14 @@ async function handleToggleDonationBanner(id, btn) {
     const data = await apiJson(`/api/streams/${encodeURIComponent(id)}/donation`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ enabled: nextEnabled })
+      body: JSON.stringify({ enabled: nextEnabled, paused: !nextEnabled })
     });
-    if (st) {
+    if (data.stream) {
+      storeStreamSnapshot(data.stream);
+    } else if (st) {
+      st.donationPaused = !nextEnabled;
       st.config = st.config || {};
-      st.config.donation = { ...(st.config.donation || {}), ...data.donation };
+      st.config.donation = { ...(st.config.donation || {}), ...(data.donation || { enabled: nextEnabled }) };
     }
     renderStreams();
     notify(nextEnabled ? 'Banner de donaciones reanudado en vivo.' : 'Banner de donaciones pausado en vivo.');
@@ -4736,6 +5059,27 @@ function bindEvents() {
   }
 
   dom.accountSelect.addEventListener('change', syncSelectedAccountUI);
+  if (dom.streamUseVpn) {
+    dom.streamUseVpn.addEventListener('change', () => {
+      updateStreamRouteHint();
+      renderStreamLaunchError(null);
+    });
+  }
+  if (dom.streamLaunchErrorBanner) {
+    dom.streamLaunchErrorBanner.addEventListener('click', (e) => {
+      const btn = e.target.closest('button[data-err-act]');
+      if (!btn) return;
+      const act = btn.dataset.errAct;
+      if (act === 'open-vpn') {
+        switchTab('vpn');
+      } else if (act === 'force-direct' && dom.streamUseVpn) {
+        dom.streamUseVpn.value = 'false';
+        updateStreamRouteHint();
+        renderStreamLaunchError(null);
+        notify('Enrutamiento cambiado a Sin VPN (directo). Puedes pulsar Iniciar Transmisión.');
+      }
+    });
+  }
   dom.modeSelect.addEventListener('change', updateLayoutPreview);
   if (dom.sourceKindSwitch) {
     dom.sourceKindSwitch.addEventListener('click', (e) => {
@@ -4934,7 +5278,11 @@ function bindEvents() {
     const id = btn.dataset.id;
     if (!id) return;
 
-    if (btn.classList.contains('btn-verify-acc')) handleVerifyAccount(id, btn);
+    if (btn.classList.contains('btn-acc-yt-oauth')) {
+      startProjectedYouTubeOAuth(btn.dataset.channel, btn);
+    } else if (btn.classList.contains('btn-acc-open-ks')) {
+      openKidsShortsChannels(btn.dataset.channel);
+    } else if (btn.classList.contains('btn-verify-acc')) handleVerifyAccount(id, btn);
     else if (btn.classList.contains('btn-sl-oauth-edit')) {
       const card = btn.closest('.account-card');
       startStreamlabsOAuthFlow(
@@ -4964,6 +5312,13 @@ function bindEvents() {
       handleSaveAccountEdit(id, btn);
     } else if (btn.classList.contains('btn-delete-acc')) {
       handleDeleteAccount(id);
+    }
+  });
+
+  window.addEventListener('message', (ev) => {
+    if (!ev.data || ev.data.type !== 'p9x_youtube_oauth_done') return;
+    if (ev.data.ok) {
+      refreshAccountsFromServer();
     }
   });
 
@@ -5376,6 +5731,12 @@ function connectSSE() {
     } catch {}
   });
 
+  es.addEventListener('remotion_studio_state', (ev) => {
+    try {
+      window.Projecto9xKidsShorts?.applyRemotionState?.(JSON.parse(ev.data));
+    } catch {}
+  });
+
   es.addEventListener('facebook_state', (ev) => {
     try {
       window.Projecto9xFacebook?.applySnapshot(JSON.parse(ev.data));
@@ -5653,7 +6014,7 @@ function renderRadarList() {
     const channelLiveUrl = esc(item.channel_live_url || item.channelUrl || `https://www.youtube.com/${formatYouTubeHandle(rawHandle)}/live`);
     const watchUrl = esc(item.is_live && item.live_url ? item.live_url : channelLiveUrl);
     const title = esc(item.title || item.channel_name || 'Canal de YouTube');
-    const note = String(item.note || '').trim();
+    const note = String(item.note ?? item.notes ?? '').trim();
     const isEditing = state.editingRadarHandle === rawHandle;
     const isLive = Boolean(item.is_live);
     const badge = isLive
@@ -6006,13 +6367,6 @@ async function loadBootstrap() {
   document.documentElement.dataset.shortsPublishing = data.kidsShorts?.publishingAvailable ? 'ready' : 'offline';
   document.documentElement.dataset.reelsPublishing = data.facebook?.publishingAvailable ? 'ready' : 'offline';
 
-  if (isRustPanel()) {
-    for (const select of [dom.modeSelect, dom.monMode, document.getElementById('schedMode')]) {
-      const copy = select?.querySelector('option[value="copy"]');
-      if (copy) copy.textContent = 'Vertical 9:16 sin recorte';
-    }
-  }
-
 
   state.presets = data.presets || {};
   state.qualityProfiles = data.qualityProfiles || {};
@@ -6046,6 +6400,9 @@ async function loadBootstrap() {
   if (last.mode) dom.modeSelect.value = last.mode;
   if (last.quality) dom.qualitySelect.value = last.quality;
   if (last.encoder && dom.encoderSelect) dom.encoderSelect.value = last.encoder;
+  if (dom.streamUseVpn && (last.useVpn !== undefined || last.use_vpn !== undefined)) {
+    dom.streamUseVpn.value = formatUseVpnValue(last.useVpn ?? last.use_vpn);
+  }
   if (last.alerts && typeof last.alerts.enabled === 'boolean' && dom.streamAlertsEnabled) {
     dom.streamAlertsEnabled.checked = last.alerts.enabled;
   }
@@ -6157,7 +6514,7 @@ async function loadBootstrap() {
     window.Projecto9xPro.init({
       apiJson,
       notify,
-      getAccounts: () => state.accounts,
+      getAccounts: () => getStreamableAccounts(),
       switchTab,
       onAccountsRefreshed: (accs) => {
         if (Array.isArray(accs)) {
@@ -6173,7 +6530,7 @@ async function loadBootstrap() {
     window.Projecto9xRoblox.init({
       apiJson,
       notify,
-      getAccounts: () => state.accounts,
+      getAccounts: () => getStreamableAccounts(),
       getStreams: () => Array.from(state.streams.values()),
       getDanceMusic: () => state.danceMusic,
       setDanceMusic: (tracks) => {
@@ -6190,7 +6547,7 @@ async function loadBootstrap() {
     if (data.streams) window.Projecto9xRoblox.applyStreams(Array.from(state.streams.values()));
   }
   if (window.Projecto9xKidsShorts) {
-    window.Projecto9xKidsShorts.init({ apiJson, notify });
+    window.Projecto9xKidsShorts.init({ apiJson, notify, refreshAccounts: refreshAccountsFromServer });
     if (data.kidsShorts) window.Projecto9xKidsShorts.applySnapshot(data.kidsShorts);
   }
   if (window.Projecto9xFacebook) {

@@ -1187,6 +1187,26 @@ html, body {
   #ksRemQaGrid {
     grid-template-columns: minmax(0, 1fr) !important;
   }
+  .studio-main .ks-videos-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .studio-main .ks-filter-bar,
+  .studio-main .ks-analytics-row,
+  .studio-main .account-card .acc-head-row,
+  .studio-main .account-card .acc-actions {
+    flex-wrap: wrap;
+    max-inline-size: 100%;
+    min-inline-size: 0;
+  }
+  .studio-main .ks-oauth-card input,
+  .studio-main .ks-oauth-card textarea,
+  .studio-main .ks-oauth-card select,
+  .studio-main .ks-video-card input,
+  .studio-main .ks-video-card select,
+  .studio-main .ks-video-card textarea {
+    min-inline-size: 0;
+    max-inline-size: 100%;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {

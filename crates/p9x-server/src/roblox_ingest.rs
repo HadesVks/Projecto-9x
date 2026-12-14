@@ -1,14 +1,28 @@
-use crate::state::{create_tiktok_live_target, end_tiktok_live_target};
-use p9x_core::{Account, EventBus, P9xError, P9xResult, VpnManager};
+use crate::state::{end_tiktok_live_target, resolve_account_rtmp_target};
+use p9x_core::{Account, AccountStore, EventBus, P9xError, P9xResult, VpnManager};
+use p9x_stream::engine::{
+    append_rtmp_output_args, detect_vaapi_supported, is_vaapi_init_error, resolve_use_vaapi,
+};
 use p9x_tiktok::TikTokManager;
-use std::path::PathBuf;
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::{broadcast, oneshot};
 use tokio::time::Instant;
+
+const DEFAULT_INGEST_READ_TIMEOUT: Duration = Duration::from_secs(12);
+
+#[derive(Debug, Clone)]
+enum IngestPacket {
+    Data(Vec<u8>),
+    Reset { generation: u64 },
+}
 
 #[derive(Debug, Clone, Default)]
 struct IngestSnapshot {
@@ -16,38 +30,241 @@ struct IngestSnapshot {
     kbps: u32,
     remote_ip: String,
     port: u16,
+    conn_generation: u64,
     live: bool,
     account_name: String,
     last_error: String,
+    requested_route: String,
+    effective_route: String,
+    proxy_port: Option<u16>,
+    encoder: String,
+    extra_routes: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone)]
+struct RemoteSessionCleanup {
+    session_id: String,
+    cookies_abs: Option<PathBuf>,
+    token_file_abs: Option<PathBuf>,
+    should_end_remote: bool,
+    used_vpn: bool,
 }
 
 struct ActiveLiveHandle {
     stop_tx: Option<oneshot::Sender<()>>,
-    session_id: String,
-    cookies_path: Option<String>,
-    is_tiktok_cookies: bool,
+    remote_ended: Arc<AtomicBool>,
+    primary: RemoteSessionCleanup,
+    extras: Vec<RemoteSessionCleanup>,
 }
 
 pub struct RobloxGoLiveRequest {
     pub account: Account,
-    pub cookies_abs: PathBuf,
+    pub extra_accounts: Vec<Account>,
     pub title: String,
     pub layout: String,
     pub quality: String,
+    pub audio_mode: String,
+    pub encoder: String,
     pub mix_music: bool,
     pub music_path: Option<PathBuf>,
     pub music_volume_pct: u32,
+    pub use_vpn: Option<bool>,
+}
+
+/// Builds FFmpeg CLI arguments for Roblox MPEG-TS ingest -> RTMP/RTMPS (single or `tee` multistream),
+/// supporting Intel VAAPI (`h264_vaapi`), `libx264` fallback, and `audioMode == "roblox_game"` (`0:a:0`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_roblox_ffmpeg_args(
+    rtmp_targets: &[String],
+    layout: &str,
+    quality: &str,
+    audio_mode: &str,
+    mix_music: bool,
+    music_path: Option<&Path>,
+    music_volume_pct: u32,
+    use_vaapi: bool,
+) -> Vec<String> {
+    let is_horizontal = layout == "horizontal";
+    let (w, h, bitrate, bufsize) = match (is_horizontal, quality) {
+        (true, "1080p30") => (1920, 1080, "4500k", "9000k"),
+        (true, "480p30") => (854, 480, "1500k", "3000k"),
+        (true, _) => (1280, 720, "2800k", "5600k"),
+        (false, "1080p30") => (1080, 1920, "4200k", "8400k"),
+        (false, "480p30") => (480, 854, "1400k", "2800k"),
+        (false, _) => (720, 1280, "2600k", "5200k"),
+    };
+
+    let base_vf = match layout {
+        "vertical_crop" => format!(
+            "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
+        ),
+        "vertical_blur" => format!(
+            "split[bg][fg];[bg]scale=180:320:force_original_aspect_ratio=increase,crop=180:320,boxblur=6:2,scale={w}:{h}[bgs];[fg]scale={w}:-2:force_original_aspect_ratio=decrease[fgs];[bgs][fgs]overlay=(W-w)/2:(H-h)/2"
+        ),
+        "horizontal" => format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+        ),
+        _ => format!(
+            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x0b0d17"
+        ),
+    };
+
+    let mut ff_args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "warning".into(),
+    ];
+
+    if use_vaapi {
+        ff_args.extend(["-vaapi_device".into(), "/dev/dri/renderD128".into()]);
+    }
+
+    ff_args.extend([
+        "-fflags".into(),
+        "+genpts+discardcorrupt".into(),
+        "-f".into(),
+        "mpegts".into(),
+        "-i".into(),
+        "pipe:0".into(),
+    ]);
+
+    let clean_audio_mode = audio_mode.trim().to_ascii_lowercase();
+    let has_music = (clean_audio_mode == "web_dj"
+        || (clean_audio_mode.is_empty() && mix_music))
+        && music_path.is_some_and(|p| p.exists());
+
+    if clean_audio_mode == "roblox_game" {
+        // Preserve original game audio from MPEG-TS input without overlaying web DJ or anullsrc.
+        ff_args.extend(["-map".into(), "0:v:0".into(), "-map".into(), "0:a:0?".into()]);
+    } else if has_music {
+        let mpath = music_path.unwrap().to_string_lossy().to_string();
+        let vol = (music_volume_pct.min(100) as f64) / 100.0;
+        ff_args.extend([
+            "-stream_loop".into(),
+            "-1".into(),
+            "-re".into(),
+            "-i".into(),
+            mpath,
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            "1:a:0".into(),
+            "-filter:a".into(),
+            format!("volume={vol:.2}"),
+        ]);
+    } else {
+        ff_args.extend([
+            "-f".into(),
+            "lavfi".into(),
+            "-i".into(),
+            "anullsrc=r=44100:cl=stereo".into(),
+            "-map".into(),
+            "0:v:0".into(),
+            "-map".into(),
+            "1:a:0".into(),
+        ]);
+    }
+
+    if use_vaapi {
+        ff_args.extend([
+            "-vf".into(),
+            format!("{base_vf},format=nv12,hwupload"),
+            "-c:v".into(),
+            "h264_vaapi".into(),
+            "-b:v".into(),
+            bitrate.into(),
+            "-maxrate".into(),
+            bitrate.into(),
+            "-bufsize".into(),
+            bufsize.into(),
+            "-r".into(),
+            "30".into(),
+            "-g".into(),
+            "60".into(),
+        ]);
+    } else {
+        ff_args.extend([
+            "-vf".into(),
+            base_vf,
+            "-c:v".into(),
+            "libx264".into(),
+            "-preset".into(),
+            "veryfast".into(),
+            "-tune".into(),
+            "zerolatency".into(),
+            "-pix_fmt".into(),
+            "yuv420p".into(),
+            "-b:v".into(),
+            bitrate.into(),
+            "-maxrate".into(),
+            bitrate.into(),
+            "-bufsize".into(),
+            bufsize.into(),
+            "-r".into(),
+            "30".into(),
+            "-g".into(),
+            "60".into(),
+        ]);
+    }
+
+    ff_args.extend([
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        "128k".into(),
+        "-ar".into(),
+        "44100".into(),
+    ]);
+    append_rtmp_output_args(&mut ff_args, rtmp_targets, true);
+    ff_args
+}
+
+async fn cleanup_remote_sessions(
+    tiktok: &TikTokManager,
+    vpn: &VpnManager,
+    primary: &RemoteSessionCleanup,
+    extras: &[RemoteSessionCleanup],
+) {
+    if primary.should_end_remote {
+        end_tiktok_live_target(
+            tiktok,
+            vpn,
+            primary.used_vpn,
+            &primary.session_id,
+            primary.cookies_abs.as_deref(),
+            primary.token_file_abs.as_deref(),
+        )
+        .await;
+    }
+    for ex in extras {
+        if ex.should_end_remote {
+            end_tiktok_live_target(
+                tiktok,
+                vpn,
+                ex.used_vpn,
+                &ex.session_id,
+                ex.cookies_abs.as_deref(),
+                ex.token_file_abs.as_deref(),
+            )
+            .await;
+        }
+    }
 }
 
 pub struct RobloxIngestHub {
     bus: EventBus,
     state: Mutex<IngestSnapshot>,
-    tx: broadcast::Sender<Vec<u8>>,
+    tx: broadcast::Sender<IngestPacket>,
     active_live: tokio::sync::Mutex<Option<ActiveLiveHandle>>,
+    read_timeout: Duration,
 }
 
 impl RobloxIngestHub {
     pub fn new(bus: EventBus, port: u16) -> Arc<Self> {
+        Self::with_read_timeout(bus, port, DEFAULT_INGEST_READ_TIMEOUT)
+    }
+
+    pub fn with_read_timeout(bus: EventBus, port: u16, read_timeout: Duration) -> Arc<Self> {
         let (tx, _) = broadcast::channel(128);
         Arc::new(Self {
             bus,
@@ -56,12 +273,19 @@ impl RobloxIngestHub {
                 kbps: 0,
                 remote_ip: String::new(),
                 port,
+                conn_generation: 0,
                 live: false,
                 account_name: String::new(),
                 last_error: String::new(),
+                requested_route: String::new(),
+                effective_route: String::new(),
+                proxy_port: None,
+                encoder: String::new(),
+                extra_routes: Vec::new(),
             }),
             tx,
             active_live: tokio::sync::Mutex::new(None),
+            read_timeout,
         })
     }
 
@@ -76,6 +300,11 @@ impl RobloxIngestHub {
             "live": s.live,
             "accountName": s.account_name,
             "lastError": s.last_error,
+            "requestedRoute": s.requested_route,
+            "effectiveRoute": s.effective_route,
+            "proxyPort": s.proxy_port,
+            "encoder": s.encoder,
+            "extraRoutes": s.extra_routes,
         })
     }
 
@@ -98,67 +327,120 @@ impl RobloxIngestHub {
                     return;
                 }
             };
+            hub.run_accept_loop(listener).await;
+        });
+    }
 
-            loop {
-                let Ok((mut socket, peer)) = listener.accept().await else {
-                    continue;
-                };
-                let remote_ip = peer.ip().to_string();
-                {
-                    let mut s = hub.state.lock().unwrap_or_else(|e| e.into_inner());
-                    s.connected = true;
-                    s.kbps = 0;
-                    s.remote_ip = remote_ip.clone();
-                }
-                hub.emit_status();
-                tracing::info!("Roblox PC capture connected from {remote_ip}");
+    pub async fn run_accept_loop(self: Arc<Self>, listener: TcpListener) {
+        let mut active_cancel: Option<oneshot::Sender<()>> = None;
+        let mut generation: u64 = 0;
 
+        loop {
+            let Ok((mut socket, peer)) = listener.accept().await else {
+                continue;
+            };
+            let _ = socket.set_nodelay(true);
+            generation = generation.wrapping_add(1);
+            let my_gen = generation;
+
+            // Immediately supersede any previous/stale PC connection so reconnections never block.
+            if let Some(prev_cancel) = active_cancel.take() {
+                let _ = prev_cancel.send(());
+            }
+            let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+            active_cancel = Some(cancel_tx);
+
+            let remote_ip = peer.ip().to_string();
+            {
+                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.connected = true;
+                s.kbps = 0;
+                s.remote_ip = remote_ip.clone();
+                s.conn_generation = my_gen;
+            }
+            // Notify any running FFmpeg pipeline to cleanly resync MPEG-TS/H.264 headers on new TCP session.
+            let _ = self.tx.send(IngestPacket::Reset { generation: my_gen });
+            self.emit_status();
+            tracing::info!("Roblox PC capture connected from {remote_ip} (gen={my_gen})");
+
+            let hub = Arc::clone(&self);
+            let read_timeout = self.read_timeout;
+            tokio::spawn(async move {
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut window_bytes: u64 = 0;
                 let mut last_tick = Instant::now();
 
                 loop {
-                    match socket.read(&mut buf).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let _ = hub.tx.send(buf[..n].to_vec());
-                            window_bytes += n as u64;
-                            let elapsed = last_tick.elapsed().as_secs_f64();
-                            if elapsed >= 1.0 {
-                                let kbps =
-                                    ((window_bytes as f64 * 8.0) / (elapsed * 1000.0)).round()
-                                        as u32;
-                                window_bytes = 0;
-                                last_tick = Instant::now();
-                                {
-                                    let mut s =
-                                        hub.state.lock().unwrap_or_else(|e| e.into_inner());
-                                    s.kbps = kbps;
+                    tokio::select! {
+                        _ = &mut cancel_rx => {
+                            tracing::info!("Roblox PC capture superseded ({remote_ip}, gen={my_gen})");
+                            break;
+                        }
+                        read_res = tokio::time::timeout(read_timeout, socket.read(&mut buf)) => {
+                            match read_res {
+                                Ok(Ok(0)) => break,
+                                Ok(Ok(n)) => {
+                                    let _ = hub.tx.send(IngestPacket::Data(buf[..n].to_vec()));
+                                    window_bytes += n as u64;
+                                    let elapsed = last_tick.elapsed().as_secs_f64();
+                                    if elapsed >= 1.0 {
+                                        let kbps = ((window_bytes as f64 * 8.0) / (elapsed * 1000.0))
+                                            .round() as u32;
+                                        window_bytes = 0;
+                                        last_tick = Instant::now();
+                                        let updated = {
+                                            let mut s = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+                                            if s.conn_generation == my_gen {
+                                                s.kbps = kbps;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        if updated {
+                                            hub.emit_status();
+                                        }
+                                    }
                                 }
-                                hub.emit_status();
+                                Ok(Err(_)) => break,
+                                Err(_) => {
+                                    tracing::warn!(
+                                        "Roblox PC capture read timeout ({}s) from {remote_ip} (gen={my_gen})",
+                                        read_timeout.as_secs()
+                                    );
+                                    break;
+                                }
                             }
                         }
-                        Err(_) => break,
                     }
                 }
 
-                {
+                let was_current = {
                     let mut s = hub.state.lock().unwrap_or_else(|e| e.into_inner());
-                    s.connected = false;
-                    s.kbps = 0;
-                    s.remote_ip.clear();
+                    if s.conn_generation == my_gen {
+                        s.connected = false;
+                        s.kbps = 0;
+                        s.remote_ip.clear();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if was_current {
+                    let _ = hub.tx.send(IngestPacket::Reset { generation: my_gen });
+                    hub.emit_status();
+                    tracing::info!("Roblox PC capture disconnected ({remote_ip}, gen={my_gen})");
                 }
-                hub.emit_status();
-                tracing::info!("Roblox PC capture disconnected ({remote_ip})");
-            }
-        });
+            });
+        }
     }
 
     pub async fn start_live(
         self: &Arc<Self>,
+        store: Arc<AccountStore>,
         tiktok: Arc<TikTokManager>,
         vpn: Arc<VpnManager>,
-        use_vpn: bool,
+        global_use_vpn: bool,
         req: RobloxGoLiveRequest,
     ) -> P9xResult<serde_json::Value> {
         let is_connected = self.state.lock().unwrap_or_else(|e| e.into_inner()).connected;
@@ -169,192 +451,140 @@ impl RobloxIngestHub {
             ));
         }
 
-        // Detener cualquier directo previo de Roblox
-        self.stop_live(Arc::clone(&tiktok), Arc::clone(&vpn), use_vpn).await;
+        // Detener cualquier directo previo de Roblox respetando su propia ruta
+        self.stop_live(Arc::clone(&tiktok), Arc::clone(&vpn), global_use_vpn)
+            .await;
 
         let is_horizontal = req.layout == "horizontal";
-        let (w, h, bitrate, bufsize) = match (is_horizontal, req.quality.as_str()) {
-            (true, "1080p30") => (1920, 1080, "4500k", "9000k"),
-            (true, "480p30") => (854, 480, "1500k", "3000k"),
-            (true, _) => (1280, 720, "2800k", "5600k"),
-            (false, "1080p30") => (1080, 1920, "4200k", "8400k"),
-            (false, "480p30") => (480, 854, "1400k", "2800k"),
-            (false, _) => (720, 1280, "2600k", "5200k"),
+        let (w, h) = match (is_horizontal, req.quality.as_str()) {
+            (true, "1080p30") => (1920, 1080),
+            (true, "480p30") => (854, 480),
+            (true, _) => (1280, 720),
+            (false, "1080p30") => (1080, 1920),
+            (false, "480p30") => (480, 854),
+            (false, _) => (720, 1280),
         };
 
         let session_id = p9x_core::short_id("rbx");
-        let is_tiktok_cookies =
-            req.account.platform == "tiktok" && req.account.auth_type == "cookies";
-        let cookies_str = req.cookies_abs.to_string_lossy().to_string();
+        let clean_title = if req.title.trim().is_empty() {
+            "Roblox Dance Live"
+        } else {
+            req.title.trim()
+        };
+        let res_str = format!("{w}x{h}");
+        let resolved = resolve_account_rtmp_target(
+            &store,
+            &tiktok,
+            &vpn,
+            global_use_vpn,
+            &session_id,
+            &req.account,
+            req.use_vpn,
+            clean_title,
+            "5",
+            &res_str,
+        )
+        .await?;
 
-        let rtmp_target = if is_tiktok_cookies {
-            let clean_title = if req.title.trim().is_empty() {
-                "Roblox Dance Live"
-            } else {
-                req.title.trim()
-            };
-            let (url, _port) = create_tiktok_live_target(
+        let primary_cleanup = RemoteSessionCleanup {
+            session_id: session_id.clone(),
+            cookies_abs: (req.account.platform == "tiktok" && req.account.auth_type == "cookies")
+                .then(|| store.account_cookies_abs_path(&req.account)),
+            token_file_abs: (req.account.platform == "tiktok"
+                && req.account.auth_type == "streamlabs")
+                .then(|| store.account_streamlabs_abs_path(&req.account))
+                .filter(|p| p.is_file()),
+            should_end_remote: resolved.used_vpn
+                || (req.account.platform == "tiktok"
+                    && matches!(req.account.auth_type.as_str(), "cookies" | "streamlabs")),
+            used_vpn: resolved.used_vpn,
+        };
+
+        // Resolve extra simulcast destinations (tee muxer) honoring each account's own route.
+        let mut rtmp_targets = vec![resolved.rtmp_target.clone()];
+        let mut extra_cleanups: Vec<RemoteSessionCleanup> = Vec::new();
+        let mut extra_routes_json: Vec<serde_json::Value> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        seen_ids.insert(req.account.id.clone());
+
+        for (idx, extra_acc) in req.extra_accounts.iter().enumerate() {
+            if !seen_ids.insert(extra_acc.id.clone()) {
+                continue;
+            }
+            let sub_sid = format!("{session_id}_x{}", idx + 1);
+            match resolve_account_rtmp_target(
+                &store,
                 &tiktok,
                 &vpn,
-                use_vpn,
-                &session_id,
-                &req.cookies_abs,
+                global_use_vpn,
+                &sub_sid,
+                extra_acc,
+                None,
                 clean_title,
                 "5",
-                "",
-                &format!("{w}x{h}"),
+                &res_str,
             )
-            .await?;
-            url
-        } else {
-            let server = req.account.rtmp_server.trim().trim_end_matches('/');
-            let key = req.account.stream_key.trim();
-            if server.is_empty() || key.is_empty() {
-                return Err(P9xError::BadRequest(
-                    "Cuenta sin servidor RTMP o Stream Key configurados.".into(),
-                ));
+            .await
+            {
+                Ok(ex_res) => {
+                    rtmp_targets.push(ex_res.rtmp_target);
+                    extra_routes_json.push(serde_json::json!({
+                        "accountId": extra_acc.id,
+                        "accountName": extra_acc.name,
+                        "platform": extra_acc.platform,
+                        "requestedRoute": ex_res.requested_route,
+                        "effectiveRoute": ex_res.effective_route,
+                        "proxyPort": ex_res.sei_port,
+                    }));
+                    extra_cleanups.push(RemoteSessionCleanup {
+                        session_id: sub_sid,
+                        cookies_abs: (extra_acc.platform == "tiktok"
+                            && extra_acc.auth_type == "cookies")
+                            .then(|| store.account_cookies_abs_path(extra_acc)),
+                        token_file_abs: (extra_acc.platform == "tiktok"
+                            && extra_acc.auth_type == "streamlabs")
+                            .then(|| store.account_streamlabs_abs_path(extra_acc))
+                            .filter(|p| p.is_file()),
+                        should_end_remote: ex_res.used_vpn
+                            || (extra_acc.platform == "tiktok"
+                                && matches!(extra_acc.auth_type.as_str(), "cookies" | "streamlabs")),
+                        used_vpn: ex_res.used_vpn,
+                    });
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        "Roblox simulcast '{}' falló al resolver destino (sin fallback): {err}",
+                        extra_acc.name
+                    );
+                    extra_routes_json.push(serde_json::json!({
+                        "accountId": extra_acc.id,
+                        "accountName": extra_acc.name,
+                        "platform": extra_acc.platform,
+                        "error": err.to_string(),
+                    }));
+                }
             }
-            format!("{server}/{key}")
-        };
-
-        let vf = match req.layout.as_str() {
-            "vertical_crop" => format!(
-                "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
-            ),
-            "vertical_blur" => format!(
-                "split[bg][fg];[bg]scale=180:320:force_original_aspect_ratio=increase,crop=180:320,boxblur=6:2,scale={w}:{h}[bgs];[fg]scale={w}:-2:force_original_aspect_ratio=decrease[fgs];[bgs][fgs]overlay=(W-w)/2:(H-h)/2"
-            ),
-            "horizontal" => format!(
-                "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
-            ),
-            _ => format!(
-                "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x0b0d17"
-            ),
-        };
-
-        let mut ff_args: Vec<String> = vec![
-            "-hide_banner".into(),
-            "-loglevel".into(),
-            "warning".into(),
-            "-fflags".into(),
-            "+genpts+discardcorrupt".into(),
-            "-f".into(),
-            "mpegts".into(),
-            "-i".into(),
-            "pipe:0".into(),
-        ];
-
-        let has_music = req.mix_music
-            && req
-                .music_path
-                .as_ref()
-                .map(|p| p.exists())
-                .unwrap_or(false);
-        if has_music {
-            let mpath = req.music_path.as_ref().unwrap().to_string_lossy().to_string();
-            let vol = (req.music_volume_pct.min(100) as f64) / 100.0;
-            ff_args.extend([
-                "-stream_loop".into(),
-                "-1".into(),
-                "-re".into(),
-                "-i".into(),
-                mpath,
-                "-map".into(),
-                "0:v:0".into(),
-                "-map".into(),
-                "1:a:0".into(),
-                "-filter:a".into(),
-                format!("volume={vol:.2}"),
-            ]);
-        } else {
-            ff_args.extend([
-                "-f".into(),
-                "lavfi".into(),
-                "-i".into(),
-                "anullsrc=r=44100:cl=stereo".into(),
-                "-map".into(),
-                "0:v:0".into(),
-                "-map".into(),
-                "1:a:0".into(),
-            ]);
         }
 
-        ff_args.extend([
-            "-vf".into(),
-            vf,
-            "-c:v".into(),
-            "libx264".into(),
-            "-preset".into(),
-            "veryfast".into(),
-            "-tune".into(),
-            "zerolatency".into(),
-            "-pix_fmt".into(),
-            "yuv420p".into(),
-            "-b:v".into(),
-            bitrate.into(),
-            "-maxrate".into(),
-            bitrate.into(),
-            "-bufsize".into(),
-            bufsize.into(),
-            "-r".into(),
-            "30".into(),
-            "-g".into(),
-            "60".into(),
-            "-c:a".into(),
-            "aac".into(),
-            "-b:a".into(),
-            "128k".into(),
-            "-ar".into(),
-            "44100".into(),
-            "-f".into(),
-            "flv".into(),
-            rtmp_target,
-        ]);
-
-        let mut child = match Command::new("ffmpeg")
-            .args(&ff_args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) => {
-                if is_tiktok_cookies {
-                    end_tiktok_live_target(&tiktok, &vpn, use_vpn, &session_id, Some(&req.cookies_abs)).await;
-                }
-                return Err(P9xError::Internal(format!("No se pudo iniciar FFmpeg: {e}")));
-            }
-        };
-
-        if let Some(stderr) = child.stderr.take() {
-            let hub_err = Arc::clone(self);
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stderr).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        tracing::warn!("Roblox FFmpeg: {trimmed}");
-                        let mut s = hub_err.state.lock().unwrap_or_else(|e| e.into_inner());
-                        s.last_error = trimmed.chars().take(240).collect();
-                    }
-                }
-            });
-        }
-
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| P9xError::Internal("FFmpeg sin stdin".into()))?;
-        let mut rx = self.tx.subscribe();
+        let initial_vaapi = resolve_use_vaapi(&req.encoder, detect_vaapi_supported());
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
+        let remote_ended = Arc::new(AtomicBool::new(false));
+        let mut rx = self.tx.subscribe();
 
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.live = true;
             s.account_name = req.account.name.clone();
             s.last_error.clear();
+            s.requested_route = resolved.requested_route;
+            s.effective_route = resolved.effective_route;
+            s.proxy_port = resolved.sei_port;
+            s.encoder = if initial_vaapi {
+                "h264_vaapi".into()
+            } else {
+                "libx264".into()
+            };
+            s.extra_routes = extra_routes_json;
         }
         self.emit_status();
 
@@ -362,13 +592,9 @@ impl RobloxIngestHub {
             let mut active = self.active_live.lock().await;
             *active = Some(ActiveLiveHandle {
                 stop_tx: Some(stop_tx),
-                session_id: session_id.clone(),
-                cookies_path: if is_tiktok_cookies {
-                    Some(cookies_str.clone())
-                } else {
-                    None
-                },
-                is_tiktok_cookies,
+                remote_ended: Arc::clone(&remote_ended),
+                primary: primary_cleanup.clone(),
+                extras: extra_cleanups.clone(),
             });
         }
 
@@ -376,51 +602,212 @@ impl RobloxIngestHub {
         let tiktok_clone = Arc::clone(&tiktok);
         let vpn_clone = Arc::clone(&vpn);
         let sid_clone = session_id.clone();
-        let cookies_clone = if is_tiktok_cookies {
-            Some(req.cookies_abs.clone())
-        } else {
-            None
-        };
+        let layout = req.layout;
+        let quality = req.quality;
+        let audio_mode = req.audio_mode;
+        let mix_music = req.mix_music;
+        let music_path = req.music_path;
+        let music_volume_pct = req.music_volume_pct;
 
         tokio::spawn(async move {
-            tracing::info!("Roblox FFmpeg LIVE pipeline started (session={sid_clone})");
-            loop {
-                tokio::select! {
-                    _ = &mut stop_rx => {
-                        let _ = child.kill().await;
-                        break;
+            let mut use_vaapi = initial_vaapi;
+            let mut consecutive_failures = 0u32;
+            let mut pending_first_chunk: Option<Vec<u8>> = None;
+
+            tracing::info!(
+                "Roblox FFmpeg LIVE pipeline started (session={sid_clone}, targets={}, vaapi={use_vaapi})",
+                rtmp_targets.len()
+            );
+
+            'outer: loop {
+                let ff_args = build_roblox_ffmpeg_args(
+                    &rtmp_targets,
+                    &layout,
+                    &quality,
+                    &audio_mode,
+                    mix_music,
+                    music_path.as_deref(),
+                    music_volume_pct,
+                    use_vaapi,
+                );
+
+                {
+                    let mut s = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+                    s.encoder = if use_vaapi {
+                        "h264_vaapi".into()
+                    } else {
+                        "libx264".into()
+                    };
+                }
+
+                let mut child = match Command::new("ffmpeg")
+                    .args(&ff_args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::error!("No se pudo iniciar FFmpeg Roblox: {e}");
+                        let mut s = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+                        s.last_error = format!("No se pudo iniciar FFmpeg: {e}");
+                        break 'outer;
                     }
-                    chunk = rx.recv() => {
-                        match chunk {
-                            Ok(bytes) => {
-                                if stdin.write_all(&bytes).await.is_err() {
-                                    break;
+                };
+
+                let recent_stderr = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(32)));
+                let stderr_task = child.stderr.take().map(|stderr| {
+                    let hub_err = Arc::clone(&hub);
+                    let rec_ref = Arc::clone(&recent_stderr);
+                    tokio::spawn(async move {
+                        let mut lines = BufReader::new(stderr).lines();
+                        while let Ok(Some(line)) = lines.next_line().await {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                tracing::warn!("Roblox FFmpeg: {trimmed}");
+                                {
+                                    let mut rec = rec_ref.lock().unwrap_or_else(|e| e.into_inner());
+                                    if rec.len() >= 30 {
+                                        rec.pop_front();
+                                    }
+                                    rec.push_back(trimmed.to_string());
+                                }
+                                let mut s = hub_err.state.lock().unwrap_or_else(|e| e.into_inner());
+                                s.last_error = trimmed.chars().take(240).collect();
+                            }
+                        }
+                    })
+                });
+
+                let Some(mut stdin) = child.stdin.take() else {
+                    let _ = child.kill().await;
+                    let _ = child.wait().await;
+                    break 'outer;
+                };
+
+                let run_started = Instant::now();
+                let mut resync_requested = false;
+                let mut stopped_manually = false;
+
+                if let Some(first) = pending_first_chunk.take()
+                    && stdin.write_all(&first).await.is_err()
+                {
+                    // Child died immediately; handle below
+                } else {
+                    loop {
+                        tokio::select! {
+                            _ = &mut stop_rx => {
+                                stopped_manually = true;
+                                break;
+                            }
+                            pkt = rx.recv() => {
+                                match pkt {
+                                    Ok(IngestPacket::Data(bytes)) => {
+                                        if stdin.write_all(&bytes).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Ok(IngestPacket::Reset { generation }) => {
+                                        tracing::info!(
+                                            "Roblox ingest TCP cut/reconnected (gen={generation}); resyncing FFmpeg pipeline"
+                                        );
+                                        resync_requested = true;
+                                        break;
+                                    }
+                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(broadcast::error::RecvError::Closed) => {
+                                        stopped_manually = true;
+                                        break;
+                                    }
                                 }
                             }
-                            Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                            Err(broadcast::error::RecvError::Closed) => break,
                         }
                     }
                 }
-            }
-            drop(stdin);
-            let status = child.wait().await;
-            tracing::info!("Roblox FFmpeg LIVE pipeline exited: {:?}", status);
 
-            if is_tiktok_cookies {
-                end_tiktok_live_target(
-                    &tiktok_clone,
-                    &vpn_clone,
-                    use_vpn,
-                    &sid_clone,
-                    cookies_clone.as_deref(),
-                )
-                .await;
+                drop(stdin);
+                let _ = child.kill().await;
+                let status = child.wait().await;
+                if let Some(t) = stderr_task {
+                    let _ = tokio::time::timeout(Duration::from_millis(250), t).await;
+                }
+                tracing::info!("Roblox FFmpeg LIVE cycle exited: {:?}", status);
+
+                if stopped_manually {
+                    break 'outer;
+                }
+
+                if resync_requested {
+                    // Wait cleanly for fresh MPEG-TS packets from the new PC connection before respawning FFmpeg.
+                    loop {
+                        tokio::select! {
+                            _ = &mut stop_rx => break 'outer,
+                            pkt = rx.recv() => {
+                                match pkt {
+                                    Ok(IngestPacket::Data(bytes)) => {
+                                        pending_first_chunk = Some(bytes);
+                                        consecutive_failures = 0;
+                                        break;
+                                    }
+                                    Ok(IngestPacket::Reset { .. }) => continue,
+                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                                    Err(broadcast::error::RecvError::Closed) => break 'outer,
+                                }
+                            }
+                        }
+                    }
+                    continue 'outer;
+                }
+
+                let ran_secs = run_started.elapsed().as_secs();
+                let stderr_combined = recent_stderr
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join("\n");
+
+                // Fallback VAAPI -> libx264 ONLY on verified VAAPI/DRI initialization error.
+                if use_vaapi && ran_secs < 10 && is_vaapi_init_error(&stderr_combined) {
+                    tracing::warn!(
+                        "Roblox VAAPI failed to initialize; falling back to libx264 (CPU)"
+                    );
+                    use_vaapi = false;
+                    continue 'outer;
+                }
+
+                if ran_secs > 30 {
+                    consecutive_failures = 0;
+                } else {
+                    consecutive_failures += 1;
+                }
+                if consecutive_failures >= 5 {
+                    tracing::error!(
+                        "Roblox FFmpeg pipeline exceeded max retries ({consecutive_failures}); stopping"
+                    );
+                    break 'outer;
+                }
+
+                let delay = (consecutive_failures as u64 * 2).min(10);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                    _ = &mut stop_rx => break 'outer,
+                }
+            }
+
+            if !remote_ended.swap(true, Ordering::AcqRel) {
+                cleanup_remote_sessions(&tiktok_clone, &vpn_clone, &primary_cleanup, &extra_cleanups)
+                    .await;
             }
 
             {
                 let mut s = hub.state.lock().unwrap_or_else(|e| e.into_inner());
                 s.live = false;
+                s.proxy_port = None;
+                s.extra_routes.clear();
             }
             hub.emit_status();
         });
@@ -428,7 +815,12 @@ impl RobloxIngestHub {
         Ok(self.status_json())
     }
 
-    pub async fn stop_live(&self, tiktok: Arc<TikTokManager>, vpn: Arc<VpnManager>, use_vpn: bool) {
+    pub async fn stop_live(
+        &self,
+        tiktok: Arc<TikTokManager>,
+        vpn: Arc<VpnManager>,
+        _fallback_use_vpn: bool,
+    ) {
         let handle = {
             let mut active = self.active_live.lock().await;
             active.take()
@@ -437,16 +829,130 @@ impl RobloxIngestHub {
             if let Some(tx) = h.stop_tx.take() {
                 let _ = tx.send(());
             }
-            if h.is_tiktok_cookies {
-                let cpath = h.cookies_path.map(PathBuf::from);
-                end_tiktok_live_target(&tiktok, &vpn, use_vpn, &h.session_id, cpath.as_deref())
-                    .await;
+            if !h.remote_ended.swap(true, Ordering::AcqRel) {
+                cleanup_remote_sessions(&tiktok, &vpn, &h.primary, &h.extras).await;
             }
         }
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.live = false;
+            s.proxy_port = None;
+            s.extra_routes.clear();
         }
         self.emit_status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpStream;
+
+    #[test]
+    fn build_roblox_ffmpeg_args_vaapi_x264_roblox_game_and_tee() {
+        let single = vec!["rtmp://10.200.9.2:19350/live/obs".to_string()];
+        let vaapi_game = build_roblox_ffmpeg_args(
+            &single,
+            "vertical_blur",
+            "720p30",
+            "roblox_game",
+            false,
+            None,
+            65,
+            true,
+        );
+        assert!(vaapi_game.windows(2).any(|w| w == ["-vaapi_device", "/dev/dri/renderD128"]));
+        assert!(vaapi_game.windows(2).any(|w| w == ["-c:v", "h264_vaapi"]));
+        assert!(vaapi_game.windows(2).any(|w| w == ["-map", "0:a:0?"]));
+        assert!(!vaapi_game.iter().any(|a| a.contains("anullsrc")));
+        assert!(vaapi_game.windows(2).any(|w| w == ["-rw_timeout", "15000000"]));
+
+        let multi = vec![
+            "rtmp://10.200.9.2:19350/live/obs".to_string(),
+            "rtmp://a.rtmp.youtube.com/live2/yt_key".to_string(),
+        ];
+        let x264_tee = build_roblox_ffmpeg_args(
+            &multi,
+            "horizontal",
+            "1080p30",
+            "silent",
+            false,
+            None,
+            50,
+            false,
+        );
+        assert!(x264_tee.windows(2).any(|w| w == ["-c:v", "libx264"]));
+        assert!(x264_tee.windows(2).any(|w| w == ["-flags", "+global_header"]));
+        assert!(x264_tee.windows(2).any(|w| w == ["-f", "tee"]));
+        let tee_spec = x264_tee.last().map(String::as_str).unwrap_or("");
+        assert!(tee_spec.contains("[f=flv:onfail=abort]rtmp://10.200.9.2:19350/live/obs"));
+        assert!(tee_spec.contains("|[f=flv:onfail=ignore]rtmp://a.rtmp.youtube.com/live2/yt_key"));
+    }
+
+    #[tokio::test]
+    async fn roblox_ingest_replaces_stale_connection_and_triggers_reset() {
+        let bus = EventBus::new(32);
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hub = RobloxIngestHub::with_read_timeout(bus, addr.port(), Duration::from_millis(400));
+        let mut rx = hub.tx.subscribe();
+
+        let accept_task = tokio::spawn(Arc::clone(&hub).run_accept_loop(listener));
+
+        // 1. First PC connects and sends bytes, then stalls silently.
+        let mut pc1 = TcpStream::connect(addr).await.expect("pc1 connect");
+        pc1.write_all(b"TS_PKT_1").await.expect("pc1 write");
+
+        let mut saw_reset1 = false;
+        let mut saw_data1 = false;
+        for _ in 0..4 {
+            let pkt = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("recv1")
+                .expect("pkt1");
+            match pkt {
+                IngestPacket::Reset { generation: 1 } => saw_reset1 = true,
+                IngestPacket::Data(b) if b == b"TS_PKT_1" => {
+                    saw_data1 = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_reset1 && saw_data1);
+        assert_eq!(hub.status_json()["connected"], true);
+
+        // 2. Second PC connects IMMEDIATELY while pc1 is still open -> must replace pc1 cleanly!
+        let mut pc2 = TcpStream::connect(addr).await.expect("pc2 connect");
+        pc2.write_all(b"TS_PKT_2").await.expect("pc2 write");
+
+        let mut saw_reset2 = false;
+        let mut saw_data2 = false;
+        for _ in 0..6 {
+            let pkt = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .expect("recv2")
+                .expect("pkt2");
+            match pkt {
+                IngestPacket::Reset { generation: 2 } => saw_reset2 = true,
+                IngestPacket::Data(b) if b == b"TS_PKT_2" => {
+                    saw_data2 = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_reset2 && saw_data2, "new PC connection must replace old and emit Reset");
+        // Drop old pc1; hub must remain connected because gen=2 is active!
+        drop(pc1);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(hub.status_json()["connected"], true);
+
+        // 3. pc2 stalls past read_timeout (400ms) -> hub must auto-disconnect!
+        tokio::time::sleep(Duration::from_millis(550)).await;
+        assert_eq!(hub.status_json()["connected"], false);
+
+        drop(pc2);
+        accept_task.abort();
     }
 }

@@ -6,10 +6,10 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chrono::{Local, Timelike, Utc};
+use chrono::{DateTime, Local, Timelike, Utc};
 use p9x_core::{
-    AppPaths, EventBus, P9xError, P9xResult, atomic_write_json, local_date_key, mask_secret,
-    parse_cookies_input,
+    AccountSafe, AppPaths, EventBus, P9xError, P9xResult, atomic_write_json, local_date_key,
+    mask_secret, parse_cookies_input,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,9 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
+
+pub type KidsLogSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 pub const KIDS_SHORTS_DEFAULT_BASE_DIR: &str = "/home/hades/youtube_shorts_basura";
 
@@ -227,9 +229,47 @@ fn default_client_type() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KidsCharacterMeta {
+    pub id: String,
+    pub label: String,
+    pub group: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dynamic: bool,
+}
+
+const STATIC_KIDS_CHARACTERS: &[(&str, &str, &str)] = &[
+    ("roblox_seek", "Seek (Doors)", "hades"),
+    ("roblox_figure", "Figure (Doors)", "hades"),
+    ("roblox_screech", "Screech (Doors)", "hades"),
+    ("poppy_huggy", "Huggy Wuggy (Poppy)", "hades"),
+    ("poppy_catnap", "CatNap (Poppy)", "hades"),
+    ("fnaf_freddy", "Freddy Fazbear (FNAF)", "hades"),
+    ("fnaf_foxy", "Foxy (FNAF)", "hades"),
+    ("fnaf_springtrap", "Springtrap (FNAF)", "hades"),
+    ("banban_red", "Banban (Garten of Banban)", "hades"),
+    ("minecraft_creeper", "Creeper (Minecraft)", "angel"),
+    ("minecraft_enderman", "Enderman (Minecraft)", "angel"),
+    ("minecraft_warden", "Warden (Minecraft)", "angel"),
+    ("minecraft_steve", "Steve (Minecraft)", "angel"),
+    ("brawl_spike", "Spike (Brawl Stars)", "angel"),
+    ("brawl_leon", "Leon (Brawl Stars)", "angel"),
+    ("fortnite_peely", "Peely (Fortnite)", "angel"),
+    ("roblox_noob", "Roblox Noob (Roblox)", "angel"),
+    ("digital_pomni", "Pomni (Digital Circus)", "itskacks"),
+    ("digital_jax", "Jax (Digital Circus)", "itskacks"),
+    ("digital_caine", "Caine (Digital Circus)", "itskacks"),
+    ("digital_ragatha", "Ragatha (Digital Circus)", "itskacks"),
+    ("rainbow_blue", "Blue (Rainbow Friends)", "itskacks"),
+    ("rainbow_green", "Green (Rainbow Friends)", "itskacks"),
+    ("rainbow_orange", "Orange (Rainbow Friends)", "itskacks"),
+    ("among_impostor", "Impostor (Among Us)", "itskacks"),
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KidsVideoItem {
     pub filename: String,
+    pub url: String,
     pub video_url: String,
     pub thumb_url: String,
     pub size_mb: f64,
@@ -238,9 +278,39 @@ pub struct KidsVideoItem {
     pub account: String,
     pub template: String,
     pub character: String,
+    pub game: String,
     pub duration: f64,
+    pub status: String,
     pub upload_status: String,
     pub youtube_video_id: String,
+    pub vlm_score: String,
+    pub hook_text: String,
+    pub reveal_text: String,
+    pub description: String,
+    pub ai_used: bool,
+    pub qa_note: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KidsHistoryEntry {
+    date: String,
+    account: String,
+    template: String,
+    character: String,
+    video: String,
+    vlm_score: String,
+    status: String,
+    title: String,
+}
+
+#[derive(Debug, Clone)]
+struct ResolvedChannelMeta {
+    id: String,
+    name: String,
+    niche: String,
+    voice: String,
+    accent: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -278,9 +348,102 @@ pub trait YouTubeZendriverHook: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = P9xResult<serde_json::Value>> + Send + 'a>>;
 }
 
-fn is_valid_channel(cid: &str) -> bool {
-    KIDS_SHORTS_CHANNELS.iter().any(|c| c.id == cid)
+fn is_valid_channel_id_syntax(cid: &str) -> bool {
+    !cid.is_empty()
+        && cid.len() <= 40
+        && !cid.starts_with('_')
+        && cid
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
+
+/// Deterministic daily human-jitter effective time for a schedule slot (mirrors `kids_shorts_bridge.js`).
+pub fn effective_slot_time_for_date(
+    slot: &ScheduleSlot,
+    slot_index: usize,
+    date_key: &str,
+    jitter_min: u32,
+) -> String {
+    let mut parts = slot.time.split(':');
+    let hh = parts
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(12)
+        .clamp(0, 23);
+    let mm = parts
+        .next()
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0)
+        .clamp(0, 59);
+    let jitter = jitter_min.min(30);
+    if jitter == 0 {
+        return format!("{hh:02}:{mm:02}");
+    }
+    let base_min = hh * 60 + mm;
+    let seed = format!("{date_key}|{slot_index}|{}|{}", slot.account, slot.time);
+    let mut h: i32 = 2_166_136_261_u32 as i32;
+    for ch in seed.encode_utf16() {
+        h ^= i32::from(ch);
+        h = h.wrapping_mul(16_777_619);
+    }
+    let span = u64::from(jitter) * 2 + 1;
+    let offset = (i64::from(h).unsigned_abs() % span) as i64 - i64::from(jitter);
+    let mut target_min = (base_min + offset).clamp(5, 23 * 60 + 54);
+    if target_min % 15 == 0 {
+        let shift = if (i64::from(h >> 3)).unsigned_abs().is_multiple_of(2) {
+            2
+        } else {
+            -2
+        };
+        target_min = (target_min + shift).min(23 * 60 + 54);
+    }
+    let th = target_min / 60;
+    let tm = target_min % 60;
+    format!("{th:02}:{tm:02}")
+}
+
+fn infer_log_level(line: &str, fallback: &str) -> &'static str {
+    let upper = line.to_ascii_uppercase();
+    if upper.contains("ERROR")
+        || upper.contains("CRITICAL")
+        || upper.contains("TRACEBACK")
+        || upper.contains("KEYERROR")
+        || upper.contains("RUNTIMEERROR")
+        || upper.contains("EXCEPTION")
+    {
+        "error"
+    } else if upper.contains("WARNING") || line.contains("⚠") {
+        "warn"
+    } else if fallback == "ok" {
+        "ok"
+    } else if fallback == "warn" {
+        "warn"
+    } else if fallback == "error" {
+        "error"
+    } else {
+        "info"
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(pid: u32, sig: &str) {
+    let target = format!("-{pid}");
+    let status = std::process::Command::new("/bin/kill")
+        .args([sig, "--", &target])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    if status.is_err() {
+        let _ = std::process::Command::new("kill")
+            .args([sig, "--", &target])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+#[cfg(not(unix))]
+fn signal_process_group(_pid: u32, _sig: &str) {}
 
 #[derive(Debug)]
 struct InnerKids {
@@ -293,6 +456,9 @@ struct InnerKids {
     triggered_slots_today: HashSet<String>,
     triggered_slots_date: String,
     last_scheduled_run: Option<Instant>,
+    active_worker_pid: Option<u32>,
+    cancel_requested: bool,
+    production_started_at: Option<SystemTime>,
 }
 
 #[derive(Clone)]
@@ -311,6 +477,7 @@ pub struct KidsShortsBridge {
     bus: EventBus,
     http: reqwest::Client,
     zendriver_hook: Option<Arc<dyn YouTubeZendriverHook>>,
+    log_sink: Option<KidsLogSink>,
     inner: Arc<Mutex<InnerKids>>,
 }
 
@@ -353,6 +520,7 @@ impl KidsShortsBridge {
             bus,
             http,
             zendriver_hook,
+            log_sink: None,
             inner: Arc::new(Mutex::new(InnerKids {
                 settings,
                 is_producing: false,
@@ -363,15 +531,105 @@ impl KidsShortsBridge {
                 triggered_slots_today: HashSet::new(),
                 triggered_slots_date: String::new(),
                 last_scheduled_run: None,
+                active_worker_pid: None,
+                cancel_requested: false,
+                production_started_at: None,
             })),
         }
     }
 
-    fn push_log(&self, level: &str, message: &str) {
+    pub fn with_log_sink(mut self, sink: KidsLogSink) -> Self {
+        self.log_sink = Some(sink);
+        self
+    }
+
+    fn known_channels(&self, raw: &serde_json::Map<String, serde_json::Value>) -> Vec<ResolvedChannelMeta> {
+        let mut out: Vec<ResolvedChannelMeta> = KIDS_SHORTS_CHANNELS
+            .iter()
+            .map(|c| ResolvedChannelMeta {
+                id: c.id.to_string(),
+                name: c.name.to_string(),
+                niche: c.niche.to_string(),
+                voice: c.voice.to_string(),
+                accent: c.accent.to_string(),
+            })
+            .collect();
+        let mut seen: HashSet<String> = out.iter().map(|c| c.id.clone()).collect();
+        let mut extra_keys: Vec<&String> = raw
+            .keys()
+            .filter(|k| is_valid_channel_id_syntax(k) && !seen.contains(k.as_str()))
+            .collect();
+        extra_keys.sort();
+        for key in extra_keys {
+            let Some(obj) = raw.get(key).and_then(|v| v.as_object()) else {
+                continue;
+            };
+            seen.insert(key.clone());
+            let name = obj
+                .get("channel_name")
+                .or_else(|| obj.get("youtube_title"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    let mut chars = key.chars();
+                    match chars.next() {
+                        Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                        None => key.clone(),
+                    }
+                });
+            let niche = obj
+                .get("niche")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("YouTube Shorts")
+                .to_string();
+            let voice = obj
+                .get("voice")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("qwen3:ryan:fear")
+                .to_string();
+            let accent = obj
+                .get("accent")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("#f59e0b")
+                .to_string();
+            out.push(ResolvedChannelMeta {
+                id: key.clone(),
+                name,
+                niche,
+                voice,
+                accent,
+            });
+        }
+        out
+    }
+
+    pub fn is_valid_channel(&self, cid: &str) -> bool {
+        let clean = cid.trim().to_ascii_lowercase();
+        if KIDS_SHORTS_CHANNELS.iter().any(|c| c.id == clean) {
+            return true;
+        }
+        if !is_valid_channel_id_syntax(&clean) {
+            return false;
+        }
+        self.read_oauth_raw()
+            .get(&clean)
+            .is_some_and(serde_json::Value::is_object)
+    }
+
+    pub fn push_log(&self, level: &str, message: &str) {
+        let trimmed: String = message.trim().chars().take(320).collect();
+        if trimmed.is_empty() {
+            return;
+        }
         let entry = KidsLogEntry {
             ts: Utc::now().to_rfc3339(),
             level: level.to_string(),
-            message: message.to_string(),
+            message: trimmed.clone(),
         };
         {
             let mut g = self.inner.lock().unwrap();
@@ -379,6 +637,9 @@ impl KidsShortsBridge {
             if g.logs.len() > 100 {
                 g.logs.remove(0);
             }
+        }
+        if let Some(ref sink) = self.log_sink {
+            sink(level, &trimmed);
         }
         if let Ok(v) = serde_json::to_value(&entry) {
             self.bus.emit("kids_shorts_log", v);
@@ -406,7 +667,7 @@ impl KidsShortsBridge {
             if let Some(sched) = patch.get("schedule")
                 && let Ok(mut list) = serde_json::from_value::<Vec<ScheduleSlot>>(sched.clone())
             {
-                list.retain(|s| s.time.len() == 5 && is_valid_channel(&s.account));
+                list.retain(|s| s.time.len() == 5 && self.is_valid_channel(&s.account));
                 list.sort_by(|a, b| a.time.cmp(&b.time));
                 g.settings.schedule = list;
             }
@@ -549,14 +810,38 @@ impl KidsShortsBridge {
 
     pub fn zendriver_cookies_path(&self, channel_id: &str) -> P9xResult<PathBuf> {
         let cid = channel_id.trim().to_lowercase();
-        if !is_valid_channel(&cid) {
+        if !self.is_valid_channel(&cid) {
             return Err(P9xError::BadRequest(
-                "Canal YouTube inválido (usa hades, angel o itskacks).".into(),
+                "Canal YouTube inválido (usa un canal configurado como hades, angel o itskacks)."
+                    .into(),
             ));
         }
         Ok(self
             .zendriver_data_dir
             .join(format!("youtube_cookies_{cid}.json")))
+    }
+
+    fn inspect_zendriver_cookies(&self, channel_id: &str) -> (bool, usize, String) {
+        let Ok(path) = self.zendriver_cookies_path(channel_id) else {
+            return (false, 0, String::new());
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return (false, 0, String::new());
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return (true, 0, String::new());
+        };
+        let count = parsed
+            .get("cookies")
+            .and_then(|v| v.as_array())
+            .map(Vec::len)
+            .unwrap_or(0);
+        let updated_at = parsed
+            .get("updatedAt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        (true, count, updated_at)
     }
 
     pub fn save_zendriver_cookies(
@@ -630,7 +915,7 @@ impl KidsShortsBridge {
         redirect_uri: Option<&str>,
     ) -> P9xResult<serde_json::Value> {
         let cid = channel_id.trim().to_lowercase();
-        if !is_valid_channel(&cid) {
+        if !self.is_valid_channel(&cid) {
             return Err(P9xError::BadRequest(
                 "Canal YouTube Kids Shorts inválido.".into(),
             ));
@@ -879,7 +1164,7 @@ impl KidsShortsBridge {
         patch: ChannelOAuthPatch,
     ) -> P9xResult<Vec<serde_json::Value>> {
         let cid = channel_id.trim().to_ascii_lowercase();
-        if !is_valid_channel(&cid) {
+        if !self.is_valid_channel(&cid) {
             return Err(P9xError::BadRequest("Canal YouTube inválido.".into()));
         }
         {
@@ -962,7 +1247,7 @@ impl KidsShortsBridge {
         channels_url: &str,
     ) -> P9xResult<serde_json::Value> {
         let cid = channel_id.trim().to_ascii_lowercase();
-        if !is_valid_channel(&cid) {
+        if !self.is_valid_channel(&cid) {
             return Err(P9xError::BadRequest("Canal YouTube inválido.".into()));
         }
         let record = self.read_oauth_for_edit()?.remove(&cid)
@@ -1039,7 +1324,7 @@ impl KidsShortsBridge {
 
     pub fn reset_quota_breaker(&self, channel_id: &str) -> P9xResult<serde_json::Value> {
         let cid = channel_id.trim().to_lowercase();
-        if !is_valid_channel(&cid) {
+        if !self.is_valid_channel(&cid) {
             return Err(P9xError::BadRequest("Canal inválido.".into()));
         }
         let guard = self.inner.lock().unwrap();
@@ -1058,10 +1343,163 @@ impl KidsShortsBridge {
         Ok(serde_json::json!({ "ok": true, "channel": cid }))
     }
 
+    fn parse_history_entries(&self) -> Vec<KidsHistoryEntry> {
+        let history_path = self.base_dir.join("historial_basura.md");
+        let Ok(raw) = std::fs::read_to_string(&history_path) else {
+            return Vec::new();
+        };
+        raw.lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|line| {
+                let mut entry = KidsHistoryEntry::default();
+                for part in line.split('|') {
+                    let seg = part.trim();
+                    if let Some(v) = seg.strip_prefix("Fecha:") {
+                        entry.date = v.trim().to_string();
+                    } else if let Some(v) = seg.strip_prefix("Cuenta:") {
+                        entry.account = v.trim().to_ascii_lowercase();
+                    } else if let Some(v) = seg.strip_prefix("Plantilla:") {
+                        entry.template = v.trim().to_string();
+                    } else if let Some(v) = seg.strip_prefix("Personaje:") {
+                        entry.character = v.trim().to_string();
+                    } else if let Some(v) = seg.strip_prefix("Video:") {
+                        entry.video = v.trim().to_string();
+                    } else if let Some(v) = seg
+                        .strip_prefix("VLM:")
+                        .or_else(|| seg.strip_prefix("QA:"))
+                    {
+                        entry.vlm_score = v.trim().to_string();
+                    } else if let Some(v) = seg.strip_prefix("Status:") {
+                        entry.status = v.trim().to_string();
+                    } else if let Some(v) = seg
+                        .strip_prefix("Título:")
+                        .or_else(|| seg.strip_prefix("Titulo:"))
+                    {
+                        entry.title = v.trim().to_string();
+                    }
+                }
+                entry
+            })
+            .collect()
+    }
+
+    fn get_next_rotation_account(&self, history: &[KidsHistoryEntry]) -> String {
+        let raw = self.read_oauth_raw();
+        let ids: Vec<String> = self
+            .known_channels(&raw)
+            .into_iter()
+            .map(|c| c.id)
+            .collect();
+        if ids.is_empty() {
+            return "hades".to_string();
+        }
+        let Some(last) = history.last().map(|e| e.account.as_str()).filter(|s| !s.is_empty()) else {
+            return ids[0].clone();
+        };
+        let idx = ids.iter().position(|id| id == last).unwrap_or(ids.len() - 1);
+        ids[(idx + 1) % ids.len()].clone()
+    }
+
+    pub fn get_all_characters(&self) -> Vec<KidsCharacterMeta> {
+        let mut out: Vec<KidsCharacterMeta> = STATIC_KIDS_CHARACTERS
+            .iter()
+            .map(|(id, label, group)| KidsCharacterMeta {
+                id: (*id).to_string(),
+                label: (*label).to_string(),
+                group: (*group).to_string(),
+                dynamic: false,
+            })
+            .collect();
+        let mut seen: HashSet<String> = out.iter().map(|c| c.id.clone()).collect();
+        let dyn_path = self.data_dir.join("dynamic_characters.json");
+        if let Ok(raw) = std::fs::read_to_string(&dyn_path)
+            && let Ok(serde_json::Value::Object(map)) = serde_json::from_str(&raw)
+        {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for id in keys {
+                if id.is_empty() || seen.contains(id) {
+                    continue;
+                }
+                let Some(meta) = map.get(id).and_then(|v| v.as_object()) else {
+                    continue;
+                };
+                seen.insert(id.clone());
+                let name = meta
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(id);
+                let game = meta
+                    .get("game")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("Gaming");
+                let group = meta
+                    .get("channel")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("hades");
+                out.push(KidsCharacterMeta {
+                    id: id.clone(),
+                    label: format!("{name} ({game})"),
+                    group: group.to_string(),
+                    dynamic: true,
+                });
+            }
+        }
+        out
+    }
+
+    pub fn cleanup_part_files(
+        &self,
+        min_age: Option<Duration>,
+        created_after: Option<SystemTime>,
+    ) -> usize {
+        let Ok(entries) = std::fs::read_dir(&self.output_dir) else {
+            return 0;
+        };
+        let now = SystemTime::now();
+        let mut removed = 0usize;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !fname.ends_with(".mp4.part") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            let is_stale = min_age.is_some_and(|age| {
+                now.duration_since(mtime).is_ok_and(|elapsed| elapsed > age)
+            });
+            let is_recent_cancelled = created_after.is_some_and(|since| mtime >= since);
+            if (is_stale || is_recent_cancelled) && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+        removed
+    }
+
     pub fn list_output_videos(&self) -> Vec<KidsVideoItem> {
         let Ok(entries) = std::fs::read_dir(&self.output_dir) else {
             return Vec::new();
         };
+        let history_map: HashMap<String, KidsHistoryEntry> = self
+            .parse_history_entries()
+            .into_iter()
+            .filter(|h| !h.video.is_empty())
+            .map(|h| (h.video.clone(), h))
+            .collect();
+
         let mut videos = Vec::new();
         for entry in entries.flatten() {
             let p = entry.path();
@@ -1076,53 +1514,130 @@ impl KidsShortsBridge {
                 .as_ref()
                 .map(|m| ((m.len() as f64 / (1024.0 * 1024.0)) * 100.0).round() / 100.0)
                 .unwrap_or(0.0);
+            let mtime_iso = meta_stat
+                .as_ref()
+                .and_then(|m| m.modified().ok())
+                .map(|t| DateTime::<Utc>::from(t).to_rfc3339())
+                .unwrap_or_default();
+
             let meta_path = PathBuf::from(format!("{}.meta.json", p.to_string_lossy()));
             let meta: serde_json::Value = std::fs::read_to_string(&meta_path)
                 .ok()
                 .and_then(|s| serde_json::from_str(&s).ok())
                 .unwrap_or_default();
+            let hist = history_map.get(fname);
+
+            let thumb_path = PathBuf::from(format!("{}.thumb.jpg", p.to_string_lossy()));
+            let thumb_url = if thumb_path.is_file() {
+                format!("/kids-shorts-videos/{fname}.thumb.jpg")
+            } else {
+                String::new()
+            };
+            let video_url = format!("/kids-shorts-videos/{fname}");
+
+            let template = meta
+                .get("template")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| hist.map(|h| h.template.as_str()).filter(|s| !s.is_empty()))
+                .unwrap_or("")
+                .to_string();
+            let account = meta
+                .get("account")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| hist.map(|h| h.account.as_str()).filter(|s| !s.is_empty()))
+                .unwrap_or("hades")
+                .to_ascii_lowercase();
+            let character = meta
+                .get("character")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| hist.map(|h| h.character.as_str()).filter(|s| !s.is_empty()))
+                .unwrap_or("")
+                .to_string();
+            let title = meta
+                .get("title")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| hist.map(|h| h.title.as_str()).filter(|s| !s.is_empty()))
+                .unwrap_or(fname)
+                .to_string();
+            let created_at = meta
+                .get("created_at")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or(mtime_iso);
+            let status = meta
+                .get("upload_status")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or_else(|| hist.map(|h| h.status.as_str()).filter(|s| !s.is_empty()))
+                .unwrap_or("rendered")
+                .to_string();
+            let vlm_score = match meta.get("vlm_score") {
+                Some(serde_json::Value::Number(n)) => format!("{n}/10"),
+                Some(serde_json::Value::String(s)) if !s.trim().is_empty() => s.clone(),
+                _ => hist.map(|h| h.vlm_score.clone()).unwrap_or_default(),
+            };
+            let game = meta
+                .get("game")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let hook_text = meta
+                .get("hook_text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let reveal_text = meta
+                .get("reveal_text")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let description = meta
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let ai_used = meta
+                .get("ai_used")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let qa_note = meta
+                .get("qa_audit")
+                .and_then(|v| v.get("observacion"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
 
             videos.push(KidsVideoItem {
                 filename: fname.to_string(),
-                video_url: format!("/kids-shorts-videos/{fname}"),
-                thumb_url: format!("/kids-shorts-videos/{fname}.thumb.jpg"),
+                url: video_url.clone(),
+                video_url,
+                thumb_url,
                 size_mb,
-                created_at: meta
-                    .get("created_at")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                title: meta
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(fname)
-                    .to_string(),
-                account: meta
-                    .get("account")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("hades")
-                    .to_string(),
-                template: meta
-                    .get("template")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
-                character: meta
-                    .get("character")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string(),
+                created_at,
+                title,
+                account,
+                template,
+                character,
+                game,
                 duration: meta.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.0),
-                upload_status: meta
-                    .get("upload_status")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("pending")
-                    .to_string(),
+                status: status.clone(),
+                upload_status: status,
                 youtube_video_id: meta
                     .get("youtube_video_id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string(),
+                vlm_score,
+                hook_text,
+                reveal_text,
+                description,
+                ai_used,
+                qa_note,
             });
         }
         videos.sort_by(|a, b| b.created_at.cmp(&a.created_at));
@@ -1149,10 +1664,11 @@ impl KidsShortsBridge {
 
     pub fn get_oauth_summary(&self) -> Vec<serde_json::Value> {
         let raw = self.read_oauth_raw();
-        KIDS_SHORTS_CHANNELS
-            .iter()
+        let now = Utc::now();
+        self.known_channels(&raw)
+            .into_iter()
             .map(|ch| {
-                let entry = raw.get(ch.id).and_then(|v| v.as_object());
+                let entry = raw.get(&ch.id).and_then(|v| v.as_object());
                 let cid = entry
                     .and_then(|e| e.get("client_id"))
                     .and_then(|v| v.as_str())
@@ -1170,10 +1686,28 @@ impl KidsShortsBridge {
                     .and_then(|e| e.get("oauth_expired"))
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                let has_zd = self
-                    .zendriver_cookies_path(ch.id)
-                    .map(|p| p.exists())
-                    .unwrap_or(false);
+                let last_oauth_error = entry
+                    .and_then(|e| e.get("last_oauth_error"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let raw_quota_until = entry
+                    .and_then(|e| e.get("quota_blocked_until"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                let quota_blocked = !raw_quota_until.is_empty()
+                    && DateTime::parse_from_rfc3339(raw_quota_until)
+                        .is_ok_and(|dt| dt.with_timezone(&Utc) > now);
+                let quota_blocked_until = if quota_blocked { raw_quota_until } else { "" };
+                let last_quota_error = entry
+                    .and_then(|e| e.get("last_quota_error"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let token_refreshed_at = entry
+                    .and_then(|e| e.get("token_refreshed_at"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let (has_zd, zd_count, zd_updated_at) = self.inspect_zendriver_cookies(&ch.id);
                 let mode = if connected && !oauth_expired {
                     "live_oauth"
                 } else if has_zd {
@@ -1185,18 +1719,25 @@ impl KidsShortsBridge {
                 };
                 serde_json::json!({
                     "id": ch.id,
-                    "channelName": entry.and_then(|e| e.get("channel_name")).and_then(|v| v.as_str()).filter(|name| !name.is_empty()).unwrap_or(ch.name),
-                    "youtubeChannelId": entry.and_then(|e| e.get("youtube_channel_id")),
-                    "youtubeTitle": entry.and_then(|e| e.get("youtube_title")),
-                    "youtubeHandle": entry.and_then(|e| e.get("youtube_handle")),
-                    "subscriberCount": entry.and_then(|e| e.get("subscriber_count")),
-                    "verifiedAt": entry.and_then(|e| e.get("verified_at")),
+                    "channelName": entry.and_then(|e| e.get("channel_name")).and_then(|v| v.as_str()).filter(|name| !name.is_empty()).unwrap_or(&ch.name),
+                    "youtubeChannelId": entry.and_then(|e| e.get("youtube_channel_id")).and_then(|v| v.as_str()).unwrap_or(""),
+                    "youtubeTitle": entry.and_then(|e| e.get("youtube_title")).and_then(|v| v.as_str()).unwrap_or(""),
+                    "youtubeHandle": entry.and_then(|e| e.get("youtube_handle")).and_then(|v| v.as_str()).unwrap_or(""),
+                    "subscriberCount": entry.and_then(|e| e.get("subscriber_count")).and_then(|v| v.as_u64()),
+                    "verifiedAt": entry.and_then(|e| e.get("verified_at")).and_then(|v| v.as_str()).unwrap_or(""),
                     "niche": ch.niche,
                     "voice": ch.voice,
                     "accent": ch.accent,
                     "connected": connected,
                     "oauthExpired": oauth_expired,
+                    "lastOAuthError": last_oauth_error,
+                    "quotaBlocked": quota_blocked,
+                    "quotaBlockedUntil": quota_blocked_until,
+                    "lastQuotaError": last_quota_error,
+                    "tokenRefreshedAt": token_refreshed_at,
                     "hasZendriverCookies": has_zd,
+                    "zendriverCookieCount": zd_count,
+                    "zendriverUpdatedAt": zd_updated_at,
                     "canUpload": (connected && !oauth_expired) || has_zd,
                     "mode": mode,
                     "clientIdMasked": mask_secret(cid),
@@ -1207,36 +1748,276 @@ impl KidsShortsBridge {
             .collect()
     }
 
+    /// Read-only projection of channels configured in `youtube_accounts.json` (or with Zendriver
+    /// cookies) as `AccountSafe` entries for `/api/accounts` and `bootstrap.accounts`.
+    /// Never exposes tokens, client secrets, or raw cookies.
+    pub fn projected_youtube_accounts(&self) -> Vec<AccountSafe> {
+        let raw = self.read_oauth_raw();
+        let has_oauth_file = self.oauth_file.is_file();
+        let summaries = self.get_oauth_summary();
+        let mut out = Vec::new();
+        for ch in summaries {
+            let Some(cid) = ch.get("id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let in_oauth = raw.get(cid).is_some_and(serde_json::Value::is_object);
+            let has_zd = ch
+                .get("hasZendriverCookies")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if !in_oauth && !has_zd && !has_oauth_file {
+                continue;
+            }
+            if !in_oauth && !has_zd {
+                continue;
+            }
+            let yt_title = ch
+                .get("youtubeTitle")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let ch_name = ch
+                .get("channelName")
+                .and_then(|v| v.as_str())
+                .unwrap_or(cid)
+                .trim();
+            let display_name = if !yt_title.is_empty() {
+                yt_title.to_string()
+            } else if !ch_name.is_empty() {
+                ch_name.to_string()
+            } else {
+                cid.to_string()
+            };
+            let handle = ch
+                .get("youtubeHandle")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let connected = ch.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+            let oauth_expired = ch
+                .get("oauthExpired")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let mode = ch.get("mode").and_then(|v| v.as_str()).unwrap_or("simulated");
+            let auth_type = if mode == "zendriver_fallback" {
+                "zendriver"
+            } else {
+                "oauth2"
+            };
+            let mut extra = HashMap::new();
+            extra.insert("source".into(), serde_json::json!("kids_shorts_oauth"));
+            extra.insert("readOnly".into(), serde_json::json!(true));
+            extra.insert("ytChannelKey".into(), serde_json::json!(cid));
+            for field in [
+                "channelName",
+                "youtubeChannelId",
+                "youtubeTitle",
+                "youtubeHandle",
+                "subscriberCount",
+                "verifiedAt",
+                "niche",
+                "voice",
+                "accent",
+                "connected",
+                "oauthExpired",
+                "lastOAuthError",
+                "quotaBlocked",
+                "quotaBlockedUntil",
+                "lastQuotaError",
+                "tokenRefreshedAt",
+                "hasZendriverCookies",
+                "zendriverCookieCount",
+                "zendriverUpdatedAt",
+                "canUpload",
+                "mode",
+                "clientIdMasked",
+                "hasClientSecret",
+                "hasRefreshToken",
+            ] {
+                if let Some(val) = ch.get(field) {
+                    extra.insert(field.into(), val.clone());
+                }
+            }
+            out.push(AccountSafe {
+                id: format!("yt-ks-{cid}"),
+                name: display_name,
+                platform: "youtube".to_string(),
+                auth_type: auth_type.to_string(),
+                rtmp_server: String::new(),
+                stream_key_masked: String::new(),
+                has_stream_key: false,
+                has_cookies: has_zd,
+                has_streamlabs_token: false,
+                verified: (connected && !oauth_expired) || has_zd,
+                username: if !handle.is_empty() {
+                    handle.to_string()
+                } else {
+                    cid.to_string()
+                },
+                topic_id: String::new(),
+                use_vpn: None,
+                extra,
+            });
+        }
+        out
+    }
+
     async fn run_publishing_worker(
         &self,
         action: &str,
         payload: serde_json::Value,
     ) -> P9xResult<serde_json::Value> {
         use std::process::Stdio;
-        use tokio::io::AsyncWriteExt;
-        let mut child = tokio::process::Command::new("node")
-            .arg(&self.worker_path)
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let mut cmd = tokio::process::Command::new("node");
+        cmd.arg(&self.worker_path)
             .arg(action)
             .arg(&self.base_dir)
             .arg(&self.zendriver_data_dir)
+            .env("P9X_MANAGED_PGROUP", "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn()?;
+        let child_pid = child.id();
+        {
+            let mut g = self.inner.lock().unwrap();
+            g.active_worker_pid = child_pid;
+        }
+
         if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(&serde_json::to_vec(&payload)?).await?;
+            let _ = stdin.write_all(&serde_json::to_vec(&payload)?).await;
+            let _ = stdin.shutdown().await;
         }
-        let output = child.wait_with_output().await?;
-        let reply = String::from_utf8_lossy(&output.stdout);
-        let response: serde_json::Value = serde_json::from_str(
-            reply.lines().last().unwrap_or_default(),
-        ).map_err(|_| P9xError::Internal("El motor de Shorts no devolvió un resultado.".into()))?;
-        if !output.status.success() || response["ok"] != true {
-            return Err(P9xError::BadRequest(response["error"].as_str()
-                .unwrap_or("La operación de Shorts falló.").to_owned()));
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let log_bridge = self.clone();
+        let stderr_task = tokio::spawn(async move {
+            let mut tail: Vec<String> = Vec::new();
+            if let Some(err_stream) = stderr {
+                let mut lines = BufReader::new(err_stream).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
+                        && parsed.get("__p9x_log").and_then(|v| v.as_bool()) == Some(true)
+                    {
+                        let lvl = parsed
+                            .get("level")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("info");
+                        let msg = parsed
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        log_bridge.push_log(lvl, msg);
+                        if !msg.is_empty() {
+                            tail.push(msg.to_string());
+                            if tail.len() > 8 {
+                                tail.remove(0);
+                            }
+                        }
+                        continue;
+                    }
+                    let lvl = infer_log_level(trimmed, "info");
+                    log_bridge.push_log(lvl, trimmed);
+                    tail.push(trimmed.to_string());
+                    if tail.len() > 8 {
+                        tail.remove(0);
+                    }
+                }
+            }
+            tail
+        });
+
+        let out_bridge = self.clone();
+        let stdout_task = tokio::spawn(async move {
+            let mut last_json: Option<serde_json::Value> = None;
+            let mut raw_lines: Vec<String> = Vec::new();
+            if let Some(out_stream) = stdout {
+                let mut lines = BufReader::new(out_stream).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+                        && val.get("ok").is_some()
+                    {
+                        last_json = Some(val);
+                    } else {
+                        out_bridge.push_log(infer_log_level(trimmed, "info"), trimmed);
+                        raw_lines.push(trimmed.to_string());
+                        if raw_lines.len() > 8 {
+                            raw_lines.remove(0);
+                        }
+                    }
+                }
+            }
+            (last_json, raw_lines)
+        });
+
+        let status = child.wait().await?;
+        if let Some(pid) = child_pid {
+            // Ensure no descendant (python3/ffmpeg) remains alive in the worker's process group.
+            signal_process_group(pid, "-TERM");
         }
-        Ok(response["result"].clone())
+        let stderr_tail = stderr_task.await.unwrap_or_default();
+        let (last_json, stdout_tail) = stdout_task.await.unwrap_or((None, Vec::new()));
+
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.active_worker_pid == child_pid {
+                g.active_worker_pid = None;
+            }
+        }
+
+        if let Some(response) = last_json {
+            if status.success() && response["ok"] == true {
+                return Ok(response["result"].clone());
+            }
+            let err_msg = response["error"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| {
+                    let tail = if !stderr_tail.is_empty() {
+                        stderr_tail.join(" | ")
+                    } else {
+                        stdout_tail.join(" | ")
+                    };
+                    if tail.is_empty() {
+                        "La operación de Shorts falló.".to_owned()
+                    } else {
+                        tail
+                    }
+                });
+            return Err(P9xError::BadRequest(err_msg));
+        }
+
+        let tail = if !stderr_tail.is_empty() {
+            stderr_tail.join(" | ")
+        } else {
+            stdout_tail.join(" | ")
+        };
+        if tail.is_empty() {
+            Err(P9xError::Internal(
+                "El motor de Shorts no devolvió un resultado.".into(),
+            ))
+        } else {
+            Err(P9xError::BadRequest(tail))
+        }
     }
 
     pub fn publishing_available(&self) -> bool {
@@ -1248,11 +2029,19 @@ impl KidsShortsBridge {
             return Err(P9xError::ServiceUnavailable("Motor de Shorts no disponible.".into()));
         }
         let account = payload["account"].as_str().unwrap_or("rotate");
-        if !matches!(account, "all" | "rotate") && !is_valid_channel(account) {
+        if !matches!(account, "all" | "rotate") && !self.is_valid_channel(account) {
             return Err(P9xError::BadRequest("Canal YouTube inválido.".into()));
         }
         let gate = self.worker_gate.clone().try_lock_owned()
             .map_err(|_| P9xError::Conflict("Ya hay una operación de Shorts en curso.".into()))?;
+        let removed_stale = self.cleanup_part_files(Some(Duration::from_secs(15 * 60)), None);
+        if removed_stale > 0 {
+            self.push_log(
+                "info",
+                &format!("Limpieza inicial: {removed_stale} archivo(s) .mp4.part huérfanos eliminados."),
+            );
+        }
+        let started_at = SystemTime::now();
         let job = serde_json::json!({
             "account": account, "queue": [account], "startedAt": Utc::now().to_rfc3339(),
             "template": payload["template"], "character": payload["character"],
@@ -1260,26 +2049,108 @@ impl KidsShortsBridge {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.is_producing = true;
+            inner.cancel_requested = false;
+            inner.production_started_at = Some(started_at);
             inner.current_job = Some(job.clone());
         }
         let bridge = self.clone();
         tokio::spawn(async move {
             let _gate = gate;
             let result = bridge.run_publishing_worker("produce", payload).await;
+            let was_cancelled = {
+                let inner = bridge.inner.lock().unwrap();
+                inner.cancel_requested
+            };
             let output = match result {
                 Ok(value) => value,
-                Err(error) => serde_json::json!({ "status": "error", "error": error.to_string() }),
+                Err(_error) if was_cancelled => {
+                    let since = started_at.checked_sub(Duration::from_secs(2));
+                    let removed = bridge.cleanup_part_files(Some(Duration::from_secs(15 * 60)), since);
+                    bridge.push_log(
+                        "warn",
+                        &format!("Producción Kids Shorts cancelada ({removed} .mp4.part limpiados)."),
+                    );
+                    serde_json::json!({
+                        "status": "cancelled",
+                        "error": "Producción cancelada por el usuario.",
+                        "finishedAt": Utc::now().to_rfc3339(),
+                    })
+                }
+                Err(error) => {
+                    bridge.push_log("error", &format!("Error en producción Kids Shorts: {error}"));
+                    serde_json::json!({
+                        "status": "error",
+                        "error": error.to_string(),
+                        "finishedAt": Utc::now().to_rfc3339(),
+                    })
+                }
             };
             {
                 let mut inner = bridge.inner.lock().unwrap();
                 inner.current_job = None;
                 inner.is_producing = false;
+                inner.cancel_requested = false;
+                inner.production_started_at = None;
                 inner.last_result = Some(output);
             }
             bridge.emit_state();
         });
         self.emit_state();
         Ok(job)
+    }
+
+    pub async fn cancel_production(&self) -> P9xResult<serde_json::Value> {
+        let (pid, started_at, is_producing) = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.is_producing && inner.active_worker_pid.is_none() {
+                return Ok(serde_json::json!({
+                    "ok": true,
+                    "cancelled": false,
+                    "message": "No hay ninguna producción de Shorts en curso.",
+                }));
+            }
+            inner.cancel_requested = true;
+            (inner.active_worker_pid, inner.production_started_at, inner.is_producing)
+        };
+
+        if let Some(pgid) = pid {
+            signal_process_group(pgid, "-TERM");
+            for _ in 0..15 {
+                let still_running = {
+                    let inner = self.inner.lock().unwrap();
+                    inner.active_worker_pid == Some(pgid)
+                };
+                if !still_running {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            let still_running = {
+                let inner = self.inner.lock().unwrap();
+                inner.active_worker_pid == Some(pgid)
+            };
+            if still_running {
+                signal_process_group(pgid, "-KILL");
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+        } else if is_producing {
+            // Worker not yet spawned or already finishing; wait briefly for cancel flag to apply
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let since = started_at.and_then(|t| t.checked_sub(Duration::from_secs(2)));
+        let removed_parts = self.cleanup_part_files(Some(Duration::from_secs(15 * 60)), since);
+        self.push_log(
+            "warn",
+            &format!("Solicitud de cancelación aplicada ({removed_parts} archivo(s) .mp4.part eliminados)."),
+        );
+        self.emit_state();
+        Ok(serde_json::json!({
+            "ok": true,
+            "cancelled": true,
+            "removedPartFiles": removed_parts,
+            "message": "Producción de Kids Shorts cancelada.",
+        }))
     }
 
     pub async fn publish_existing(&self, action: &str, payload: serde_json::Value) -> P9xResult<serde_json::Value> {
@@ -1291,6 +2162,101 @@ impl KidsShortsBridge {
         let result = self.run_publishing_worker(action, payload).await?;
         self.emit_state();
         Ok(result)
+    }
+
+    /// Attempts to upload an external MP4 via `youtube_publisher.py` (OAuth2 Data API v3).
+    pub async fn upload_external_mp4_via_oauth(
+        &self,
+        video_path: &Path,
+        account: &str,
+        title: &str,
+        description: &str,
+        tags: &[String],
+        privacy: &str,
+    ) -> P9xResult<serde_json::Value> {
+        let cid = account.trim().to_ascii_lowercase();
+        if !self.is_valid_channel(&cid) {
+            return Err(P9xError::BadRequest("Canal YouTube inválido.".into()));
+        }
+        let scripts_dir = self.base_dir.join("scripts");
+        let pub_script = scripts_dir.join("youtube_publisher.py");
+        if !pub_script.is_file() {
+            return Err(P9xError::FailedDependency(
+                "No se encontró youtube_publisher.py para publicación OAuth2.".into(),
+            ));
+        }
+        let safe_privacy = match privacy {
+            "unlisted" | "private" => privacy,
+            _ => "public",
+        };
+        let mut args = vec![
+            pub_script.to_string_lossy().to_string(),
+            "--video".into(),
+            video_path.to_string_lossy().to_string(),
+            "--account".into(),
+            cid.clone(),
+            "--privacy".into(),
+            safe_privacy.into(),
+        ];
+        if !title.trim().is_empty() {
+            args.push("--title".into());
+            args.push(title.chars().take(100).collect());
+        }
+        if !description.trim().is_empty() {
+            args.push("--description".into());
+            args.push(description.chars().take(4000).collect());
+        }
+        if !tags.is_empty() {
+            args.push("--tags".into());
+            args.push(tags.join(","));
+        }
+
+        let output = tokio::time::timeout(
+            Duration::from_secs(240),
+            tokio::process::Command::new("/usr/bin/python3")
+                .args(&args)
+                .current_dir(&self.base_dir)
+                .env("PYTHONPATH", &scripts_dir)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| P9xError::ServiceUnavailable("La subida OAuth2 a YouTube excedió el tiempo permitido.".into()))?
+        .map_err(|e| P9xError::ServiceUnavailable(format!("No se pudo ejecutar youtube_publisher.py: {e}")))?;
+
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let Some(idx) = combined.rfind("PUBLISH_RESULT:") else {
+            return Err(P9xError::BadGateway(
+                "youtube_publisher.py no devolvió PUBLISH_RESULT.".into(),
+            ));
+        };
+        let json_line = combined[idx + "PUBLISH_RESULT:".len()..]
+            .trim()
+            .lines()
+            .next()
+            .unwrap_or_default();
+        let parsed: serde_json::Value = serde_json::from_str(json_line)
+            .map_err(|_| P9xError::BadGateway("PUBLISH_RESULT devolvió JSON inválido.".into()))?;
+        let st = parsed["status"].as_str().unwrap_or("error");
+        let log_lvl = if st == "success" {
+            "ok"
+        } else if st == "simulated" {
+            "warn"
+        } else {
+            "error"
+        };
+        self.push_log(
+            log_lvl,
+            &format!(
+                "Subida YouTube OAuth2 ({cid}): status={st} video_id={}",
+                parsed["video_id"].as_str().unwrap_or("")
+            ),
+        );
+        Ok(parsed)
     }
 
     /// Check if any scheduled slot is due right now (called by background scheduler).
@@ -1306,17 +2272,19 @@ impl KidsShortsBridge {
         }
         let today = local_date_key();
         if g.triggered_slots_date != today {
-            g.triggered_slots_date = today;
+            g.triggered_slots_date = today.clone();
             g.triggered_slots_today.clear();
         }
         let now = Local::now();
         let hhmm = format!("{:02}:{:02}", now.hour(), now.minute());
-        for slot in g.settings.schedule.clone() {
+        let jitter = g.settings.jitter_min;
+        for (idx, slot) in g.settings.schedule.clone().into_iter().enumerate() {
             if !slot.enabled {
                 continue;
             }
+            let effective = effective_slot_time_for_date(&slot, idx, &today, jitter);
             let key = format!("{}@{}", slot.time, slot.account);
-            if slot.time == hhmm && !g.triggered_slots_today.contains(&key) {
+            if effective == hhmm && !g.triggered_slots_today.contains(&key) {
                 g.triggered_slots_today.insert(key);
                 g.last_scheduled_run = Some(Instant::now());
                 return Some(slot);
@@ -1371,7 +2339,7 @@ impl KidsShortsBridge {
         }
         for field in ["name", "game", "channel", "role"] {
             if let Some(value) = body[field].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                if (field == "channel" && !is_valid_channel(value)) || (field == "role" && !matches!(value, "hero" | "monster")) {
+                if (field == "channel" && !self.is_valid_channel(value)) || (field == "role" && !matches!(value, "hero" | "monster")) {
                     return Err(P9xError::BadRequest(format!("{field} inválido.")));
                 }
                 args.push(format!("--{field}={value}"));
@@ -1429,21 +2397,170 @@ impl KidsShortsBridge {
     }
 
     pub fn get_state_snapshot(&self) -> serde_json::Value {
-        let g = self.inner.lock().unwrap();
+        let (is_producing, current_job, last_result, settings, logs) = {
+            let g = self.inner.lock().unwrap();
+            (
+                g.is_producing,
+                g.current_job.clone(),
+                g.last_result.clone(),
+                g.settings.clone(),
+                g.logs.iter().rev().take(40).cloned().collect::<Vec<_>>(),
+            )
+        };
+
+        let history = self.parse_history_entries();
+        let raw_oauth = self.read_oauth_raw();
+        let mut account_stats: HashMap<String, usize> = self
+            .known_channels(&raw_oauth)
+            .into_iter()
+            .map(|c| (c.id, 0))
+            .collect();
+        let mut template_stats: HashMap<String, usize> = HashMap::new();
+        let today_prefix = local_date_key();
+        let mut produced_today = 0usize;
+
+        for entry in &history {
+            if !entry.account.is_empty() {
+                *account_stats.entry(entry.account.clone()).or_insert(0) += 1;
+            }
+            if !entry.template.is_empty() {
+                *template_stats.entry(entry.template.clone()).or_insert(0) += 1;
+            }
+            if entry.date.starts_with(&today_prefix) {
+                produced_today += 1;
+            }
+        }
+
         let videos = self.list_output_videos();
+        let oauth_channels = self.get_oauth_summary();
+        let pending_upload_count = videos
+            .iter()
+            .filter(|v| {
+                let st = v.status.to_ascii_lowercase();
+                matches!(
+                    st.as_str(),
+                    "simulated" | "oauth_expired" | "local_only" | "quota_exceeded"
+                ) || v.youtube_video_id.starts_with("simulated")
+                    || v.youtube_video_id.starts_with("oauth_expired")
+            })
+            .count();
+        let oauth_expired_count = oauth_channels
+            .iter()
+            .filter(|c| c.get("oauthExpired").and_then(|v| v.as_bool()) == Some(true))
+            .count();
+        let quota_blocked_count = oauth_channels
+            .iter()
+            .filter(|c| c.get("quotaBlocked").and_then(|v| v.as_bool()) == Some(true))
+            .count();
+
+        let structured_history_count = std::fs::read_to_string(self.data_dir.join("production_history.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.as_array().map(Vec::len))
+            .unwrap_or(history.len());
+
+        let now = Local::now();
+        let now_hhmm = format!("{:02}:{:02}", now.hour(), now.minute());
+        let enriched_schedule: Vec<serde_json::Value> = settings
+            .schedule
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| {
+                let effective = effective_slot_time_for_date(slot, idx, &today_prefix, settings.jitter_min);
+                serde_json::json!({
+                    "time": slot.time,
+                    "account": slot.account,
+                    "template": slot.template,
+                    "enabled": slot.enabled,
+                    "effectiveTime": effective,
+                })
+            })
+            .collect();
+
+        let mut enabled_slots: Vec<&serde_json::Value> = enriched_schedule
+            .iter()
+            .filter(|s| s.get("enabled").and_then(|v| v.as_bool()) != Some(false))
+            .collect();
+        enabled_slots.sort_by(|a, b| {
+            let ea = a
+                .get("effectiveTime")
+                .or_else(|| a.get("time"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let eb = b
+                .get("effectiveTime")
+                .or_else(|| b.get("time"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            ea.cmp(eb)
+        });
+        let next_slot = enabled_slots
+            .iter()
+            .copied()
+            .find(|s| {
+                let eff = s
+                    .get("effectiveTime")
+                    .or_else(|| s.get("time"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                eff > now_hhmm.as_str()
+            })
+            .or_else(|| enabled_slots.first().copied());
+        let next_slot_info = next_slot.map(|s| {
+            let eff = s
+                .get("effectiveTime")
+                .or_else(|| s.get("time"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            serde_json::json!({
+                "time": s.get("time").and_then(|v| v.as_str()).unwrap_or(""),
+                "effectiveTime": eff,
+                "account": s.get("account").and_then(|v| v.as_str()).unwrap_or(""),
+                "tomorrow": eff <= now_hhmm.as_str(),
+            })
+        });
+
+        let mut settings_json = serde_json::to_value(&settings).unwrap_or_default();
+        if let Some(obj) = settings_json.as_object_mut() {
+            obj.insert("schedule".into(), serde_json::Value::Array(enriched_schedule));
+        }
+
+        let recent_history: Vec<&KidsHistoryEntry> = history.iter().rev().take(20).collect();
+
         serde_json::json!({
             "available": self.base_dir.exists(),
+            "baseDir": self.base_dir,
             "publishingAvailable": self.publishing_available(),
-            "isProducing": g.is_producing,
-            "currentJob": g.current_job,
-            "lastResult": g.last_result,
-            "settings": g.settings,
+            "isProducing": is_producing,
+            "currentJob": current_job,
+            "lastResult": last_result,
+            "settings": settings_json,
+            "nextSlotInfo": next_slot_info,
+            "antiBot": {
+                "jitterMin": settings.jitter_min,
+                "minGlobalGapMin": settings.min_global_gap_min,
+                "thumbnailsDisabled": true,
+                "delayedCommentSec": "45-135",
+                "structuredHistoryCount": structured_history_count,
+                "structuredHistoryMax": 600,
+                "quotaBlockedCount": quota_blocked_count,
+            },
+            "nextRotationAccount": self.get_next_rotation_account(&history),
+            "totalProduced": history.len(),
+            "producedToday": produced_today,
+            "pendingUploadCount": pending_upload_count,
+            "oauthExpiredCount": oauth_expired_count,
+            "quotaBlockedCount": quota_blocked_count,
+            "accountStats": account_stats,
+            "templateStats": template_stats,
             "googleApp": self.get_google_app_summary(),
-            "channels": self.get_oauth_summary(),
+            "channels": oauth_channels,
             "templates": KIDS_SHORTS_TEMPLATES,
+            "characters": self.get_all_characters(),
             "trendingCharacters": self.trending_characters(),
             "videos": videos,
-            "logs": g.logs.iter().rev().take(40).rev().collect::<Vec<_>>(),
+            "recentHistory": recent_history,
+            "logs": logs,
         })
     }
 
@@ -1583,6 +2700,190 @@ mod tests {
             .unwrap();
         assert_eq!(ck["count"], 2);
         bridge.delete_zendriver_cookies("hades").unwrap();
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_kids_shorts_snapshot_videos_jitter_and_projection() {
+        let tmp = std::env::temp_dir().join(format!("p9x_kids_snap_{}", uuid::Uuid::new_v4()));
+        let kids_base = tmp.join("kids_base");
+        std::fs::create_dir_all(kids_base.join("config")).unwrap();
+        std::fs::create_dir_all(kids_base.join("data")).unwrap();
+        std::fs::create_dir_all(kids_base.join("output")).unwrap();
+
+        let mut paths = AppPaths::new(&tmp);
+        paths.kids_shorts_base_dir = kids_base.clone();
+        let bridge = KidsShortsBridge::new(&paths, EventBus::default(), None);
+
+        // 1. Deterministic jitter parity
+        let slot = ScheduleSlot {
+            time: "14:05".into(),
+            account: "hades".into(),
+            template: String::new(),
+            enabled: true,
+        };
+        assert_eq!(effective_slot_time_for_date(&slot, 0, "2026-12-14", 0), "14:05");
+        let eff_a = effective_slot_time_for_date(&slot, 0, "2026-12-14", 14);
+        let eff_b = effective_slot_time_for_date(&slot, 0, "2026-12-14", 14);
+        assert_eq!(eff_a, eff_b);
+        let eff_min: u32 = eff_a.split(':').nth(1).unwrap().parse().unwrap();
+        assert_ne!(eff_min % 15, 0);
+
+        // 2. OAuth accounts including expired channel + dynamic channel + quota breaker
+        let future_quota = (Utc::now() + chrono::Duration::hours(4)).to_rfc3339();
+        let oauth_raw = serde_json::json!({
+            "hades": {
+                "channel_name": "Hades Terror",
+                "client_id": "1234567890-hades.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-topsecret-hades",
+                "refresh_token": "1//refresh-hades-secret",
+                "access_token": "ya29.access-hades-secret",
+                "oauth_expired": false,
+                "youtube_channel_id": "UC_HADES",
+                "youtube_title": "Hades VKS",
+                "youtube_handle": "@hadesvks",
+                "subscriber_count": 12
+            },
+            "angel": {
+                "channel_name": "Angel Speedrun",
+                "client_id": "1234567890-angel.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-topsecret-angel",
+                "refresh_token": "1//refresh-angel-secret",
+                "access_token": "",
+                "oauth_expired": true,
+                "last_oauth_error": "Google rechazó el token de renovación. Reconecta el canal.",
+                "quota_blocked_until": future_quota,
+                "last_quota_error": "HTTP 403 quotaExceeded",
+                "youtube_title": "Angel VKS",
+                "youtube_handle": "@angelvks"
+            },
+            "nova_kids": {
+                "channel_name": "Nova Gamer",
+                "client_id": "1234567890-nova.apps.googleusercontent.com",
+                "client_secret": "GOCSPX-topsecret-nova",
+                "refresh_token": "1//refresh-nova-secret",
+                "oauth_expired": false,
+                "youtube_title": "Nova Gamer YT",
+                "youtube_handle": "@novagamer"
+            }
+        });
+        bridge
+            .write_oauth_raw(oauth_raw.as_object().unwrap())
+            .unwrap();
+        assert!(bridge.is_valid_channel("nova_kids"));
+        bridge
+            .save_zendriver_cookies("hades", "SID=abc123; SAPISID=xyz789")
+            .unwrap();
+
+        // 3. Dynamic character + history + output video + stale part file
+        std::fs::write(
+            kids_base.join("data/dynamic_characters.json"),
+            serde_json::json!({
+                "dyn_hero": { "name": "Dyn Hero", "game": "Roblox", "channel": "hades" }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let today = local_date_key();
+        std::fs::write(
+            kids_base.join("historial_basura.md"),
+            format!(
+                "Fecha: {today} 10:00:00 | Cuenta: hades | Plantilla: shadow_guess | Personaje: roblox_seek | Video: short_shadow_guess_hades_1.mp4 | QA: 9/10 | Status: simulated | Título: Sombra de Seek\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            kids_base.join("output/short_shadow_guess_hades_1.mp4"),
+            b"fake-mp4-bytes",
+        )
+        .unwrap();
+        std::fs::write(
+            kids_base.join("output/short_shadow_guess_hades_1.mp4.meta.json"),
+            serde_json::json!({
+                "title": "Sombra de Seek #Shorts",
+                "account": "hades",
+                "template": "shadow_guess",
+                "character": "roblox_seek",
+                "game": "Roblox Doors",
+                "hook_text": "¿Quién es esta sombra?",
+                "reveal_text": "¡Era Seek!",
+                "description": "Comenta abajo #Shorts",
+                "vlm_score": 9,
+                "upload_status": "simulated",
+                "youtube_video_id": "simulated_hades_short",
+                "created_at": "2026-12-14T10:00:00Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            kids_base.join("output/orphaned.mp4.part"),
+            b"partial",
+        )
+        .unwrap();
+
+        let snap = bridge.get_state_snapshot();
+        assert_eq!(snap["totalProduced"], 1);
+        assert_eq!(snap["producedToday"], 1);
+        assert_eq!(snap["pendingUploadCount"], 1);
+        assert_eq!(snap["oauthExpiredCount"], 1);
+        assert_eq!(snap["quotaBlockedCount"], 1);
+        assert_eq!(snap["accountStats"]["hades"], 1);
+        assert_eq!(snap["templateStats"]["shadow_guess"], 1);
+        assert_eq!(snap["nextRotationAccount"], "angel");
+        assert!(snap["nextSlotInfo"].is_object());
+        assert!(snap["antiBot"]["structuredHistoryMax"] == 600);
+        assert!(snap["settings"]["schedule"][0]["effectiveTime"].is_string());
+
+        let chars = snap["characters"].as_array().unwrap();
+        assert!(chars.len() >= 26);
+        assert!(chars.iter().any(|c| c["id"] == "dyn_hero" && c["dynamic"] == true));
+
+        let vids = snap["videos"].as_array().unwrap();
+        assert_eq!(vids.len(), 1);
+        assert_eq!(vids[0]["url"], "/kids-shorts-videos/short_shadow_guess_hades_1.mp4");
+        assert_eq!(vids[0]["videoUrl"], vids[0]["url"]);
+        assert_eq!(vids[0]["status"], "simulated");
+        assert_eq!(vids[0]["uploadStatus"], "simulated");
+        assert_eq!(vids[0]["game"], "Roblox Doors");
+        assert_eq!(vids[0]["vlmScore"], "9/10");
+        assert_eq!(vids[0]["hookText"], "¿Quién es esta sombra?");
+        assert_eq!(vids[0]["description"], "Comenta abajo #Shorts");
+        assert_eq!(vids[0]["thumbUrl"], "");
+
+        let channels = snap["channels"].as_array().unwrap();
+        let hades = channels.iter().find(|c| c["id"] == "hades").unwrap();
+        assert_eq!(hades["zendriverCookieCount"], 2);
+        let angel = channels.iter().find(|c| c["id"] == "angel").unwrap();
+        assert_eq!(angel["oauthExpired"], true);
+        assert_eq!(angel["quotaBlocked"], true);
+        assert!(angel["lastOAuthError"].as_str().unwrap().contains("Reconecta"));
+        assert_eq!(angel["lastQuotaError"], "HTTP 403 quotaExceeded");
+        assert!(channels.iter().any(|c| c["id"] == "nova_kids"));
+
+        // 4. Unified AccountSafe projection (zero secrets leaked)
+        let projected = bridge.projected_youtube_accounts();
+        assert_eq!(projected.len(), 3);
+        let proj_json = serde_json::to_string(&projected).unwrap();
+        assert!(!proj_json.contains("GOCSPX-topsecret"));
+        assert!(!proj_json.contains("refresh-hades-secret"));
+        assert!(!proj_json.contains("ya29.access-hades-secret"));
+        let p_angel = projected.iter().find(|a| a.id == "yt-ks-angel").unwrap();
+        assert_eq!(p_angel.platform, "youtube");
+        assert!(!p_angel.verified);
+        assert_eq!(p_angel.extra["source"], "kids_shorts_oauth");
+        assert_eq!(p_angel.extra["oauthExpired"], true);
+        assert!(projected.iter().any(|a| a.id == "yt-ks-nova_kids"));
+
+        // 5. Recent .mp4.part cleanup on cancel leaves .mp4 intact
+        let removed = bridge.cleanup_part_files(
+            None,
+            Some(SystemTime::now().checked_sub(Duration::from_secs(60)).unwrap()),
+        );
+        assert_eq!(removed, 1);
+        assert!(!kids_base.join("output/orphaned.mp4.part").exists());
+        assert!(kids_base.join("output/short_shadow_guess_hades_1.mp4").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

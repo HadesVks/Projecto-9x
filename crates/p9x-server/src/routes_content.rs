@@ -52,6 +52,7 @@ pub fn router() -> Router<AppState> {
         .route("/api/kids-shorts/state", get(kids_state))
         .route("/api/kids-shorts/settings", patch(kids_settings))
         .route("/api/kids-shorts/produce", post(kids_produce))
+        .route("/api/kids-shorts/cancel", post(kids_cancel))
         .route("/api/kids-shorts/videos/{filename}", delete(kids_delete_video))
         .route("/api/kids-shorts/videos/{filename}/upload", post(kids_upload_video))
         .route("/api/kids-shorts/oauth", get(kids_oauth_get))
@@ -940,9 +941,15 @@ async fn youtube_oauth_callback(
         false
     };
     let (status, page) = if connected {
-        (StatusCode::OK, "<!doctype html><meta charset=utf-8><title>YouTube conectado</title><p>Canal conectado. Vuelve al panel y actualiza el estado.</p>")
+        (
+            StatusCode::OK,
+            "<!doctype html><meta charset=utf-8><title>YouTube conectado</title><p>Canal conectado. Vuelve al panel y actualiza el estado.</p><script>if(window.opener){try{window.opener.postMessage({type:'p9x_youtube_oauth_done',ok:true},'*');}catch(_){}}setTimeout(function(){try{window.close();}catch(_){}},1200);</script>",
+        )
     } else {
-        (StatusCode::BAD_REQUEST, "<!doctype html><meta charset=utf-8><title>Conexión YouTube</title><p>No se pudo completar la conexión. Inicia una nueva autorización desde el panel.</p>")
+        (
+            StatusCode::BAD_REQUEST,
+            "<!doctype html><meta charset=utf-8><title>Conexión YouTube</title><p>No se pudo completar la conexión. Inicia una nueva autorización desde el panel.</p><script>if(window.opener){try{window.opener.postMessage({type:'p9x_youtube_oauth_done',ok:false},'*');}catch(_){}}</script>",
+        )
     };
     (status, [(header::CACHE_CONTROL, "no-store"), (header::REFERRER_POLICY, "no-referrer")], Html(page))
 }
@@ -972,15 +979,25 @@ async fn remotion_produce(
     let voice = body.get("voice").and_then(|v| v.as_str());
     let dur = body.get("durationSec").and_then(|v| v.as_u64()).map(|n| n as u32);
     let style = body.get("stylePreset").and_then(|v| v.as_str());
-    let job = state
+    let _job = state
         .remotion
         .start_production(topic, account, voice, dur, style)?;
-    Ok(Json(serde_json::json!({ "ok": true, "job": job })))
+    let mut snapshot = serde_json::to_value(state.remotion.get_state()).unwrap_or_default();
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.insert("ok".into(), serde_json::json!(true));
+    }
+    Ok(Json(snapshot))
 }
 
 async fn remotion_cancel(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let res = state.remotion.cancel_production("Cancelado por el usuario");
-    Json(serde_json::to_value(res).unwrap_or_default())
+    let (cancelled, message) = state.remotion.cancel_production("Cancelado por el usuario");
+    let mut snapshot = serde_json::to_value(state.remotion.get_state()).unwrap_or_default();
+    if let Some(obj) = snapshot.as_object_mut() {
+        obj.insert("ok".into(), serde_json::json!(true));
+        obj.insert("cancelled".into(), serde_json::json!(cancelled));
+        obj.insert("message".into(), serde_json::json!(message));
+    }
+    Json(snapshot)
 }
 
 async fn kids_state(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -1005,12 +1022,19 @@ async fn kids_produce(
     Ok((StatusCode::ACCEPTED, Json(snapshot)))
 }
 
+async fn kids_cancel(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
+    let result = state.kids_shorts.cancel_production().await?;
+    Ok(kids_oauth_result(&state, result))
+}
+
 async fn kids_delete_video(
     State(state): State<AppState>,
     Path(filename): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let deleted = state.kids_shorts.delete_video(&filename)?;
-    Ok(Json(serde_json::json!({ "ok": true, "deleted": deleted })))
+    let mut resp = kids_oauth_result(&state, deleted.clone()).0;
+    resp["deleted"] = deleted;
+    Ok(Json(resp))
 }
 
 async fn kids_upload_video(
@@ -1091,9 +1115,84 @@ async fn kids_oauth_put_channel(
     Ok(kids_oauth_result(&state, serde_json::json!({ "channels": channels })))
 }
 
-async fn kids_analytics(State(state): State<AppState>) -> Json<serde_json::Value> {
-    let snap = state.yt_analytics.load_cached();
-    Json(serde_json::json!({ "ok": true, "analytics": snap }))
+async fn kids_analytics(
+    State(state): State<AppState>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let force_refresh = q
+        .get("refresh")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let snap_val: serde_json::Value = if force_refresh {
+        let _guard = state.yt_analytics_lock.lock().await;
+        let script = state.paths.root.join("youtube_analytics.py");
+        if !script.is_file() {
+            return Err(P9xError::FailedDependency(
+                "Falta youtube_analytics.py para refrescar analítica YouTube.".into(),
+            )
+            .into());
+        }
+        let venv = state.paths.root.join("venv/bin/python3");
+        let py_bin = if venv.is_file() {
+            venv
+        } else {
+            std::path::PathBuf::from("/usr/bin/python3")
+        };
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            tokio::process::Command::new(py_bin)
+                .arg(&script)
+                .arg("--refresh")
+                .current_dir(&state.paths.root)
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| P9xError::ServiceUnavailable("La analítica de YouTube excedió el tiempo permitido.".into()))?
+        .map_err(|e| P9xError::ServiceUnavailable(format!("No se pudo ejecutar youtube_analytics.py: {e}")))?;
+
+        if !output.status.success() {
+            let err_tail = String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("youtube_analytics.py falló")
+                .to_string();
+            return Err(P9xError::BadGateway(err_tail).into());
+        }
+        let parsed: serde_json::Value = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .rev()
+            .find_map(|line| serde_json::from_str(line).ok())
+            .ok_or_else(|| {
+                P9xError::BadGateway("youtube_analytics.py devolvió una respuesta inválida.".into())
+            })?;
+        if let Ok(typed) = serde_json::from_value::<p9x_stream::YouTubeAnalyticsSnapshot>(parsed.clone()) {
+            let _ = state.yt_analytics.save_snapshot(typed);
+        }
+        parsed
+    } else {
+        match state.yt_analytics.load_cached() {
+            Some(snap) => serde_json::to_value(snap).unwrap_or_default(),
+            None => serde_json::Value::Null,
+        }
+    };
+
+    let mut body = serde_json::Map::new();
+    if let Some(obj) = snap_val.as_object() {
+        for (k, v) in obj {
+            body.insert(k.clone(), v.clone());
+        }
+    } else {
+        body.insert("channels".into(), serde_json::json!([]));
+        body.insert(
+            "totals".into(),
+            serde_json::json!({ "subscribers": 0, "views": 0, "likes": 0, "comments": 0, "videos": 0 }),
+        );
+        body.insert("fromCache".into(), serde_json::json!(true));
+    }
+    body.insert("ok".into(), serde_json::json!(true));
+    body.insert("analytics".into(), snap_val);
+    Ok(Json(serde_json::Value::Object(body)))
 }
 
 async fn kids_trending_chars(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -1133,7 +1232,7 @@ async fn kids_zd_save_cookies(
 ) -> ApiResult<Json<serde_json::Value>> {
     let raw = body.get("cookies").and_then(|v| v.as_str()).unwrap_or("");
     let res = state.kids_shorts.save_zendriver_cookies(&channel_id, raw)?;
-    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+    Ok(kids_oauth_result(&state, res))
 }
 
 async fn kids_zd_verify(
@@ -1141,7 +1240,7 @@ async fn kids_zd_verify(
     Path(channel_id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let res = state.kids_shorts.verify_zendriver_cookies(&channel_id).await?;
-    Ok(Json(res))
+    Ok(kids_oauth_result(&state, res))
 }
 
 async fn kids_zd_delete_cookies(
@@ -1149,7 +1248,9 @@ async fn kids_zd_delete_cookies(
     Path(channel_id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let deleted = state.kids_shorts.delete_zendriver_cookies(&channel_id)?;
-    Ok(Json(serde_json::json!({ "ok": true, "deleted": deleted })))
+    let mut resp = kids_oauth_result(&state, deleted.clone()).0;
+    resp["deleted"] = deleted;
+    Ok(Json(resp))
 }
 
 #[derive(serde::Deserialize)]
@@ -1167,21 +1268,106 @@ async fn youtube_upload_clip(
     let _guard = state.growth_upload_lock.try_lock()
         .map_err(|_| P9xError::Conflict("Ya hay una subida manual en curso.".into()))?;
     let (clip, video_path) = state.growth.clip_for_upload(&id)?;
-    let cookies_path = state.kids_shorts.zendriver_cookies_path(&body.account)?;
-    if !cookies_path.is_file() {
-        return Err(P9xError::FailedDependency("Falta la sesión YouTube del canal seleccionado.".into()).into());
-    }
+    let privacy = p9x_stealth::YouTubePrivacy::parse(&body.privacy)?;
+    let privacy_str = match privacy {
+        p9x_stealth::YouTubePrivacy::Unlisted => "unlisted",
+        p9x_stealth::YouTubePrivacy::Private => "private",
+        p9x_stealth::YouTubePrivacy::Public => "public",
+    };
     let title = [&clip.hook_text, &clip.source_title].into_iter()
         .find(|text| !text.trim().is_empty())
         .map(|text| text.chars().take(86).collect::<String>())
         .unwrap_or_else(|| "Clip".into());
+    let full_title = format!("{title} #Shorts");
+    let tags: Vec<String> = clip
+        .hashtags
+        .into_iter()
+        .map(|tag| tag.trim_start_matches('#').to_string())
+        .collect();
+
+    // 1. Prefer official OAuth2 upload when channel has active non-expired, non-quota-blocked OAuth2.
+    let account_lc = body.account.trim().to_ascii_lowercase();
+    let ch_summary = state
+        .kids_shorts
+        .get_oauth_summary()
+        .into_iter()
+        .find(|c| c["id"].as_str() == Some(account_lc.as_str()));
+    let oauth_ready = ch_summary.as_ref().is_some_and(|c| {
+        c["connected"] == true && c["oauthExpired"] != true && c["quotaBlocked"] != true
+    });
+    let mut oauth_err: Option<P9xError> = None;
+    if oauth_ready
+        && state
+            .kids_shorts
+            .base_dir
+            .join("scripts/youtube_publisher.py")
+            .is_file()
+    {
+        match state
+            .kids_shorts
+            .upload_external_mp4_via_oauth(
+                &video_path,
+                &account_lc,
+                &full_title,
+                &clip.caption,
+                &tags,
+                privacy_str,
+            )
+            .await
+        {
+            Ok(mut res)
+                if res["status"].as_str() == Some("success")
+                    && res["video_id"].as_str().is_some_and(|s| !s.is_empty()) =>
+            {
+                res["ok"] = serde_json::json!(true);
+                if res.get("engine").is_none() {
+                    res["engine"] = serde_json::json!("oauth2");
+                }
+                return Ok(Json(serde_json::json!({
+                    "ok": true,
+                    "success": true,
+                    "result": res
+                })));
+            }
+            Ok(res) => {
+                let err_msg = res["error"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Subida OAuth2 no completada");
+                state.kids_shorts.push_log(
+                    "warn",
+                    &format!("Subida OAuth2 falló para '{account_lc}' ({err_msg}); intentando respaldo Zendriver."),
+                );
+                oauth_err = Some(P9xError::BadGateway(err_msg.to_string()));
+            }
+            Err(err) => {
+                state.kids_shorts.push_log(
+                    "warn",
+                    &format!("Subida OAuth2 falló para '{account_lc}' ({err}); intentando respaldo Zendriver."),
+                );
+                oauth_err = Some(err);
+            }
+        }
+    }
+
+    // 2. Fallback to Zendriver YouTube Studio cookies.
+    let cookies_path = state.kids_shorts.zendriver_cookies_path(&account_lc)?;
+    if !cookies_path.is_file() {
+        if let Some(err) = oauth_err {
+            return Err(err.into());
+        }
+        return Err(P9xError::FailedDependency(
+            "Falta la sesión YouTube (OAuth2 vigente o cookies Zendriver) del canal seleccionado.".into(),
+        )
+        .into());
+    }
     let options = p9x_stealth::YouTubeUploadOptions {
         cookies_path,
         video_path,
-        title: format!("{title} #Shorts"),
+        title: full_title,
         description: clip.caption,
-        tags: clip.hashtags.into_iter().map(|tag| tag.trim_start_matches('#').to_string()).collect(),
-        privacy: p9x_stealth::YouTubePrivacy::parse(&body.privacy)?,
+        tags,
+        privacy,
         made_for_kids: false,
     };
     let result = p9x_stealth::upload_video_to_youtube(&options).await;
