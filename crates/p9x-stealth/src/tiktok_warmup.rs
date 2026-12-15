@@ -23,7 +23,7 @@ use tracing::info;
 
 use crate::cdp::{CdpBrowserOptions, CdpCookieParam, CdpTab, StealthBrowser};
 use crate::tiktok_uploader::{
-    browser_tz_locale_for_cookies, is_captcha_text, load_tiktok_cookies,
+    browser_tz_locale_for_route, is_captcha_text, load_tiktok_cookies,
 };
 
 pub const FORYOU_URL: &str = "https://www.tiktok.com/foryou";
@@ -63,6 +63,28 @@ pub const GENERAL_QUERIES: &[&str] = &[
     "videos entretenidos",
     "curiosidades sorprendentes",
     "historias reales cortas",
+];
+
+pub const GENERAL_QUERIES_EN: &[&str] = &[
+    "plot twist stories",
+    "unexpected ending",
+    "interesting facts",
+    "short storytime",
+    "viral moments",
+    "satisfying clips",
+    "wild plot twist",
+    "daily curiosities",
+];
+
+pub const GENERAL_COMMENTS_EN: &[&str] = &[
+    "Did not see that ending coming",
+    "That plot twist was wild",
+    "Watched this all the way through",
+    "Actually really good clip",
+    "Wait I need part 2 right now",
+    "That timing was unreal",
+    "Honestly made my day",
+    "The reaction at the end got me",
 ];
 
 pub const CDRAMA_COMMENTS: &[&str] = &[
@@ -237,12 +259,26 @@ pub fn niche_queries(niche: &str) -> &'static [&'static str] {
     }
 }
 
+pub fn niche_queries_for_locale(niche: &str, locale: &str) -> &'static [&'static str] {
+    if locale.to_ascii_lowercase().starts_with("en") && normalize_niche(niche) == "general" {
+        return GENERAL_QUERIES_EN;
+    }
+    niche_queries(niche)
+}
+
 pub fn niche_comments(niche: &str) -> &'static [&'static str] {
     match normalize_niche(niche) {
         "cdrama" => CDRAMA_COMMENTS,
         "gaming" => GAMING_COMMENTS,
         _ => GENERAL_COMMENTS,
     }
+}
+
+pub fn niche_comments_for_locale(niche: &str, locale: &str) -> &'static [&'static str] {
+    if locale.to_ascii_lowercase().starts_with("en") {
+        return GENERAL_COMMENTS_EN;
+    }
+    niche_comments(niche)
 }
 
 fn forbidden_comment_re() -> &'static Regex {
@@ -544,6 +580,7 @@ async fn human_type_text(tab: &CdpTab, text: &str, allow_typo: bool) {
 async fn pick_comment_from_llm(
     video_desc: &str,
     niche: &str,
+    locale: &str,
     used: &HashSet<String>,
 ) -> Option<String> {
     if std::env::var("P9X_WARMUP_LLM").ok().as_deref() == Some("0") {
@@ -561,16 +598,22 @@ async fn pick_comment_from_llm(
     }
     let llm_url =
         std::env::var("P9X_LLM_URL").unwrap_or_else(|_| DEFAULT_LLM_CHAT_URL.to_string());
+    let is_en = locale.to_ascii_lowercase().starts_with("en");
+    let sys_prompt = if is_en {
+        "You are a real TikTok viewer writing a casual reaction in English. 3 to 9 words. No hashtags, no links, no spam, no follow requests. Return only the comment text without quotes."
+    } else {
+        "Eres un espectador real en TikTok escribiendo una reacción casual en español. Entre 3 y 9 palabras. Cero hashtags, cero enlaces, cero spam, sin pedir seguidores. Devuelve únicamente el texto del comentario sin comillas."
+    };
     let payload = json!({
         "model": "local",
         "messages": [
             {
                 "role": "system",
-                "content": "Eres un espectador real en TikTok escribiendo una reacción casual en español. Entre 3 y 9 palabras. Cero hashtags, cero enlaces, cero spam, sin pedir seguidores. Devuelve únicamente el texto del comentario sin comillas."
+                "content": sys_prompt
             },
             {
                 "role": "user",
-                "content": format!("Nicho: {niche}. Descripción del video: {snippet}\nComentario natural:")
+                "content": format!("Niche: {niche}. Video description: {snippet}\nNatural comment:")
             }
         ],
         "temperature": 0.88,
@@ -615,31 +658,41 @@ async fn pick_comment_from_llm(
     Some(cleaned)
 }
 
-async fn select_comment(niche: &str, video_desc: &str, used: &mut HashSet<String>) -> String {
-    if let Some(llm_txt) = pick_comment_from_llm(video_desc, niche, used).await {
+async fn select_comment(
+    niche: &str,
+    locale: &str,
+    video_desc: &str,
+    used: &mut HashSet<String>,
+) -> String {
+    if let Some(llm_txt) = pick_comment_from_llm(video_desc, niche, locale, used).await {
         used.insert(llm_txt.clone());
         return llm_txt;
     }
-    let pool = niche_comments(niche);
+    let pool = niche_comments_for_locale(niche, locale);
+    let fallback_pool = if locale.to_ascii_lowercase().starts_with("en") {
+        GENERAL_COMMENTS_EN
+    } else {
+        GENERAL_COMMENTS
+    };
     let mut candidates: Vec<&str> = pool
         .iter()
         .copied()
         .filter(|c| !used.contains(*c))
         .collect();
     if candidates.is_empty() {
-        candidates = GENERAL_COMMENTS
+        candidates = fallback_pool
             .iter()
             .copied()
             .filter(|c| !used.contains(*c))
             .collect();
     }
     if candidates.is_empty() {
-        candidates = GENERAL_COMMENTS.to_vec();
+        candidates = fallback_pool.to_vec();
     }
     let chosen = candidates
         .choose(&mut rand::thread_rng())
         .copied()
-        .unwrap_or("Qué buen video la verdad")
+        .unwrap_or(fallback_pool[0])
         .to_string();
     used.insert(chosen.clone());
     chosen
@@ -783,6 +836,7 @@ struct WarmupState {
     run_id: String,
     requested_route: &'static str,
     effective_route: Option<&'static str>,
+    session_locale: &'static str,
     interactions: InteractionMetrics,
     handle: String,
     intensity: WarmupIntensity,
@@ -813,6 +867,7 @@ impl WarmupState {
             run_id: uuid::Uuid::new_v4().simple().to_string(),
             requested_route: "direct",
             effective_route: None,
+            session_locale: "es-DO",
             interactions: InteractionMetrics::default(),
             handle,
             intensity,
@@ -894,6 +949,22 @@ struct CaptchaDetection {
 }
 
 fn default_diag_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("P9X_WARMUP_DIAG_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(root) = std::env::var("P9X_ROOT") {
+        let trimmed = root.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("data").join("warmup_diag");
+        }
+    }
+    let local_data = PathBuf::from("data");
+    if local_data.is_dir() {
+        return local_data.join("warmup_diag");
+    }
     std::env::temp_dir().join("p9x-warmup-diag")
 }
 
@@ -971,7 +1042,9 @@ async fn detect_captcha_with_diag(
                 };
                 const directSels = [
                     'iframe[src*="captcha"]',
-                    'iframe[src*="verify"]',
+                    'iframe[src*="secsdk"]',
+                    'iframe[src*="verifycenter"]',
+                    'iframe[src*="ttwid"][src*="verify"]',
                     '[id*="captcha-verify"]',
                     '.captcha_verify_container',
                     '.secsdk-captcha-wrapper',
@@ -1921,8 +1994,57 @@ fn format_browser_launch_error(err: &p9x_core::P9xError) -> (&'static str, Strin
     }
 }
 
+async fn click_link_by_href_in_dom(
+    tab: &CdpTab,
+    mouse: &mut MouseTracker,
+    href_substr: &str,
+) -> bool {
+    let needle = json!(href_substr);
+    let expr = format!(
+        r#"(() => {{
+            const needle = {needle};
+            const vh = window.innerHeight || 900;
+            const vw = window.innerWidth || 1366;
+            for (const a of document.querySelectorAll('a[href]')) {{
+                const href = a.href || a.getAttribute('href') || '';
+                if (!href.includes(needle)) continue;
+                const r = a.getBoundingClientRect();
+                if (r.width < 12 || r.height < 12) continue;
+                if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) {{
+                    a.scrollIntoView({{ block: 'center', behavior: 'instant' }});
+                }}
+                const r2 = a.getBoundingClientRect();
+                if (r2.width >= 12 && r2.height >= 12 && r2.bottom > 0 && r2.top < vh) {{
+                    return {{ found: true, x: r2.left + r2.width / 2, y: r2.top + r2.height / 2 }};
+                }}
+            }}
+            return {{ found: false }};
+        }})()"#
+    );
+    let pos = tab.evaluate(&expr).await.unwrap_or(Value::Null);
+    if pos.get("found").and_then(Value::as_bool) == Some(true)
+        && let (Some(x), Some(y)) = (
+            pos.get("x").and_then(Value::as_f64),
+            pos.get("y").and_then(Value::as_f64),
+        )
+    {
+        mouse.click_at(tab, x, y).await;
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
 pub(crate) fn warmup_browser_options(cookies: Vec<CdpCookieParam>) -> CdpBrowserOptions {
-    let (tz, locale) = browser_tz_locale_for_cookies(&cookies);
+    let (tz, locale) = crate::tiktok_uploader::browser_tz_locale_for_cookies(&cookies);
+    warmup_browser_options_with_locale(cookies, tz, locale)
+}
+
+pub(crate) fn warmup_browser_options_with_locale(
+    cookies: Vec<CdpCookieParam>,
+    tz: &str,
+    locale: &str,
+) -> CdpBrowserOptions {
     CdpBrowserOptions {
         cookies,
         timezone_id: Some(tz.to_string()),
@@ -1970,8 +2092,14 @@ async fn run_warmup_inner(cfg: WarmupConfig) -> WarmupResult {
     let hard_deadline = soft_deadline + Duration::from_secs(45);
     let mut mouse = MouseTracker::default();
 
+    let (tz, locale, geo_warn) = browser_tz_locale_for_route(&loaded.cookies, cfg.require_vpn, None);
+    state.session_locale = locale;
+    if let Some(w) = geo_warn {
+        state.warn(w);
+    }
+
     let browser = match StealthBrowser::launch_persistent(
-        warmup_browser_options(loaded.cookies),
+        warmup_browser_options_with_locale(loaded.cookies, tz, locale),
         profile,
     )
     .await
@@ -2127,7 +2255,8 @@ async fn run_phase_fyp(
         return Some(abort);
     }
     if !tab.current_url().await.to_ascii_lowercase().contains("/foryou") {
-        if tab.navigate(FORYOU_URL).await.is_err() {
+        let clicked_spa = click_link_by_href_in_dom(tab, mouse, "/foryou").await;
+        if !clicked_spa && tab.navigate(FORYOU_URL).await.is_err() {
             return Some(("network_error", "No se pudo navegar al feed.".into()));
         }
         let ms = rand::thread_rng().gen_range(2500..=4000);
@@ -2241,7 +2370,9 @@ async fn run_phase_fyp(
             && rand::thread_rng().r#gen::<f64>() < prof.comment_prob
             && Instant::now() + Duration::from_secs(16) < hard_deadline
         {
-            let comment_txt = select_comment(cfg.niche, &desc, &mut state.used_comments).await;
+            let comment_txt =
+                select_comment(cfg.niche, state.session_locale, &desc, &mut state.used_comments)
+                    .await;
             if state.interactions.record("comment", try_comment_current_video(tab, mouse, &comment_txt).await, "posted") {
                 state.comments_posted += 1;
 
@@ -2288,7 +2419,7 @@ async fn run_phase_search(
     }
 
     let queries: Vec<&str> = {
-        let mut q = niche_queries(cfg.niche).to_vec();
+        let mut q = niche_queries_for_locale(cfg.niche, state.session_locale).to_vec();
         q.shuffle(&mut rand::thread_rng());
         q.truncate(cfg.max_searches);
         q
@@ -2362,7 +2493,12 @@ async fn run_phase_search(
             if Instant::now() + Duration::from_secs(14) >= effective_deadline {
                 break;
             }
-            if tab.navigate(&v_url).await.is_err() {
+            let vid_path = v_url
+                .split("tiktok.com")
+                .nth(1)
+                .unwrap_or(v_url.as_str());
+            let clicked_spa = click_link_by_href_in_dom(tab, mouse, vid_path).await;
+            if !clicked_spa && tab.navigate(&v_url).await.is_err() {
                 state.warn("search_vid_nav_err");
                 continue;
             }
@@ -2466,7 +2602,12 @@ async fn run_phase_profile(
         if Instant::now() + Duration::from_secs(14) >= effective_deadline {
             break;
         }
-        if tab.navigate(&prof_url).await.is_err() {
+        let prof_path = prof_url
+            .split("tiktok.com")
+            .nth(1)
+            .unwrap_or(prof_url.as_str());
+        let clicked_spa = click_link_by_href_in_dom(tab, mouse, prof_path).await;
+        if !clicked_spa && tab.navigate(&prof_url).await.is_err() {
             state.warn("profile_nav_err");
             continue;
         }
@@ -2529,7 +2670,12 @@ async fn run_phase_profile(
                 .map(str::to_string);
 
             if let Some(vid_url) = picked {
-                if tab.navigate(&vid_url).await.is_err() {
+                let vid_path = vid_url
+                    .split("tiktok.com")
+                    .nth(1)
+                    .unwrap_or(vid_url.as_str());
+                let clicked_spa = click_link_by_href_in_dom(tab, mouse, vid_path).await;
+                if !clicked_spa && tab.navigate(&vid_url).await.is_err() {
                     state.warn("profile_vid_err");
                 } else {
                     let ms = rand::thread_rng().gen_range(1800..=2800);
@@ -2882,6 +3028,8 @@ mod reliability_tests {
         for (code, exp_tz, exp_loc) in [
             ("us", "America/Los_Angeles", "en-US"),
             ("gb", "Europe/London", "en-GB"),
+            ("fr", "Europe/Paris", "fr-FR"),
+            ("de", "Europe/Berlin", "de-DE"),
             ("es", "Europe/Madrid", "es-ES"),
             ("mx", "America/Mexico_City", "es-MX"),
             ("do", "America/Santo_Domingo", "es-DO"),
@@ -2893,5 +3041,37 @@ mod reliability_tests {
         let fallback = warmup_browser_options(Vec::new());
         assert_eq!(fallback.timezone_id.as_deref(), Some("America/Los_Angeles"));
         assert_eq!(fallback.locale.as_deref(), Some("en-US"));
+
+        // VPN geo mismatch aligns TZ/locale to VPN exit country and emits warning
+        let (tz, loc, warn) = browser_tz_locale_for_route(&make_cookie("fr"), true, Some("us"));
+        assert_eq!(tz, "America/Los_Angeles");
+        assert_eq!(loc, "en-US");
+        assert!(warn.as_deref().is_some_and(|w| w.contains("geo_mismatch:cookie=fr:vpn=us")));
+        assert_eq!(niche_queries_for_locale("general", loc), GENERAL_QUERIES_EN);
+        assert_eq!(niche_comments_for_locale("general", loc), GENERAL_COMMENTS_EN);
+    }
+
+    #[tokio::test]
+    async fn benign_verify_iframe_does_not_trigger_captcha_false_positive() {
+        let diag_dir =
+            std::env::temp_dir().join(format!("p9x-diag-benign-{}", uuid::Uuid::new_v4()));
+        let browser = StealthBrowser::launch(CdpBrowserOptions::default())
+            .await
+            .unwrap();
+        let tab = browser.tab();
+        tab.navigate("data:text/html,%3Ciframe%20src%3D%22https%3A%2F%2Fexample.com%2Femail-verify%22%20style%3D%22width%3A300px%3Bheight%3A200px%22%3E%3C%2Fiframe%3E")
+            .await
+            .unwrap();
+        let det = detect_captcha_with_diag(tab, Some(&diag_dir), "benignrun", "init").await;
+        assert!(det.is_none(), "unexpected false positive: {det:?}");
+
+        tab.navigate("data:text/html,%3Ciframe%20src%3D%22https%3A%2F%2Fverify.tiktok.com%2Fsecsdk%2Fchallenge%22%20style%3D%22width%3A300px%3Bheight%3A200px%22%3E%3C%2Fiframe%3E")
+            .await
+            .unwrap();
+        let det2 = detect_captcha_with_diag(tab, Some(&diag_dir), "secsdkrun", "init").await;
+        assert!(det2.is_some(), "expected secsdk iframe to trigger detection");
+
+        browser.close().await.unwrap();
+        let _ = std::fs::remove_dir_all(&diag_dir);
     }
 }

@@ -479,21 +479,37 @@ pub fn build_user_agent_override_params(
         ("Linux", "6.0.0")
     };
 
+    let is_official_chrome = explicit_ua
+        .map(|s| s.contains("Google Chrome"))
+        .unwrap_or(false)
+        || browser_version
+            .and_then(|v| v.get("product"))
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.starts_with("Chrome/") && !raw_ua.contains("HeadlessChrome/"));
+
+    let mut brands = vec![
+        json!({ "brand": "Chromium", "version": major }),
+        json!({ "brand": "Not_A Brand", "version": "24" }),
+    ];
+    let mut full_version_list = vec![
+        json!({ "brand": "Chromium", "version": full_version }),
+        json!({ "brand": "Not_A Brand", "version": "24.0.0.0" }),
+    ];
+    if is_official_chrome {
+        brands.insert(1, json!({ "brand": "Google Chrome", "version": major }));
+        full_version_list.insert(
+            1,
+            json!({ "brand": "Google Chrome", "version": full_version }),
+        );
+    }
+
     Some(json!({
         "userAgent": user_agent,
         "acceptLanguage": accept_language,
         "platform": if platform == "Linux" { "Linux x86_64" } else { platform },
         "userAgentMetadata": {
-            "brands": [
-                { "brand": "Chromium", "version": major },
-                { "brand": "Google Chrome", "version": major },
-                { "brand": "Not_A Brand", "version": "24" }
-            ],
-            "fullVersionList": [
-                { "brand": "Chromium", "version": full_version },
-                { "brand": "Google Chrome", "version": full_version },
-                { "brand": "Not_A Brand", "version": "24.0.0.0" }
-            ],
+            "brands": brands,
+            "fullVersionList": full_version_list,
             "fullVersion": full_version,
             "platform": platform,
             "platformVersion": platform_version,
@@ -1026,7 +1042,14 @@ impl StealthBrowser {
             }
         };
 
-        // Best-effort stealth emulation overrides (matching stealth_engine.py)
+        // Best-effort stealth emulation overrides (matching stealth_engine.py).
+        // Avoid trivial screenWidth == innerWidth && screenHeight == innerHeight geometry.
+        let screen_width = if opts.width <= 1920 {
+            opts.width.max(1920)
+        } else {
+            opts.width
+        };
+        let screen_height = (opts.height + 180).max(1080);
         let _ = tab
             .send(
                 "Emulation.setDeviceMetricsOverride",
@@ -1035,8 +1058,8 @@ impl StealthBrowser {
                     "height": opts.height,
                     "deviceScaleFactor": 1.0,
                     "mobile": false,
-                    "screenWidth": opts.width,
-                    "screenHeight": opts.height,
+                    "screenWidth": screen_width,
+                    "screenHeight": screen_height,
                     "positionX": 0,
                     "positionY": 0,
                 }),
@@ -1343,7 +1366,7 @@ mod tests {
         assert_eq!(params["userAgentMetadata"]["fullVersion"], "159.0.8154.6");
         assert_eq!(params["userAgentMetadata"]["brands"][0]["brand"], "Chromium");
         assert_eq!(params["userAgentMetadata"]["brands"][0]["version"], "159");
-        assert_eq!(params["userAgentMetadata"]["brands"][1]["brand"], "Google Chrome");
+        assert_eq!(params["userAgentMetadata"]["brands"][1]["brand"], "Not_A Brand");
 
         let custom = build_user_agent_override_params(
             Some("Mozilla/5.0 (X11; Linux x86_64) Chrome/159.0.0.0 Safari/537.36"),
@@ -1352,6 +1375,7 @@ mod tests {
         )
         .expect("custom");
         assert_eq!(custom["acceptLanguage"], "es-DO,es;q=0.9");
+        assert_eq!(custom["userAgentMetadata"]["brands"][1]["brand"], "Google Chrome");
     }
 
     #[test]
@@ -1506,7 +1530,7 @@ mod persistent_profile_tests {
         let brands = probe["brands"].as_array().expect("brands array");
         assert!(
             brands.iter().any(|b| b["brand"] == "Chromium")
-                && brands.iter().any(|b| b["brand"] == "Google Chrome"),
+                && brands.iter().any(|b| b["brand"] == "Not_A Brand"),
             "brands={brands:?}"
         );
         let inner_w = probe["innerWidth"].as_i64().unwrap();
@@ -1516,6 +1540,7 @@ mod persistent_profile_tests {
         let screen_w = probe["screenWidth"].as_i64().unwrap();
         let screen_h = probe["screenHeight"].as_i64().unwrap();
         assert!(screen_w >= inner_w && screen_h >= inner_h, "probe={probe}");
+        assert!(screen_w > inner_w || screen_h > inner_h, "expected realistic desktop screen > viewport: probe={probe}");
         assert!(outer_w > 0 && outer_h > 0, "probe={probe}");
         assert_eq!(probe["webglOk"], json!(true), "probe={probe}");
 

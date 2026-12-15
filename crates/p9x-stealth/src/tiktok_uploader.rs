@@ -105,29 +105,96 @@ impl TikTokVisibility {
     }
 }
 
+/// Extract normalized lowercase `store-country-code` cookie value if present.
+pub fn cookie_country_code(cookies: &[CdpCookieParam]) -> Option<String> {
+    cookies.iter().find_map(|ck| {
+        if ck.name.eq_ignore_ascii_case("store-country-code") {
+            let v = ck.value.trim().to_ascii_lowercase();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+        None
+    })
+}
+
+/// Map a 2-letter country code to a coherent `(timezone_id, locale)` pair.
+pub fn tz_locale_for_country(country: &str) -> (&'static str, &'static str) {
+    match country.trim().to_ascii_lowercase().as_str() {
+        "us" => ("America/Los_Angeles", "en-US"),
+        "gb" | "uk" => ("Europe/London", "en-GB"),
+        "fr" => ("Europe/Paris", "fr-FR"),
+        "de" => ("Europe/Berlin", "de-DE"),
+        "nl" => ("Europe/Amsterdam", "nl-NL"),
+        "es" => ("Europe/Madrid", "es-ES"),
+        "do" => ("America/Santo_Domingo", "es-DO"),
+        "mx" => ("America/Mexico_City", "es-MX"),
+        "co" => ("America/Bogota", "es-CO"),
+        "ar" => ("America/Argentina/Buenos_Aires", "es-AR"),
+        _ => ("America/Los_Angeles", "en-US"),
+    }
+}
+
 /// Resolve browser `(timezone_id, locale)` from `store-country-code` cookie or `P9X_DIRECT_MODE=1`.
 pub fn browser_tz_locale_for_cookies(cookies: &[CdpCookieParam]) -> (&'static str, &'static str) {
     if std::env::var("P9X_DIRECT_MODE").ok().as_deref() == Some("1") {
         return ("America/Santo_Domingo", "es-DO");
     }
-    for ck in cookies {
-        if ck.name.eq_ignore_ascii_case("store-country-code") {
-            return match ck.value.trim().to_ascii_lowercase().as_str() {
-                "us" => ("America/Los_Angeles", "en-US"),
-                "gb" | "uk" => ("Europe/London", "en-GB"),
-                "fr" => ("Europe/Paris", "en-US"),
-                "de" => ("Europe/Berlin", "en-US"),
-                "nl" => ("Europe/Amsterdam", "en-US"),
-                "es" => ("Europe/Madrid", "es-ES"),
-                "do" => ("America/Santo_Domingo", "es-DO"),
-                "mx" => ("America/Mexico_City", "es-MX"),
-                "co" => ("America/Bogota", "es-CO"),
-                "ar" => ("America/Argentina/Buenos_Aires", "es-AR"),
-                _ => ("America/Los_Angeles", "en-US"),
-            };
-        }
+    if let Some(code) = cookie_country_code(cookies) {
+        return tz_locale_for_country(&code);
     }
     ("America/Los_Angeles", "en-US")
+}
+
+/// Detect the active VPN exit country code (2-letter lowercase) from env or ProtonVPN active profile.
+pub fn detect_vpn_country_hint() -> String {
+    if let Ok(env_cc) = std::env::var("P9X_VPN_COUNTRY") {
+        let trimmed = env_cc.trim().to_ascii_lowercase();
+        if trimmed.len() == 2 && trimmed.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return trimmed;
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/etc/openvpn/proton-p9x/active_profile.txt") {
+        let prefix = raw
+            .trim()
+            .split(['-', '_', '.'])
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if prefix.len() == 2 && prefix.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return prefix;
+        }
+    }
+    "us".to_string()
+}
+
+/// Resolve `(timezone_id, locale, optional_geo_warning)` coherent with the actual egress route.
+/// When `require_vpn` is true and the cookie's country differs from the VPN exit country,
+/// aligns TZ/locale to the VPN exit region and returns a diagnostic warning.
+pub fn browser_tz_locale_for_route(
+    cookies: &[CdpCookieParam],
+    require_vpn: bool,
+    vpn_country_hint: Option<&str>,
+) -> (&'static str, &'static str, Option<String>) {
+    let cookie_cc = cookie_country_code(cookies);
+    if require_vpn {
+        let vpn_cc = vpn_country_hint
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(detect_vpn_country_hint);
+        let (tz, locale) = tz_locale_for_country(&vpn_cc);
+        let warning = cookie_cc
+            .as_deref()
+            .filter(|cc| *cc != vpn_cc.as_str())
+            .map(|cc| format!("geo_mismatch:cookie={cc}:vpn={vpn_cc}:aligned={tz}/{locale}"));
+        return (tz, locale, warning);
+    }
+    let (tz, locale) = browser_tz_locale_for_cookies(cookies);
+    let warning = cookie_cc
+        .as_deref()
+        .filter(|cc| !matches!(*cc, "do" | "us"))
+        .map(|cc| format!("geo_mismatch:cookie={cc}:route=direct"));
+    (tz, locale, warning)
 }
 
 /// Normalize caption for TikTok Studio: strips YouTube tags (`#youtubeshorts`, `#shorts`),

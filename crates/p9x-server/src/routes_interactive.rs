@@ -1465,7 +1465,11 @@ async fn warmup_run(
 async fn warmup_reset_cooldown(
     State(state): State<AppState>,
     Path(account_id): Path<String>,
+    body: Option<Json<serde_json::Value>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let snap = state.warmup.reset_cooldown(&account_id)?;
+    let force = body
+        .and_then(|Json(v)| v.get("force").and_then(|b| b.as_bool()))
+        .unwrap_or(false);
+    let snap = state.warmup.reset_cooldown_with_options(&account_id, force)?;
     Ok(Json(snap))
 }

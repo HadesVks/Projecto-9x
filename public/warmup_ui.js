@@ -62,7 +62,8 @@
   }
 
   function reasonLabel(reason) {
-    if (reason === 'captcha_required') return 'CAPTCHA (12h)';
+    if (reason === 'needs_manual_review') return 'Pausa automática (revisión manual)';
+    if (reason === 'captcha_required') return 'CAPTCHA (backoff)';
     if (reason === 'auth_expired') return 'Cookies expiradas (24h)';
     if (reason === 'error_backoff') return 'Backoff error (1h)';
     return reason || 'Cooldown';
@@ -164,6 +165,9 @@
     if (isRunning) {
       return { label: 'En ejecución', cls: 'wu-status-running' };
     }
+    if (acc.lastStatus === 'needs_manual_review' || acc.cooldownReason === 'needs_manual_review') {
+      return { label: 'Revisión manual', cls: 'wu-status-cooldown' };
+    }
     if (acc.inCooldown) {
       return { label: reasonLabel(acc.cooldownReason), cls: 'wu-status-cooldown' };
     }
@@ -193,6 +197,8 @@
       const status = getAccountStatusInfo(acc);
       const isRunning = status.cls === 'wu-status-running';
       const hasCooldown = Boolean(acc.inCooldown || acc.cooldownUntil);
+      const needsManualReview =
+        acc.lastStatus === 'needs_manual_review' || acc.cooldownReason === 'needs_manual_review';
       const cooldownActive = hasCooldown && isCooldownActive(acc, nowMs);
       const captchaLockActive = isCaptchaCooldownActive(acc, nowMs);
       const remainingTxt = captchaLockActive ? fmtRemaining(acc.cooldownUntil, nowMs) : '';
@@ -207,9 +213,11 @@
       const lastTxt = acc.lastRunAt
         ? `${fmtTimeShort(acc.lastRunAt)}${acc.lastDurationSec ? ` (${acc.lastDurationSec}s)` : ''}`
         : 'Sin sesiones aún';
-      const cooldownInfo = hasCooldown
-        ? `<div class="wu-cooldown-alert">⚠ ${esc(reasonLabel(acc.cooldownReason))} · ${cooldownActive ? `hasta ${esc(fmtTimeShort(acc.cooldownUntil))}` : `vencido (${esc(fmtTimeShort(acc.cooldownUntil))})`}</div>`
-        : '';
+      const cooldownInfo = needsManualReview
+        ? '<div class="wu-cooldown-alert">⚠ Pausa automática tras múltiples CAPTCHAs · revisa cookies/IP y desbloquea manualmente.</div>'
+        : (hasCooldown
+          ? `<div class="wu-cooldown-alert">⚠ ${esc(reasonLabel(acc.cooldownReason))} · ${cooldownActive ? `hasta ${esc(fmtTimeShort(acc.cooldownUntil))}` : `vencido (${esc(fmtTimeShort(acc.cooldownUntil))})`}</div>`
+          : '');
       const lastErrorText = typeof acc.lastError === 'string' ? acc.lastError.trim() : '';
       const errInfo = lastErrorText
         ? `<div class="wu-error-line" role="status" title="${esc(lastErrorText)}"><span class="wu-error-label">Último error:</span> ${esc(lastErrorText)}</div>`
@@ -225,11 +233,13 @@
       const lockMsg = remainingTxt
         ? `Bloqueado por CAPTCHA · disponible en ${remainingTxt} (hasta ${fmtTimeShort(acc.cooldownUntil)})`
         : 'Bloqueado por CAPTCHA hasta que venza el cooldown';
-      const resetCooldownControl = hasCooldown
-        ? (captchaLockActive
-          ? `<button type="button" class="btn btn-sm btn-danger-sm" data-wu-action="reset-cooldown" disabled aria-disabled="true" aria-describedby="${esc(lockId)}" title="${esc(lockMsg)}">↺ Quitar Cooldown</button><span class="wu-cooldown-lock-hint" id="${esc(lockId)}">${esc(lockMsg)}</span>`
-          : '<button type="button" class="btn btn-sm btn-danger-sm" data-wu-action="reset-cooldown">↺ Quitar Cooldown</button>')
-        : '';
+      const resetCooldownControl = needsManualReview
+        ? '<button type="button" class="btn btn-sm btn-danger-sm" data-wu-action="force-reset-cooldown">↺ Desbloquear tras revisión</button>'
+        : (hasCooldown
+          ? (captchaLockActive
+            ? `<button type="button" class="btn btn-sm btn-danger-sm" data-wu-action="reset-cooldown" disabled aria-disabled="true" aria-describedby="${esc(lockId)}" title="${esc(lockMsg)}">↺ Quitar Cooldown</button><button type="button" class="btn btn-sm btn-neutral-sm" data-wu-action="force-reset-cooldown" title="Forzar desbloqueo tras revisar cookies o IP">Desbloquear tras revisión</button><span class="wu-cooldown-lock-hint" id="${esc(lockId)}">${esc(lockMsg)}</span>`
+            : '<button type="button" class="btn btn-sm btn-danger-sm" data-wu-action="reset-cooldown">↺ Quitar Cooldown</button>')
+          : '');
 
       return `
         <article class="wu-account-card ${isRunning ? 'is-running' : ''} ${hasCooldown ? 'is-cooldown' : ''}" data-account-id="${esc(acc.accountId)}">
@@ -482,15 +492,21 @@
       return;
     }
 
-    if (action === 'reset-cooldown') {
+    if (action === 'reset-cooldown' || action === 'force-reset-cooldown') {
       if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') return;
+      const force = action === 'force-reset-cooldown';
       btn.disabled = true;
       try {
-        const data = await deps.apiJson(`/api/warmup/reset-cooldown/${encodeURIComponent(accountId)}`, {
-          method: 'POST'
-        });
+        const opts = force
+          ? {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ force: true })
+            }
+          : { method: 'POST' };
+        const data = await deps.apiJson(`/api/warmup/reset-cooldown/${encodeURIComponent(accountId)}`, opts);
         applySnapshot(data);
-        deps.notify?.('Cooldown eliminado.');
+        deps.notify?.(force ? 'Cuenta desbloqueada tras revisión.' : 'Cooldown eliminado.');
       } catch (err) {
         deps.notify?.(`Error quitando cooldown: ${err.message}`, true);
       } finally {

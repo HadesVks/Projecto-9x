@@ -24,8 +24,21 @@ pub const SCHEDULER_TICK_MS: u64 = 60_000;
 pub const BOOT_DELAY_MS: u64 = 45_000;
 
 pub const COOLDOWN_CAPTCHA_MS: i64 = 12 * 60 * 60 * 1000;
+pub const COOLDOWN_CAPTCHA_SECOND_MS: i64 = 24 * 60 * 60 * 1000;
+pub const CAPTCHA_CIRCUIT_BREAKER_THRESHOLD: u32 = 3;
 pub const COOLDOWN_AUTH_EXPIRED_MS: i64 = 24 * 60 * 60 * 1000;
 pub const COOLDOWN_ERROR_MS: i64 = 60 * 60 * 1000;
+pub const DEFAULT_ROUTE_COOLDOWN_MIN: u32 = 45;
+
+/// Compute CAPTCHA backoff duration in ms based on consecutive errors.
+/// Returns `Some(12h)` on 1st CAPTCHA, `Some(24h)` on 2nd, and `None` on 3rd+ (circuit breaker).
+pub fn compute_captcha_backoff_ms(consecutive_errors: u32) -> Option<i64> {
+    match consecutive_errors {
+        0 | 1 => Some(COOLDOWN_CAPTCHA_MS),
+        2 => Some(COOLDOWN_CAPTCHA_SECOND_MS),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct IntensityPreset {
@@ -202,6 +215,10 @@ pub struct WarmupStateFile {
     pub min_interval_min: u32,
     #[serde(default = "default_45")]
     pub jitter_min: u32,
+    #[serde(default = "default_route_cooldown_min")]
+    pub route_cooldown_min: u32,
+    #[serde(default)]
+    pub last_route_run_at: HashMap<String, String>,
     #[serde(default)]
     pub accounts: HashMap<String, WarmupAccountState>,
     #[serde(default)]
@@ -225,6 +242,9 @@ fn default_180() -> u32 {
 fn default_45() -> u32 {
     45
 }
+fn default_route_cooldown_min() -> u32 {
+    DEFAULT_ROUTE_COOLDOWN_MIN
+}
 fn default_light() -> String {
     "light".to_string()
 }
@@ -243,6 +263,8 @@ impl Default for WarmupStateFile {
             active_hours_end: 23,
             min_interval_min: 180,
             jitter_min: 45,
+            route_cooldown_min: DEFAULT_ROUTE_COOLDOWN_MIN,
+            last_route_run_at: HashMap::new(),
             accounts: HashMap::new(),
             logs: VecDeque::new(),
             extra: HashMap::new(),
@@ -814,6 +836,8 @@ impl WarmupEngine {
                     active_hours_end: guard.state.active_hours_end,
                     min_interval_min: guard.state.min_interval_min,
                     jitter_min: guard.state.jitter_min,
+                    route_cooldown_min: guard.state.route_cooldown_min,
+                    last_route_run_at: HashMap::new(),
                     accounts: HashMap::new(),
                     logs: VecDeque::new(),
                     extra: HashMap::new(),
@@ -845,6 +869,17 @@ impl WarmupEngine {
                     }
                 }
             }
+        }
+
+        let discovered_ids: std::collections::HashSet<&str> =
+            discovered.iter().map(|d| d.account_id.as_str()).collect();
+        let before_len = guard.state.accounts.len();
+        guard
+            .state
+            .accounts
+            .retain(|id, _| discovered_ids.contains(id.as_str()));
+        if guard.state.accounts.len() != before_len {
+            changed = true;
         }
 
         if changed && save_if_changed {
@@ -911,6 +946,9 @@ impl WarmupEngine {
                         continue;
                     }
                     if self.is_account_streaming_live(&item.account_id) {
+                        continue;
+                    }
+                    if route_cooldown_remaining(&guard.state, rec.use_vpn, now).is_some() {
                         continue;
                     }
                     let next_dt = rec
@@ -1039,8 +1077,6 @@ impl WarmupEngine {
                 if rec.sessions_today >= rec.sessions_per_day.clamp(1, 8) {
                     return Err(P9xError::Conflict("Límite diario de Warmup alcanzado.".into()));
                 }
-                // Cuenta la ejecución admitida incluso si termina con un fallo.
-                rec.sessions_today += 1;
             }
 
             let intensity = if is_valid_intensity(&rec.intensity) {
@@ -1264,20 +1300,45 @@ impl WarmupEngine {
                 active_hours_end: guard.state.active_hours_end,
                 min_interval_min: guard.state.min_interval_min,
                 jitter_min: guard.state.jitter_min,
+                route_cooldown_min: guard.state.route_cooldown_min,
+                last_route_run_at: HashMap::new(),
                 accounts: HashMap::new(),
                 logs: VecDeque::new(),
                 extra: HashMap::new(),
             };
 
+            let route_key = if use_vpn { "vpn" } else { "direct" };
+            let session_started_work = ok
+                || captcha_hit
+                || result.videos_watched > 0
+                || (!matches!(
+                    result.code.as_str(),
+                    "egress_unavailable" | "cookies_error" | "profile_locked" | "browser_error"
+                ) && result.duration_sec >= 15);
+            if !dry_run && session_started_work {
+                guard
+                    .state
+                    .last_route_run_at
+                    .insert(route_key.to_string(), now_iso.clone());
+            }
+
             let (level, msg, extra) = if let Some(rec) = guard.state.accounts.get_mut(&item.account_id) {
-                let route = if use_vpn { "vpn" } else { "direct" };
+                let route = route_key;
                 let wire = parsed.as_ref();
                 let effective = wire.and_then(|p| p["effective_route"].as_str())
                     .filter(|r| matches!(*r, "vpn" | "direct"));
                 let run_id = wire.and_then(|p| p["run_id"].as_str()).filter(|id| id.len() == 32
                     && id.bytes().all(|b| b.is_ascii_hexdigit()));
+                let captcha_reason = wire
+                    .and_then(|p| p.get("captcha_reason").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let diagnostic_screenshot = wire
+                    .and_then(|p| p.get("diagnostic_screenshot").and_then(|v| v.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
                 let metric = |key: &str| wire.and_then(|p| p["interactions"][key].as_u64()).unwrap_or(0);
-                rec.extra.insert("lastRunMetrics".into(), serde_json::json!({
+                let mut metrics_obj = serde_json::json!({
                     "runId": run_id,
                     "requestedRoute": route,
                     "effectiveRoute": effective,
@@ -1286,8 +1347,20 @@ impl WarmupEngine {
                     "attempted": metric("attempted"),
                     "confirmed": metric("confirmed"),
                     "code": result.code,
-                }));
+                });
+                if let Some(obj) = metrics_obj.as_object_mut() {
+                    if let Some(reason) = captcha_reason {
+                        obj.insert("captchaReason".into(), serde_json::json!(reason));
+                    }
+                    if let Some(shot) = diagnostic_screenshot {
+                        obj.insert("diagnosticScreenshot".into(), serde_json::json!(shot));
+                    }
+                }
+                rec.extra.insert("lastRunMetrics".into(), metrics_obj);
                 Self::ensure_daily_counters(rec, &today_key);
+                if !dry_run && session_started_work {
+                    rec.sessions_today += 1;
+                }
                 if dry_run && !captcha_hit {
                     rec.last_status = if ok {
                         "dry_run_ok".into()
@@ -1365,27 +1438,51 @@ impl WarmupEngine {
                         )
                     } else if captcha_hit {
                         rec.consecutive_errors += 1;
-                        rec.last_status = "captcha_cooldown".into();
                         rec.last_error = if result.error.is_empty() {
                             "captcha_required".into()
                         } else {
                             result.error.clone()
                         };
-                        let cd = (now + ChronoDuration::milliseconds(COOLDOWN_CAPTCHA_MS)).to_rfc3339();
-                        rec.cooldown_until = Some(cd.clone());
-                        rec.cooldown_reason = "captcha_required".into();
-                        rec.next_run_at = Self::compute_next_run_at(&state_meta, rec, now, None);
                         let mut ex = HashMap::new();
                         ex.insert("useVpn".into(), serde_json::json!(use_vpn));
-                        ex.insert("cooldownReason".into(), serde_json::json!("captcha_required"));
-                        ex.insert("cooldownUntil".into(), serde_json::json!(cd));
-                        (
-                            "warn",
-                            format!(
-                                "CAPTCHA detectado ({mode_label}): pausa automática de 12h hasta {cd}."
-                            ),
-                            ex,
-                        )
+                        ex.insert(
+                            "consecutiveErrors".into(),
+                            serde_json::json!(rec.consecutive_errors),
+                        );
+                        if let Some(backoff_ms) = compute_captcha_backoff_ms(rec.consecutive_errors) {
+                            let hours = backoff_ms / (60 * 60 * 1000);
+                            rec.last_status = "captcha_cooldown".into();
+                            let cd = (now + ChronoDuration::milliseconds(backoff_ms)).to_rfc3339();
+                            rec.cooldown_until = Some(cd.clone());
+                            rec.cooldown_reason = "captcha_required".into();
+                            rec.next_run_at = Self::compute_next_run_at(&state_meta, rec, now, None);
+                            ex.insert("cooldownReason".into(), serde_json::json!("captcha_required"));
+                            ex.insert("cooldownUntil".into(), serde_json::json!(cd));
+                            (
+                                "warn",
+                                format!(
+                                    "CAPTCHA detectado ({mode_label}, intento #{}): pausa automática de {hours}h hasta {cd}.",
+                                    rec.consecutive_errors
+                                ),
+                                ex,
+                            )
+                        } else {
+                            rec.enabled = false;
+                            rec.last_status = "needs_manual_review".into();
+                            rec.cooldown_until = None;
+                            rec.cooldown_reason = "needs_manual_review".into();
+                            rec.next_run_at = None;
+                            ex.insert("cooldownReason".into(), serde_json::json!("needs_manual_review"));
+                            ex.insert("autoPaused".into(), serde_json::json!(true));
+                            (
+                                "error",
+                                format!(
+                                    "Circuit breaker activado ({mode_label}): {} CAPTCHAs consecutivos. Cuenta pausada automáticamente para revisión manual.",
+                                    rec.consecutive_errors
+                                ),
+                                ex,
+                            )
+                        }
                     } else if auth_expired {
                         rec.consecutive_errors += 1;
                         rec.last_status = "auth_expired".into();
@@ -1493,6 +1590,8 @@ impl WarmupEngine {
             "withinActiveHours": is_within_active_hours(guard.state.active_hours_start, guard.state.active_hours_end, now),
             "minIntervalMin": guard.state.min_interval_min,
             "jitterMin": guard.state.jitter_min,
+            "routeCooldownMin": guard.state.route_cooldown_min,
+            "lastRouteRunAt": guard.state.last_route_run_at,
             "activeSession": guard.active_session,
             "growthBusy": growth_busy.is_some(),
             "growthBusyReason": growth_busy.unwrap_or_default(),
@@ -1523,6 +1622,8 @@ impl WarmupEngine {
                     active_hours_end: guard.state.active_hours_end,
                     min_interval_min: guard.state.min_interval_min,
                     jitter_min: guard.state.jitter_min,
+                    route_cooldown_min: guard.state.route_cooldown_min,
+                    last_route_run_at: HashMap::new(),
                     accounts: HashMap::new(),
                     logs: VecDeque::new(),
                     extra: HashMap::new(),
@@ -1604,12 +1705,17 @@ impl WarmupEngine {
                 if let Some(v) = obj.get("jitterMin").and_then(|v| v.as_u64()) {
                     guard.state.jitter_min = (v as u32).min(120);
                 }
+                if let Some(v) = obj.get("routeCooldownMin").and_then(|v| v.as_u64()) {
+                    guard.state.route_cooldown_min = (v as u32).min(240);
+                }
                 let state_meta = WarmupStateFile {
                     enabled: guard.state.enabled,
                     active_hours_start: guard.state.active_hours_start,
                     active_hours_end: guard.state.active_hours_end,
                     min_interval_min: guard.state.min_interval_min,
                     jitter_min: guard.state.jitter_min,
+                    route_cooldown_min: guard.state.route_cooldown_min,
+                    last_route_run_at: HashMap::new(),
                     accounts: HashMap::new(),
                     logs: VecDeque::new(),
                     extra: HashMap::new(),
@@ -1666,6 +1772,14 @@ impl WarmupEngine {
     }
 
     pub fn reset_cooldown(&self, account_id: &str) -> P9xResult<serde_json::Value> {
+        self.reset_cooldown_with_options(account_id, false)
+    }
+
+    pub fn reset_cooldown_with_options(
+        &self,
+        account_id: &str,
+        force: bool,
+    ) -> P9xResult<serde_json::Value> {
         let id = account_id.trim();
         self.sync_accounts(false);
         let log_entry = {
@@ -1676,6 +1790,8 @@ impl WarmupEngine {
                 active_hours_end: guard.state.active_hours_end,
                 min_interval_min: guard.state.min_interval_min,
                 jitter_min: guard.state.jitter_min,
+                route_cooldown_min: guard.state.route_cooldown_min,
+                last_route_run_at: HashMap::new(),
                 accounts: HashMap::new(),
                 logs: VecDeque::new(),
                 extra: HashMap::new(),
@@ -1683,15 +1799,21 @@ impl WarmupEngine {
             let rec = guard.state.accounts.get_mut(id).ok_or_else(|| {
                 P9xError::NotFound(format!("Cuenta TikTok no encontrada en Warm-Up: {id}"))
             })?;
-            if captcha_cooldown_active(rec) {
+            let was_captcha_locked = captcha_cooldown_active(rec);
+            if !force && was_captcha_locked {
                 return Err(P9xError::Conflict("El cooldown por CAPTCHA sigue vigente.".into()));
             }
+            let was_auto_paused = rec.last_status == "needs_manual_review"
+                || rec.cooldown_reason == "needs_manual_review";
             rec.cooldown_until = None;
             rec.cooldown_reason.clear();
             rec.consecutive_errors = 0;
+            if was_auto_paused && force {
+                rec.enabled = true;
+            }
             if matches!(
                 rec.last_status.as_str(),
-                "captcha_cooldown" | "auth_expired" | "error"
+                "captcha_cooldown" | "needs_manual_review" | "auth_expired" | "error"
             ) {
                 rec.last_status = "idle".to_string();
             }
@@ -1702,14 +1824,16 @@ impl WarmupEngine {
                 None
             };
             let handle = rec.handle.clone();
-            self.push_log_locked(
-                &mut guard.state,
-                "info",
-                id,
-                &handle,
-                "Cooldown limpiado manualmente.",
-                HashMap::new(),
-            )
+            let msg = if force && (was_captcha_locked || was_auto_paused) {
+                "Cooldown/pausa limpiado manualmente (forzado tras revisión)."
+            } else {
+                "Cooldown limpiado manualmente."
+            };
+            let mut ex = HashMap::new();
+            if force {
+                ex.insert("forced".into(), serde_json::json!(true));
+            }
+            self.push_log_locked(&mut guard.state, "info", id, &handle, msg, ex)
         };
         self.emit_activity(&log_entry);
         let snap = self.get_status();
@@ -1768,6 +1892,28 @@ fn is_new_or_zero_view(followers: Option<u64>, target: Option<&GrowthTarget>) ->
         }
     }
     false
+}
+
+fn route_cooldown_remaining(
+    state: &WarmupStateFile,
+    use_vpn: bool,
+    now: DateTime<Utc>,
+) -> Option<ChronoDuration> {
+    if state.route_cooldown_min == 0 {
+        return None;
+    }
+    let route_key = if use_vpn { "vpn" } else { "direct" };
+    let last_str = state.last_route_run_at.get(route_key)?;
+    let last_dt = DateTime::parse_from_rfc3339(last_str)
+        .ok()?
+        .with_timezone(&Utc);
+    let min_gap = ChronoDuration::minutes(state.route_cooldown_min.min(240) as i64);
+    let elapsed = now.signed_duration_since(last_dt);
+    if elapsed < min_gap {
+        Some(min_gap - elapsed)
+    } else {
+        None
+    }
 }
 
 fn captcha_cooldown_active(rec: &WarmupAccountState) -> bool {
@@ -1911,6 +2057,148 @@ mod tests {
         let cleared = engine2.reset_cooldown("acc-1").expect("reset");
         assert_eq!(cleared["accounts"][0]["inCooldown"], false);
         assert_eq!(cleared["accounts"][0]["lastStatus"], "idle");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_captcha_exponential_backoff_circuit_breaker_and_force_reset() {
+        let dir = std::env::temp_dir().join(format!("p9x_wu_cb_{}", short_id("c")));
+        let paths = AppPaths::new(&dir);
+        paths.ensure_runtime_dirs().unwrap();
+        let store = Arc::new(AccountStore::load(paths.clone()).unwrap());
+        let ck_path = paths.account_cookies_path("acc-cb");
+        fs::create_dir_all(ck_path.parent().unwrap()).unwrap();
+        fs::write(&ck_path, "[]").unwrap();
+
+        store
+            .update_config(|cfg| {
+                cfg.accounts.push(Account {
+                    id: "acc-cb".into(),
+                    name: "CbAcc".into(),
+                    platform: "tiktok".into(),
+                    username: "cbuser".into(),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        let cap_runner = Arc::new(MockRunner {
+            stdout: r#"{"ok":false,"captcha_hit":true,"code":"captcha_required","captcha_reason":"selector:[id*=\"captcha-verify\"]","diagnostic_screenshot":"/tmp/shot.png","error":"CAPTCHA detectado"}"#.into(),
+        });
+        let engine = WarmupEngine::load(store, None, Some(cap_runner), None, EventBus::new(32));
+
+        // 1st CAPTCHA -> 12h cooldown + diagnostic fields persisted
+        let before_1 = Utc::now();
+        engine.run_account_now("acc-cb", false).await.expect("cap 1");
+        let st1 = engine.get_status();
+        let acc1 = &st1["accounts"][0];
+        assert_eq!(acc1["consecutiveErrors"], 1);
+        assert_eq!(acc1["lastStatus"], "captcha_cooldown");
+        assert_eq!(acc1["lastRunMetrics"]["captchaReason"], "selector:[id*=\"captcha-verify\"]");
+        assert_eq!(acc1["lastRunMetrics"]["diagnosticScreenshot"], "/tmp/shot.png");
+        let cd1 = DateTime::parse_from_rfc3339(acc1["cooldownUntil"].as_str().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        let diff1_h = (cd1 - before_1).num_minutes();
+        assert!((715..=725).contains(&diff1_h), "expected ~12h, got {diff1_h}m");
+
+        // Force reset must unlock active CAPTCHA cooldown
+        assert!(matches!(engine.reset_cooldown("acc-cb"), Err(P9xError::Conflict(_))));
+        let forced = engine.reset_cooldown_with_options("acc-cb", true).expect("force reset");
+        assert_eq!(forced["accounts"][0]["inCooldown"], false);
+        assert_eq!(forced["accounts"][0]["consecutiveErrors"], 0);
+
+        // Simulate 1st -> expire -> 2nd (24h) -> expire -> 3rd (circuit breaker auto-pause)
+        engine.run_account_now("acc-cb", true).await.expect("cap 1b");
+        engine.inner.lock().unwrap().state.accounts.get_mut("acc-cb").unwrap().cooldown_until =
+            Some((Utc::now() - ChronoDuration::seconds(5)).to_rfc3339());
+
+        let before_2 = Utc::now();
+        engine.run_account_now("acc-cb", true).await.expect("cap 2");
+        let st2 = engine.get_status();
+        let cd2 = DateTime::parse_from_rfc3339(st2["accounts"][0]["cooldownUntil"].as_str().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        let diff2_h = (cd2 - before_2).num_minutes();
+        assert!((1435..=1445).contains(&diff2_h), "expected ~24h, got {diff2_h}m");
+
+        engine.inner.lock().unwrap().state.accounts.get_mut("acc-cb").unwrap().cooldown_until =
+            Some((Utc::now() - ChronoDuration::seconds(5)).to_rfc3339());
+        engine.run_account_now("acc-cb", true).await.expect("cap 3");
+        let st3 = engine.get_status();
+        assert_eq!(st3["accounts"][0]["consecutiveErrors"], 3);
+        assert_eq!(st3["accounts"][0]["lastStatus"], "needs_manual_review");
+        assert_eq!(st3["accounts"][0]["cooldownReason"], "needs_manual_review");
+        assert_eq!(st3["accounts"][0]["enabled"], false);
+
+        // Force reset re-enables an auto-paused account
+        let unlocked = engine.reset_cooldown_with_options("acc-cb", true).expect("unlock paused");
+        assert_eq!(unlocked["accounts"][0]["enabled"], true);
+        assert_eq!(unlocked["accounts"][0]["lastStatus"], "idle");
+        assert_eq!(unlocked["accounts"][0]["consecutiveErrors"], 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_route_cooldown_orphan_pruning_and_startup_failure_quota() {
+        let dir = std::env::temp_dir().join(format!("p9x_wu_rt_{}", short_id("r")));
+        let paths = AppPaths::new(&dir);
+        paths.ensure_runtime_dirs().unwrap();
+        let store = Arc::new(AccountStore::load(paths.clone()).unwrap());
+        let ck_path = paths.account_cookies_path("acc-live");
+        fs::create_dir_all(ck_path.parent().unwrap()).unwrap();
+        fs::write(&ck_path, "[]").unwrap();
+
+        // Pre-seed an orphan account in warmup_state.json
+        fs::write(
+            &paths.warmup_state_json,
+            r#"{"enabled":true,"accounts":{"acc-orphan":{"accountId":"acc-orphan","handle":"ghost"}}}"#,
+        )
+        .unwrap();
+
+        store
+            .update_config(|cfg| {
+                cfg.accounts.push(Account {
+                    id: "acc-live".into(),
+                    name: "LiveAcc".into(),
+                    platform: "tiktok".into(),
+                    username: "liveuser".into(),
+                    ..Default::default()
+                });
+                Ok(())
+            })
+            .unwrap();
+
+        // Startup failure (egress_unavailable) must NOT consume sessions_today
+        let fail_runner = Arc::new(MockRunner {
+            stdout: r#"{"ok":false,"code":"egress_unavailable","duration_sec":1,"error":"egress down"}"#.into(),
+        });
+        let engine = WarmupEngine::load(store, None, Some(fail_runner), None, EventBus::new(32));
+        let st = engine.get_status();
+        assert_eq!(st["accounts"].as_array().unwrap().len(), 1);
+        assert!(!engine.inner.lock().unwrap().state.accounts.contains_key("acc-orphan"));
+
+        engine.run_account_now("acc-live", false).await.expect("startup fail");
+        assert_eq!(engine.get_status()["accounts"][0]["sessionsToday"], 0);
+
+        // Route cooldown blocks same-route execution within route_cooldown_min
+        let now = Utc::now();
+        let mut st_file = WarmupStateFile {
+            route_cooldown_min: 45,
+            ..Default::default()
+        };
+        st_file
+            .last_route_run_at
+            .insert("direct".into(), (now - ChronoDuration::minutes(10)).to_rfc3339());
+        assert!(route_cooldown_remaining(&st_file, false, now).is_some());
+        assert!(route_cooldown_remaining(&st_file, true, now).is_none());
+        st_file
+            .last_route_run_at
+            .insert("direct".into(), (now - ChronoDuration::minutes(50)).to_rfc3339());
+        assert!(route_cooldown_remaining(&st_file, false, now).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }
