@@ -303,9 +303,9 @@
           </div>
 
           <div class="wu-card-actions">
-            <button type="button" class="btn btn-sm btn-accent-sm" data-wu-action="save">Guardar</button>
+            <button type="button" class="btn btn-sm btn-accent-sm" data-wu-action="save">Guardar ajustes de esta cuenta</button>
             <button type="button" class="btn btn-sm btn-primary" data-wu-action="run" ${busyGlobal ? 'disabled' : ''}>${isRunning ? 'Ejecutando...' : '▶ Ejecutar ahora'}</button>
-            <button type="button" class="btn btn-sm btn-neutral-sm" data-wu-action="dry-run" ${busyGlobal ? 'disabled' : ''}>🧪 Dry-Run</button>
+            <button type="button" class="btn btn-sm btn-neutral-sm" data-wu-action="dry-run" ${busyGlobal ? 'disabled' : ''}>Simular sesión</button>
             ${resetCooldownControl}
           </div>
         </article>

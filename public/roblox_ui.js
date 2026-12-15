@@ -371,7 +371,7 @@
         ingBadge.textContent = `Captura PC: 🟢 ${mbps} Mbps (${route})`;
         ingBadge.className = 'tag tag-accent';
       } else {
-        ingBadge.textContent = 'Captura PC: esperando';
+        ingBadge.textContent = 'Captura no detectada';
         ingBadge.className = 'tag';
       }
     }
@@ -406,7 +406,12 @@
       }
     }
     if (goBtn) goBtn.disabled = Boolean(activeLive || isIngestLive) || !hasAccount;
-    if (stopBtn) stopBtn.disabled = !activeLive && !isIngestLive;
+    const hasActiveEmission = Boolean(activeLive || isIngestLive);
+    if (stopBtn) stopBtn.disabled = !hasActiveEmission;
+    const stopHint = el('rbxStopLiveHint');
+    if (stopHint) {
+      stopHint.style.display = hasActiveEmission ? 'none' : 'inline';
+    }
   }
 
   function renderRobloxLiveError(err) {
@@ -419,14 +424,21 @@
     }
     const isVpnDown = Boolean(err.vpnDown || (err.status === 503 && /vpn|tun-p9x/i.test(String(err.message || ''))));
     const title = isVpnDown
-      ? 'HTTP 503 · VPN (p9x-vpn) caída — emisión Roblox bloqueada sin fuga a IP local'
-      : `Error al iniciar Roblox Live${err.status ? ` (HTTP ${err.status})` : ''}`;
+      ? 'La VPN de TikTok (p9x-vpn) no está activa — emisión bloqueada sin fuga a tu IP'
+      : 'No se pudo iniciar la emisión de Roblox';
+    const techSummary = isVpnDown
+      ? `HTTP 503 · VPN (p9x-vpn) caída`
+      : `Estado técnico${err.status ? ` (HTTP ${err.status})` : ''}`;
     box.innerHTML = `
       <strong>${esc(title)}</strong>
       <div>${esc(err.message || 'No se pudo iniciar la transmisión de Roblox.')}</div>
+      <details class="tech-details-inline" style="margin-top:6px;">
+        <summary>Ver detalles</summary>
+        <div class="hint" style="margin-top:4px;">${esc(techSummary)}</div>
+      </details>
       ${isVpnDown ? `
         <div class="live-error-banner-actions">
-          <button type="button" class="btn btn-sm btn-accent-sm" data-rbx-err-act="open-vpn">Abrir VPN y Red</button>
+          <button type="button" class="btn btn-sm btn-accent-sm" data-rbx-err-act="open-vpn">Abrir VPN (Solo TikTok)</button>
           <button type="button" class="btn btn-sm btn-neutral-sm" data-rbx-err-act="force-direct">Usar Sin VPN (directo)</button>
         </div>
       ` : ''}

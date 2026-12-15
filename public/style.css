@@ -3218,6 +3218,7 @@ body.pin-modal-open {
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
+  flex-wrap: wrap;
   gap: 10px;
 }
 
@@ -3273,11 +3274,14 @@ body.pin-modal-open {
   font-size: 0.72rem;
   font-weight: 600;
   padding: 4px 10px;
-  border-radius: 999px;
+  border-radius: 14px;
   background: rgba(148, 163, 184, 0.12);
   color: var(--text-secondary);
   border: 1px solid var(--border-subtle);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  line-height: 1.3;
 }
 
 .hub-status-pill.is-ok {
@@ -6034,7 +6038,94 @@ body:has(.panel-notice-error.is-visible) #statusNotice { opacity: 0; }
   gap: .5rem;
 }
 #activeStreamsPill, .btn-stop-stream { min-height: 32px; cursor: pointer; }
-#streamsContainer { scroll-margin-top: 6rem; }
+#streamsContainer,
+#toolGuideBanner,
+.workspace-intro,
+.tab-panel,
+.tab-panel h2,
+.tab-panel .card-header,
+.tool-guide-banner,
+.plat-home-hero,
+.dance-party-head,
+#ksChannelsHeading {
+  scroll-margin-top: 96px;
+}
+
+#tab-streams.is-war3d-studio .stream-form {
+  display: flex;
+  flex-direction: column;
+}
+#tab-streams.is-war3d-studio .stream-form > .form-step[data-step="scene"] {
+  order: -1;
+}
+
+.war3d-preview-card {
+  margin-top: 12px;
+  padding: 12px;
+  border-radius: 12px;
+  border: 1px solid var(--p9x-border, rgba(148, 163, 184, 0.25));
+  background: rgba(15, 23, 42, 0.45);
+  text-align: center;
+}
+.war3d-preview-status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 14px 12px;
+  color: var(--p9x-muted, #94a3b8);
+  font-size: 0.86rem;
+}
+.war3d-preview-status.is-error {
+  color: #fca5a5;
+}
+.fb-inline-block-notice {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  background: rgba(245, 158, 11, 0.12);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 0.84rem;
+}
+.fb-schedule-summary {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--p9x-border, rgba(148, 163, 184, 0.2));
+  background: rgba(56, 189, 248, 0.08);
+  font-size: 0.82rem;
+  margin-bottom: 10px;
+}
+
+.tech-details-inline summary {
+  cursor: pointer;
+  font-size: 0.78rem;
+  color: var(--p9x-muted, #94a3b8);
+  user-select: none;
+}
+.tech-details-inline summary:hover {
+  color: var(--text-primary, #f8fafc);
+}
+
+@media (max-width: 768px) {
+  .btn-primary,
+  .btn-secondary,
+  .tab-btn,
+  .plat-pill-btn,
+  .ks-subtab,
+  .subtab-btn,
+  .kind-btn {
+    min-height: 44px;
+  }
+  .ks-sched-row {
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 8px;
+  }
+}
 @media (pointer: coarse) {
   .btn-stop-stream, #activeStreamsPill, #mobileSidebarBtn { min-height: 44px; }
 }

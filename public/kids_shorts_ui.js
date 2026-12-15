@@ -178,16 +178,18 @@
     if (el('ksKpiToday')) el('ksKpiToday').textContent = `${ksState.producedToday || 0} hoy · Hist. ${ksState.antiBot?.structuredHistoryCount || 0}/600`;
 
     const nextSlot = ksState.nextSlotInfo;
+    const schedEnabled = Boolean(ksState.settings?.enabled);
     const chCount = getChannelList().length;
+    const hasRealSlot = Boolean(schedEnabled && nextSlot && (nextSlot.effectiveTime || nextSlot.time));
     if (el('ksKpiNext')) {
-      el('ksKpiNext').textContent = nextSlot
+      el('ksKpiNext').textContent = hasRealSlot
         ? `${nextSlot.effectiveTime || nextSlot.time}`
-        : (ksState.nextRotationAccount || 'hades').toUpperCase();
+        : 'Sin envío programado';
     }
     if (el('ksKpiNextSub')) {
-      el('ksKpiNextSub').textContent = nextSlot
-        ? `${String(nextSlot.account || '').toUpperCase()}${nextSlot.tomorrow ? ' (mañana)' : ' (hoy con jitter)'}`
-        : `${chCount} canales gaming`;
+      el('ksKpiNextSub').textContent = hasRealSlot
+        ? `${String(nextSlot.account || '').toUpperCase()}${nextSlot.tomorrow ? ' (mañana)' : ' (hoy, hora ajustada)'}`
+        : (schedEnabled ? `${chCount} canal(es) sin horas activas` : 'Programación en pausa');
     }
 
     const vidCount = (ksState.videos || []).length;
@@ -250,11 +252,16 @@
     }
 
     const prodBtn = el('ksProduceNowBtn');
+    const prodOnlyBtn = el('ksProduceOnlyBtn');
     if (prodBtn) {
       prodBtn.disabled = Boolean(ksState.isProducing);
       prodBtn.textContent = ksState.isProducing
         ? `Produciendo (${ksState.currentJob?.account || '...'})...`
-        : 'Generar Short Ahora';
+        : 'Publicar Short';
+    }
+    if (prodOnlyBtn) {
+      prodOnlyBtn.disabled = Boolean(ksState.isProducing);
+      prodOnlyBtn.textContent = ksState.isProducing ? 'En curso...' : 'Producir Short';
     }
 
     const cancelBtn = el('ksCancelProduceBtn');
@@ -313,11 +320,18 @@
       const qbTag = qb > 0
         ? `<span class="ks-status-pill is-err">Circuit Breaker: ${qb} canal(es) en pausa</span>`
         : `<span class="tag tag-accent">Circuit Breaker: OK</span>`;
+      const tzEl = el('ksScheduleTzHint');
+      if (tzEl) {
+        try {
+          const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Santo_Domingo';
+          tzEl.textContent = `Zona horaria: ${tz}`;
+        } catch {}
+      }
       antiStrip.innerHTML = [
-        `<span class="tag">Historial largo: ${histCount}/${histMax}</span>`,
-        `<span class="tag">Rotación justa LRU</span>`,
+        `<span class="tag">Historial: ${histCount}/${histMax}</span>`,
+        `<span class="tag">Rotación equilibrada</span>`,
         `<span class="tag">Miniaturas: Omitidas</span>`,
-        `<span class="tag">Comentario: +${esc(ab.delayedCommentSec || '45-135')}s</span>`,
+        `<span class="tag">Comentario diferido: +${esc(ab.delayedCommentSec || '45-135')}s</span>`,
         qbTag
       ].join('');
     }
@@ -340,28 +354,39 @@
     const channels = getChannelList();
     list.innerHTML = slots.map((s, idx) => {
       const effBadge = (s.effectiveTime && (Number(ksState.settings?.jitterMin || 0) > 0 || s.effectiveTime !== s.time))
-        ? `<span class="hint p9x-accent-title" style="font-size:0.7rem;line-height:1.1;" title="Hora real con jitter humano para hoy">Hoy ~${esc(s.effectiveTime)}</span>`
+        ? `<span class="hint p9x-accent-title" style="font-size:0.7rem;line-height:1.1;" title="Hora estimada con variación aleatoria para hoy">Hoy ~${esc(s.effectiveTime)}</span>`
         : '';
       const chOptions = channels.map((c) => `<option value="${esc(c.id)}" ${s.account === c.id ? 'selected' : ''}>${esc(c.channelName || c.id)}</option>`).join('');
       const hasMatch = channels.some((c) => c.id === s.account);
       const extraOpt = !hasMatch && s.account ? `<option value="${esc(s.account)}" selected>${esc(s.account)}</option>` : '';
+      const rowNum = idx + 1;
+      const timeId = `ksSlotTime_${idx}`;
+      const accId = `ksSlotAccount_${idx}`;
+      const tplId = `ksSlotTemplate_${idx}`;
       return `
       <div class="ks-sched-row" data-idx="${idx}">
-        <label class="checkbox-container" style="margin:0;">
-          <input type="checkbox" class="ks-slot-enabled" ${s.enabled !== false ? 'checked' : ''} />
+        <label class="checkbox-container" style="margin:0;" title="Activar horario ${rowNum}">
+          <input type="checkbox" class="ks-slot-enabled" aria-label="Activar horario ${rowNum}" ${s.enabled !== false ? 'checked' : ''} />
         </label>
         <div style="display:flex;flex-direction:column;gap:2px;">
-          <input type="time" class="ks-slot-time" value="${esc(s.time || '13:30')}" />
+          <label for="${timeId}" class="sr-only">Hora del envío ${rowNum}</label>
+          <input id="${timeId}" type="time" class="ks-slot-time" aria-label="Hora del envío ${rowNum}" value="${esc(s.time || '13:30')}" />
           ${effBadge}
         </div>
-        <select class="ks-slot-account">
-          ${chOptions}${extraOpt}
-        </select>
-        <select class="ks-slot-template">
-          <option value="">Plantilla Auto</option>
-          ${templates.map((t) => `<option value="${esc(t.id)}" ${s.template === t.id ? 'selected' : ''}>${esc(t.label)}</option>`).join('')}
-        </select>
-        <button type="button" class="btn btn-sm btn-danger-sm ks-remove-slot-btn" data-idx="${idx}" title="Quitar horario">✕</button>
+        <div>
+          <label for="${accId}" class="sr-only">Canal del envío ${rowNum}</label>
+          <select id="${accId}" class="ks-slot-account" aria-label="Canal del envío ${rowNum}">
+            ${chOptions}${extraOpt}
+          </select>
+        </div>
+        <div>
+          <label for="${tplId}" class="sr-only">Plantilla del envío ${rowNum}</label>
+          <select id="${tplId}" class="ks-slot-template" aria-label="Plantilla del envío ${rowNum}">
+            <option value="">Plantilla Auto</option>
+            ${templates.map((t) => `<option value="${esc(t.id)}" ${s.template === t.id ? 'selected' : ''}>${esc(t.label)}</option>`).join('')}
+          </select>
+        </div>
+        <button type="button" class="btn btn-sm btn-danger-sm ks-remove-slot-btn" data-idx="${idx}" aria-label="Quitar hora ${rowNum}">Quitar hora</button>
       </div>
     `;
     }).join('');
@@ -630,7 +655,22 @@
     lastVideosSig = sig;
 
     if (videos.length === 0) {
-      grid.innerHTML = `<div class="hint" style="padding:12px;">${allVideos.length === 0 ? 'Aún no hay Shorts renderizados en output/. Pulsa "Generar Short Ahora".' : 'Ningún Short coincide con los filtros seleccionados.'}</div>`;
+      if (allVideos.length === 0) {
+        grid.innerHTML = `
+          <div class="empty-state" style="grid-column:1/-1;padding:18px;display:flex;flex-direction:column;align-items:center;gap:10px;">
+            <p style="margin:0;">Aún no hay Shorts en tu biblioteca.</p>
+            <button type="button" id="ksCreateFirstShortBtn" class="btn btn-sm btn-primary">Crear primer Short</button>
+          </div>
+        `;
+        el('ksCreateFirstShortBtn')?.addEventListener('click', () => {
+          setActiveSubView('overview');
+          const prodBtn = el('ksProduceNowBtn');
+          prodBtn?.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+          prodBtn?.focus?.();
+        });
+      } else {
+        grid.innerHTML = '<div class="hint" style="padding:12px;">Ningún Short coincide con los filtros seleccionados.</div>';
+      }
       return;
     }
 
@@ -967,11 +1007,11 @@
 
     el('ksProduceAccount')?.addEventListener('change', () => renderCharacterSelect());
 
-    el('ksProduceNowBtn')?.addEventListener('click', async () => {
+    async function triggerShortsProduce({ forceNoUpload = null } = {}) {
       const account = el('ksProduceAccount')?.value || 'rotate';
       const template = el('ksProduceTemplate')?.value || '';
       const character = el('ksProduceCharacter')?.value || '';
-      const noUpload = Boolean(el('ksProduceNoUpload')?.checked);
+      const noUpload = forceNoUpload !== null ? Boolean(forceNoUpload) : Boolean(el('ksProduceNoUpload')?.checked);
       try {
         const res = await deps.apiJson('/api/kids-shorts/produce', {
           method: 'POST',
@@ -980,10 +1020,21 @@
         });
         applyApiStateResponse(res);
         renderAll();
-        deps.notify?.(`Producción iniciada para: ${(res.job?.queue || [account]).join(', ')}.`);
+        deps.notify?.(noUpload
+          ? `Producción local iniciada (sin publicar) para: ${(res.job?.queue || [account]).join(', ')}.`
+          : `Producción y publicación iniciada para: ${(res.job?.queue || [account]).join(', ')}.`);
       } catch (err) {
         deps.notify?.(err.message, true);
       }
+    }
+
+    el('ksProduceOnlyBtn')?.addEventListener('click', () => triggerShortsProduce({ forceNoUpload: true }));
+    el('ksProduceNowBtn')?.addEventListener('click', () => triggerShortsProduce({ forceNoUpload: null }));
+
+    el('ksDiscardSettingsBtn')?.addEventListener('click', () => {
+      scheduleDirty = false;
+      renderAll();
+      deps.notify?.('Cambios de programación descartados.');
     });
 
     el('ksCancelProduceBtn')?.addEventListener('click', async () => {
@@ -1642,9 +1693,16 @@
     getState() {
       return ksState;
     },
-    openSubView(viewName) {
+    openSubView(viewName, opts = {}) {
       setActiveSubView(viewName);
       if (viewName === 'radar') loadTrendingCharacters();
+      if (opts && opts.focusHeader && viewName === 'channels') {
+        const heading = el('ksChannelsHeading');
+        if (heading) {
+          heading.scrollIntoView?.({ block: 'start', behavior: 'auto' });
+          heading.focus?.({ preventScroll: true });
+        }
+      }
     },
     applySnapshot(snap) {
       if (!snap) return;

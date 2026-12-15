@@ -41,26 +41,121 @@
     return Array.isArray(fbState?.accounts) ? fbState.accounts : [];
   }
 
+  function isReelsReady(acc) {
+    return Boolean(acc && acc.hasFbToken && acc.fbPageId);
+  }
+
+  function updateReelsAccountLockUI() {
+    const accs = getFbAccounts();
+    const accById = new Map(accs.map((a) => [a.id, a]));
+    const readyAccs = accs.filter(isReelsReady);
+
+    const checkPair = (selId, noticeId, disableButtons = []) => {
+      const sel = el(selId);
+      const notice = el(noticeId);
+      if (!sel || !notice) return;
+      const chosen = accById.get(sel.value) || null;
+      const blocked = !chosen || !isReelsReady(chosen);
+      if (chosen && !isReelsReady(chosen)) {
+        notice.innerHTML = `
+          <span><strong>Esta página solo está conectada para Live.</strong> Conéctala en Graph API para publicar Reels.</span>
+          <button type="button" class="btn btn-sm btn-primary fb-goto-reels-connect">Conectar página para Reels</button>
+        `;
+        notice.style.display = 'flex';
+      } else if (accs.length > 0 && readyAccs.length === 0) {
+        notice.innerHTML = `
+          <span><strong>Esta página solo está conectada para Live.</strong> No hay ninguna página con Token de Página para Reels.</span>
+          <button type="button" class="btn btn-sm btn-primary fb-goto-reels-connect">Conectar página para Reels</button>
+        `;
+        notice.style.display = 'flex';
+      } else {
+        notice.style.display = 'none';
+        notice.innerHTML = '';
+      }
+      notice.querySelector('.fb-goto-reels-connect')?.addEventListener('click', () => {
+        if (typeof deps.openAddFacebookAccount === 'function') deps.openAddFacebookAccount();
+      });
+      for (const btnId of disableButtons) {
+        const b = el(btnId);
+        if (b) b.disabled = blocked;
+      }
+    };
+
+    checkPair('fbCampAccountSelect', 'fbCampAccountBlockNotice', ['fbSaveCampBtn', 'fbSaveDraftBtn']);
+    checkPair('fbQuickClipAccount', 'fbQuickClipBlockNotice', []);
+    document.querySelectorAll('#fbQuickClipsGrid .fb-upload-clip-btn').forEach((btn) => {
+      const qAcc = accById.get(el('fbQuickClipAccount')?.value || '');
+      btn.disabled = !qAcc || !isReelsReady(qAcc);
+    });
+  }
+
+  function updateScheduleSummary() {
+    const box = el('fbScheduleSummary');
+    const saveBtn = el('fbSaveCampBtn');
+    const enabled = Boolean(el('fbCampEnabled')?.checked);
+    const autoPublish = Boolean(el('fbCampAutoPublish')?.checked);
+    const perDay = Math.max(1, Math.min(12, Number(el('fbCampPerDay')?.value) || 3));
+    const intervalMin = Math.max(30, Math.min(720, Number(el('fbCampInterval')?.value) || 180));
+    let tz = 'America/Santo_Domingo';
+    try {
+      tz = Intl.DateTimeFormat().resolvedOptions().timeZone || tz;
+    } catch {}
+    const nextDate = new Date(Date.now() + intervalMin * 60 * 1000);
+    const nextTimeStr = nextDate.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+
+    if (saveBtn && !editingCampaignId) {
+      saveBtn.textContent = enabled ? 'Activar programación' : 'Crear campaña';
+    }
+    if (!box) return;
+    if (!enabled) {
+      box.textContent = autoPublish
+        ? 'Programación desactivada: se guardará como campaña pausada (la publicación automática solo corre al activar programación).'
+        : 'Modo borrador: la campaña se guardará pausada sin programar ni publicar todavía.';
+    } else if (autoPublish) {
+      box.textContent = `Programación + publicación automática: ${perDay} Reel(s)/día cada ${intervalMin} min · próx. aprox. ${nextTimeStr} (${tz}).`;
+    } else {
+      box.textContent = `Programación en borrador: genera hasta ${perDay} Reel(s)/día cada ${intervalMin} min sin publicar automáticamente · próx. aprox. ${nextTimeStr} (${tz}).`;
+    }
+  }
+
   function renderAccountSelects() {
     const accs = getFbAccounts();
+    const readyAccs = accs.filter(isReelsReady);
+    const liveOnlyAccs = accs.filter((a) => !isReelsReady(a));
     const sel = el('fbCampAccountSelect');
     const quickSel = el('fbQuickClipAccount');
     const emptyNotice = el('fbNoAccountsNotice');
     if (emptyNotice) emptyNotice.style.display = accs.length === 0 ? 'flex' : 'none';
 
-    const optsHtml = accs.length > 0
-      ? accs.map((a) => {
-        const badge = a.hasFbToken && a.fbPageId ? 'Lista para Reels' : 'Solo Facebook Live';
-        return `<option value="${esc(a.id)}">${esc(a.name)} (${badge})</option>`;
-      }).join('')
-      : '<option value="">Primero agrega tu Página arriba en "Conectar Página Facebook"</option>';
+    let optsHtml = '';
+    if (accs.length === 0) {
+      optsHtml = '<option value="">Primero conecta una página en "Conectar para Reels"</option>';
+    } else {
+      const placeholder = readyAccs.length === 0
+        ? '<option value="">Selecciona una página conectada para Reels…</option>'
+        : '';
+      const readyHtml = readyAccs
+        .map((a) => `<option value="${esc(a.id)}">${esc(a.name)} (Lista para Reels)</option>`)
+        .join('');
+      const liveOnlyHtml = liveOnlyAccs
+        .map((a) => `<option value="${esc(a.id)}">${esc(a.name)} (Solo Facebook Live)</option>`)
+        .join('');
+      optsHtml = placeholder + readyHtml + liveOnlyHtml;
+    }
 
     for (const s of [sel, quickSel]) {
       if (!s) continue;
       const prev = s.value;
       s.innerHTML = optsHtml;
-      if (prev && accs.some((a) => a.id === prev)) s.value = prev;
+      if (prev && readyAccs.some((a) => a.id === prev)) {
+        s.value = prev;
+      } else if (readyAccs.length > 0) {
+        s.value = readyAccs[0].id;
+      } else {
+        s.value = '';
+      }
     }
+    updateReelsAccountLockUI();
   }
 
   function renderKpis() {
@@ -78,7 +173,7 @@
     if (!list) return;
     const camps = Array.isArray(fbState?.campaigns) ? fbState.campaigns : [];
     if (camps.length === 0) {
-      list.innerHTML = '<div class="hint" style="padding:10px;">Sin campañas activas todavía. Completa los campos de arriba y pulsa Guardar para empezar.</div>';
+      list.innerHTML = '<div class="hint" style="padding:10px;">Sin campañas todavía. Completa los campos de arriba y pulsa "Crear campaña" o "Guardar borrador" para empezar.</div>';
       return;
     }
     list.innerHTML = camps.map((c) => {
@@ -118,7 +213,12 @@
     if (!box) return;
     const clips = deps.getGrowthClips?.() || [];
     if (clips.length === 0) {
-      box.innerHTML = '<div class="hint" style="padding:10px;">Aún no tienes videos listos. Usa "Recortar Videos en Vertical 9:16" en el menú de Facebook o activa una campaña a la izquierda.</div>';
+      box.innerHTML = `
+        <div class="empty-state" style="padding:14px;display:flex;flex-direction:column;align-items:center;gap:8px;">
+          <span class="hint">Aún no tienes clips verticales listos para publicar como Reel.</span>
+          <button type="button" class="btn btn-sm btn-primary" data-open-platform="facebook" data-open-tab="growth-clips">Crear o elegir un clip</button>
+        </div>
+      `;
       return;
     }
     box.innerHTML = clips.slice(0, 8).map((c) => `
@@ -189,12 +289,12 @@
             <strong>${esc(pg.pageName)}</strong>
             <span class="hint" style="margin-left:6px;">ID: <code>${esc(pg.pageId)}</code> · ${fmtCompact(pg.followersCount)} seg.</span>
           </div>
-          <span class="tag ${pg.permanentToken ? 'tag-accent' : ''}">${pg.permanentToken ? 'Token Permanente ✓' : 'Página Lista'}</span>
+          <span class="tag ${pg.permanentToken ? 'tag-accent' : ''}">${pg.permanentToken ? 'Token de Página (larga duración)' : 'Página lista'}</span>
         </div>
         <div class="inline-actions-row" style="gap:8px;margin-top:8px;flex-wrap:wrap;">
           <input type="password" class="fb-disc-key" placeholder="Stream Key RTMPS opcional (solo si harás Facebook Live)" style="flex:1;min-width:220px;" />
           <button type="button" class="btn btn-sm btn-primary fb-connect-discovered-btn" data-page-id="${esc(pg.pageId)}" data-page-name="${esc(pg.pageName)}">
-            ${pg.alreadyConnected ? 'Actualizar Token Permanente' : '+ Conectar Página'}
+            ${pg.alreadyConnected ? 'Actualizar Token de Página' : '+ Conectar para Reels'}
           </button>
         </div>
       </div>
@@ -208,6 +308,8 @@
     renderQuickClips();
     renderHistoryAndLogs();
     renderMetaWizard();
+    updateReelsAccountLockUI();
+    updateScheduleSummary();
   }
 
   function bindEvents() {
@@ -258,8 +360,8 @@
         if (el('fbMetaAppSecret')) el('fbMetaAppSecret').value = '';
         if (res.metaApp && fbState) fbState.metaApp = res.metaApp;
         renderMetaWizard();
-        const modeTxt = res.exchangedLongLived ? ' con Token Permanente' : '';
-        deps.notify?.(`Detectadas ${res.pages?.length || 0} Página(s)${modeTxt}. Pulsa "+ Conectar Página".`);
+        const modeTxt = res.exchangedLongLived ? ' con Token de Página de larga duración' : '';
+        deps.notify?.(`Detectadas ${res.pages?.length || 0} Página(s)${modeTxt}. Pulsa "+ Conectar para Reels".`);
       } catch (err) {
         deps.notify?.(err.message, true);
       } finally {
@@ -299,24 +401,36 @@
       }
     });
 
+    el('fbCampAccountSelect')?.addEventListener('change', updateReelsAccountLockUI);
+    el('fbQuickClipAccount')?.addEventListener('change', updateReelsAccountLockUI);
+    for (const id of ['fbCampEnabled', 'fbCampAutoPublish', 'fbCampPerDay', 'fbCampInterval']) {
+      el(id)?.addEventListener('change', updateScheduleSummary);
+      el(id)?.addEventListener('input', updateScheduleSummary);
+    }
+
     el('fbCancelCampEditBtn')?.addEventListener('click', () => {
       editingCampaignId = null;
       el('fbSaveCampBtn').textContent = 'Crear campaña';
       el('fbCancelCampEditBtn').hidden = true;
       el('fbCampAccountSelect').closest('form')?.reset();
+      renderAccountSelects();
+      updateScheduleSummary();
     });
 
-    el('fbSaveCampBtn')?.addEventListener('click', async (event) => {
-      const save = event.currentTarget;
+    async function submitCampaign({ forceDraft = false, triggerBtn = null } = {}) {
       const accountId = el('fbCampAccountSelect')?.value || '';
-      if (!accountId) {
-        deps.notify?.('Primero crea una cuenta de Facebook en la sección Cuentas.', true);
+      const chosen = getFbAccounts().find((a) => a.id === accountId);
+      if (!chosen || !isReelsReady(chosen)) {
+        deps.notify?.('Esta página solo está conectada para Live. Conéctala en "Conectar para Reels" primero.', true);
+        updateReelsAccountLockUI();
         return;
       }
-      save.disabled = true;
+      if (triggerBtn) triggerBtn.disabled = true;
       try {
         const editing = editingCampaignId;
         const endpoint = editing ? `/api/facebook/campaigns/${encodeURIComponent(editing)}` : '/api/facebook/campaigns';
+        const enabledVal = forceDraft ? false : Boolean(el('fbCampEnabled')?.checked);
+        const autoPubVal = forceDraft ? false : Boolean(el('fbCampAutoPublish')?.checked);
         const res = await deps.apiJson(endpoint, {
           method: editing ? 'PATCH' : 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -329,21 +443,30 @@
             intervalMin: Number(el('fbCampInterval')?.value) || 180,
             clipDurationSec: Number(el('fbCampDur')?.value) || 22,
             quality: el('fbCampQuality')?.value || '720p30',
-            enabled: Boolean(el('fbCampEnabled')?.checked),
-            autoPublish: Boolean(el('fbCampAutoPublish')?.checked)
+            enabled: enabledVal,
+            autoPublish: autoPubVal
           })
         });
         fbState = res;
         editingCampaignId = null;
-        save.textContent = 'Crear campaña';
-        el('fbCancelCampEditBtn').hidden = true;
+        if (el('fbSaveCampBtn')) el('fbSaveCampBtn').textContent = 'Crear campaña';
+        if (el('fbCancelCampEditBtn')) el('fbCancelCampEditBtn').hidden = true;
         renderAll();
-        deps.notify?.('Campaña Facebook Reels guardada.');
+        deps.notify?.(forceDraft ? 'Borrador de campaña guardado (sin programar ni publicar).' : 'Campaña Facebook Reels guardada.');
       } catch (err) {
         deps.notify?.(err.message, true);
       } finally {
-        save.disabled = false;
+        if (triggerBtn) triggerBtn.disabled = false;
+        updateReelsAccountLockUI();
       }
+    }
+
+    el('fbSaveDraftBtn')?.addEventListener('click', (event) => {
+      submitCampaign({ forceDraft: true, triggerBtn: event.currentTarget });
+    });
+
+    el('fbSaveCampBtn')?.addEventListener('click', (event) => {
+      submitCampaign({ forceDraft: false, triggerBtn: event.currentTarget });
     });
 
     el('fbCampaignsList')?.addEventListener('click', async (e) => {
@@ -421,8 +544,9 @@
       const btn = e.target.closest('.fb-upload-clip-btn');
       if (!btn) return;
       const accountId = el('fbQuickClipAccount')?.value || '';
-      if (!accountId) {
-        deps.notify?.('Selecciona una cuenta Facebook con Page ID y Token.', true);
+      const chosenQuick = getFbAccounts().find((a) => a.id === accountId);
+      if (!chosenQuick || !isReelsReady(chosenQuick)) {
+        deps.notify?.('Esta página solo está conectada para Live. Conéctala en "Conectar para Reels" primero.', true);
         return;
       }
       btn.disabled = true;

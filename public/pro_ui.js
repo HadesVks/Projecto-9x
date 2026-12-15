@@ -329,13 +329,38 @@
     }
   }
 
-  async function speakManualNow() {
+  function syncTtsLiveAvailability() {
+    const streams = typeof deps.getStreams === 'function' ? deps.getStreams() : [];
+    const activeCount = Array.isArray(streams)
+      ? streams.filter((s) => ['checking', 'starting', 'running', 'reconnecting'].includes(s.status)).length
+      : 0;
+    const liveBtn = el('ttsSpeakNowBtn');
+    const hint = el('ttsLiveStateHint');
+    if (liveBtn) {
+      liveBtn.disabled = activeCount === 0;
+      liveBtn.title = activeCount > 0
+        ? `Inyectar voz en ${activeCount} directo(s) activo(s)`
+        : 'Desactivado: no hay un directo activo ahora';
+    }
+    if (hint) {
+      hint.textContent = activeCount > 0
+        ? `Directo activo detectado (${activeCount}): "Hablar en el directo" enviará la voz al stream en vivo.`
+        : 'Hablar en el directo está desactivado porque no hay una emisión activa. Usa "Reproducir prueba" para escuchar la voz aquí.';
+    }
+    return activeCount;
+  }
+
+  async function speakManualNow({ previewOnly = false } = {}) {
     const text = el('ttsManualInput')?.value?.trim() || '';
     if (!text) {
       deps.notify?.('Escribe un texto primero para probar la voz.', true);
       return;
     }
-    const btn = el('ttsSpeakNowBtn');
+    if (!previewOnly && syncTtsLiveAvailability() === 0) {
+      deps.notify?.('No hay ningún directo activo ahora. Usa "Reproducir prueba" para escuchar la voz en local.', true);
+      return;
+    }
+    const btn = el(previewOnly ? 'ttsPreviewLocalBtn' : 'ttsSpeakNowBtn');
     if (btn) btn.disabled = true;
     try {
       const res = await deps.apiJson('/api/tts/speak', {
@@ -345,7 +370,7 @@
           text,
           voice: el('ttsVoiceSelect')?.value || '',
           useAi: Boolean(el('ttsManualAi')?.checked),
-          streamId: 'all'
+          streamId: previewOnly ? 'preview' : 'all'
         })
       });
       state.tts = res;
@@ -358,11 +383,14 @@
           a.play().catch(() => {});
         } catch {}
       }
-      deps.notify?.(`Voz sintetizada (${res.spoken?.engine || 'TTS'}, ${res.spoken?.duration || '?'}s).`);
+      deps.notify?.(previewOnly
+        ? `Prueba reproducida (${res.spoken?.engine || 'TTS'}, ${res.spoken?.duration || '?'}s).`
+        : `Voz enviada al directo activo (${res.spoken?.engine || 'TTS'}, ${res.spoken?.duration || '?'}s).`);
     } catch (err) {
       deps.notify?.(err.message, true);
     } finally {
       if (btn) btn.disabled = false;
+      syncTtsLiveAvailability();
     }
   }
 
@@ -706,7 +734,40 @@
       if (el('ttsDuckVal')) el('ttsDuckVal').textContent = e.target.value;
     });
     el('ttsSaveConfigBtn')?.addEventListener('click', saveTtsConfig);
-    el('ttsSpeakNowBtn')?.addEventListener('click', speakManualNow);
+    el('ttsPreviewLocalBtn')?.addEventListener('click', () => speakManualNow({ previewOnly: true }));
+    el('ttsSpeakNowBtn')?.addEventListener('click', () => speakManualNow({ previewOnly: false }));
+    syncTtsLiveAvailability();
+
+    // Timezone label in schedule form
+    const tzHint = el('schedTimezoneHint');
+    if (tzHint) {
+      try {
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Santo_Domingo';
+        tzHint.textContent = `Zona horaria local: ${tz}`;
+      } catch {}
+    }
+
+    // Analytics / Schedule mode tabs
+    const anTabs = el('anModeTabs');
+    if (anTabs) {
+      const applyAnView = (view) => {
+        anTabs.querySelectorAll('[data-an-view]').forEach((b) => {
+          const act = b.dataset.anView === view;
+          b.classList.toggle('active', act);
+          b.setAttribute('aria-selected', act ? 'true' : 'false');
+        });
+        const grid = el('analyticsDashboardGrid');
+        const resultsCol = el('analyticsCoinsCol');
+        const schedCol = grid?.children?.[1];
+        if (resultsCol) resultsCol.style.display = (view === 'results' || view === 'both') ? '' : 'none';
+        if (schedCol) schedCol.style.display = (view === 'schedule' || view === 'both') ? '' : 'none';
+        if (grid) grid.classList.toggle('single-col-grid', view !== 'both');
+      };
+      anTabs.addEventListener('click', (e) => {
+        const btn = e.target.closest('[data-an-view]');
+        if (btn) applyAnView(btn.dataset.anView);
+      });
+    }
     el('ttsManualInput')?.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); speakManualNow(); }
     });
@@ -941,8 +1002,10 @@
     applyTtsState(snap) {
       state.tts = snap;
       renderTtsPanel();
+      syncTtsLiveAvailability();
       renderCommandCenter();
     },
+    syncTtsLiveAvailability,
     applyTtsSpeak(rec) {
       if (!state.tts) state.tts = { config: {}, health: {}, voices: [], recentSpeaks: [] };
       const prev = Array.isArray(state.tts.recentSpeaks) ? state.tts.recentSpeaks : [];

@@ -89,6 +89,10 @@
           <i data-lucide="layout-grid" class="lu-ico"></i>
           <span>Inicio</span>
         </button>
+        <button type="button" id="pcbBackToStudioBtn" class="btn btn-sm btn-neutral-sm" data-open-platform="tiktok" data-open-tab="platform-home" style="display:none;">
+          <span aria-hidden="true">←</span>
+          <span>Volver al estudio</span>
+        </button>
         <div class="pcb-breadcrumb" aria-label="Ruta actual">
           <span id="bcPlatformName">Plataforma</span>
           <span class="pcb-sep">/</span>
@@ -106,7 +110,7 @@
           <span class="plat-dot"></span> Facebook
         </button>
         <button type="button" class="plat-pill-btn plat-pill-voice" data-platform="voice" data-open-platform="voice" data-open-tab="voice-studio">
-          <i data-lucide="mic" class="lu-ico"></i> Voz IA
+          <i data-lucide="mic" class="lu-ico"></i> Crear audio con IA
         </button>
         <button type="button" class="plat-pill-btn plat-pill-system" data-platform="system" data-open-platform="system">
           <i data-lucide="sliders-horizontal" class="lu-ico"></i> Ajustes
@@ -170,11 +174,11 @@
 
         <article class="cmd-kpi-card">
           <div class="cmd-kpi-head">
-            <span class="cmd-kpi-label"><svg class="ico" aria-hidden="true"><use href="#ico-activity"/></svg> Warmup y cooldowns</span>
-            <span id="cmdWarmupBadge" class="cmd-kpi-badge">Sin datos</span>
+            <span class="cmd-kpi-label"><svg class="ico" aria-hidden="true"><use href="#ico-activity"/></svg> Preparación de cuentas (Warmup)</span>
+            <span id="cmdWarmupBadge" class="cmd-kpi-badge">No configurado</span>
           </div>
-          <strong id="cmdKpiWarmup" class="cmd-kpi-value">0 / 0</strong>
-          <span id="cmdKpiWarmupSub" class="cmd-kpi-sub">Cuentas listas · 0 en cooldown</span>
+          <strong id="cmdKpiWarmup" class="cmd-kpi-value">No configurado</strong>
+          <span id="cmdKpiWarmupSub" class="cmd-kpi-sub">Sin cuentas en preparación (Warmup)</span>
         </article>
 
         <article class="cmd-kpi-card">
@@ -201,7 +205,7 @@
               </div>
               <div>
                 <h3>TikTok</h3>
-                <span class="phc-tagline">Directos, Dance Party, Roblox, Growth y Warmup</span>
+                <span class="phc-tagline">Directos, Dance Party, Roblox, Campañas y Warmup</span>
               </div>
             </div>
             <span id="hubTtStatus" class="hub-status-pill">Listo</span>
@@ -332,7 +336,7 @@
 
         <section class="cmd-ops-card" aria-labelledby="cmdWarmupHealthTitle">
           <div class="cmd-ops-head">
-            <h3 id="cmdWarmupHealthTitle"><svg class="ico" aria-hidden="true"><use href="#ico-activity"/></svg> Salud de Warmup y servicios</h3>
+            <h3 id="cmdWarmupHealthTitle"><svg class="ico" aria-hidden="true"><use href="#ico-activity"/></svg> Salud de preparación de cuentas (Warmup)</h3>
             <button type="button" class="cmd-chip-btn" data-open-platform="system" data-open-tab="warmup">Gestionar Warmup</button>
           </div>
           <div id="cmdWarmupSummaryList" class="cmd-ops-list">
@@ -385,10 +389,40 @@
         </div>
 
         <div class="nav-group">
-          <div class="nav-group-label">Inicio</div>
+          <div class="nav-group-label">Resumen</div>
         <button type="button" class="tab-btn" data-tab="platform-home">
             <svg class="ico" aria-hidden="true"><use href="#ico-compass"/></svg>
             <span class="tab-label">Resumen</span>
+          </button>
+        </div>
+        <div class="nav-group">
+          <div class="nav-group-label">Contenido</div>
+        <button type="button" class="tab-btn" data-tab="growth-autopilot">
+            <svg class="ico" aria-hidden="true"><use href="#ico-trending"/></svg>
+            <span class="tab-label">Campaña con meta</span>
+            <span id="growthCount" class="nav-badge">0</span>
+          </button>
+        <button type="button" class="tab-btn" data-tab="growth-series">
+            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
+            <span class="tab-label">Convertir videos largos en clips</span>
+          </button>
+        <button type="button" class="tab-btn" data-tab="growth-clips">
+            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
+            <span class="tab-label">Recortar video vertical</span>
+          </button>
+        <button type="button" class="tab-btn" data-tab="kids-shorts">
+            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
+            <span class="tab-label">YouTube Shorts</span>
+            <span id="kidsShortsCount" class="nav-badge">0</span>
+          </button>
+        <button type="button" class="tab-btn" data-tab="facebook-reels">
+            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
+            <span class="tab-label">Reels de Facebook</span>
+            <span id="fbReelsCount" class="nav-badge">0</span>
+          </button>
+        <button type="button" class="tab-btn" data-tab="voice-studio">
+            <svg class="ico" aria-hidden="true"><use href="#ico-mic"/></svg>
+            <span class="tab-label">Crear audio con IA</span>
           </button>
         </div>
         <div class="nav-group">
@@ -418,33 +452,25 @@
           </button>
         </div>
         <div class="nav-group">
-          <div class="nav-group-label">Growth y producción</div>
-        <button type="button" class="tab-btn" data-tab="growth-autopilot">
-            <svg class="ico" aria-hidden="true"><use href="#ico-trending"/></svg>
-            <span class="tab-label">Campañas de Growth</span>
-            <span id="growthCount" class="nav-badge">0</span>
-          </button>
-        <button type="button" class="tab-btn" data-tab="growth-series">
-            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
-            <span class="tab-label">C-Drama y momentos</span>
-          </button>
-        <button type="button" class="tab-btn" data-tab="growth-clips">
-            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
-            <span class="tab-label">Clips de Growth</span>
-          </button>
-        <button type="button" class="tab-btn" data-tab="kids-shorts">
-            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
-            <span class="tab-label">Kids Shorts</span>
-            <span id="kidsShortsCount" class="nav-badge">0</span>
-          </button>
-        <button type="button" class="tab-btn" data-tab="facebook-reels">
-            <svg class="ico" aria-hidden="true"><use href="#ico-video"/></svg>
-            <span class="tab-label">Reels de Facebook</span>
-            <span id="fbReelsCount" class="nav-badge">0</span>
+          <div class="nav-group-label">Resultados</div>
+        <button type="button" class="tab-btn" data-tab="analytics">
+            <svg class="ico" aria-hidden="true"><use href="#ico-chart"/></svg>
+            <span class="tab-label">Programar directos y resultados</span>
+            <span id="schedulesCount" class="nav-badge">0</span>
           </button>
         </div>
         <div class="nav-group">
-          <div class="nav-group-label">Alertas y Overlay</div>
+          <div class="nav-group-label">Cuentas y herramientas</div>
+        <button type="button" class="tab-btn" data-tab="accounts">
+            <svg class="ico" aria-hidden="true"><use href="#ico-users"/></svg>
+            <span class="tab-label">Cuentas</span>
+            <span id="accountsCount" class="nav-badge">0</span>
+          </button>
+        <button type="button" class="tab-btn" data-tab="warmup">
+            <svg class="ico" aria-hidden="true"><use href="#ico-activity"/></svg>
+            <span class="tab-label">Preparación (Warmup)</span>
+            <span id="warmupCount" class="nav-badge">0</span>
+          </button>
         <button type="button" class="tab-btn" data-tab="alerts-core">
             <svg class="ico" aria-hidden="true"><use href="#ico-bell"/></svg>
             <span class="tab-label">Alertas y OBS</span>
@@ -456,33 +482,11 @@
           </button>
         <button type="button" class="tab-btn" data-tab="alerts-tts">
             <svg class="ico" aria-hidden="true"><use href="#ico-mic"/></svg>
-            <span class="tab-label">Co-Host y voz en vivo</span>
-          </button>
-        <button type="button" class="tab-btn" data-tab="voice-studio">
-            <svg class="ico" aria-hidden="true"><use href="#ico-mic"/></svg>
-            <span class="tab-label">Estudio de voz</span>
-          </button>
-        </div>
-        <div class="nav-group">
-          <div class="nav-group-label">Cuentas y sistema</div>
-        <button type="button" class="tab-btn" data-tab="accounts">
-            <svg class="ico" aria-hidden="true"><use href="#ico-users"/></svg>
-            <span class="tab-label">Cuentas</span>
-            <span id="accountsCount" class="nav-badge">0</span>
-          </button>
-        <button type="button" class="tab-btn" data-tab="warmup">
-            <svg class="ico" aria-hidden="true"><use href="#ico-activity"/></svg>
-            <span class="tab-label">Warmup</span>
-            <span id="warmupCount" class="nav-badge">0</span>
-          </button>
-        <button type="button" class="tab-btn" data-tab="analytics">
-            <svg class="ico" aria-hidden="true"><use href="#ico-chart"/></svg>
-            <span class="tab-label">Planificador y ganancias</span>
-            <span id="schedulesCount" class="nav-badge">0</span>
+            <span class="tab-label">Voz interactiva para directos</span>
           </button>
         <button type="button" class="tab-btn" data-tab="vpn">
             <svg class="ico" aria-hidden="true"><use href="#ico-shield"/></svg>
-            <span class="tab-label">VPN y red</span>
+            <span class="tab-label">VPN (Solo TikTok)</span>
           </button>
         </div>
       </nav>
@@ -548,13 +552,14 @@
               </div>
 
               <form id="streamForm" class="stream-form" onsubmit="return false;">
-                <div class="form-step">
-                  <div class="form-step-title">1. Cuenta y Origen</div>
+                <div class="form-step" data-step="account">
+                  <div class="form-step-title" id="streamStep1Title">1. Cuenta y Origen</div>
 
                   <div class="form-group">
                     <label for="accountSelect">Cuenta destino</label>
                     <select id="accountSelect" required></select>
                     <div id="streamNoAccountNotice" class="help-callout inline-empty-cta" style="display:none;"></div>
+                    <div id="streamFbLiveKeyNotice" class="fb-inline-block-notice" role="alert" style="display:none;"></div>
                   </div>
 
                   <div class="form-group" id="streamUseVpnGroup">
@@ -602,7 +607,7 @@
                   </div>
                 </div>
 
-                <div class="form-step">
+                <div class="form-step" data-step="scene">
                   <div class="form-step-title" id="streamStep2Title">2. Encuadre y Calidad</div>
 
                   <div class="form-row">
@@ -643,39 +648,42 @@
                   <!-- War Games 3D Full Visual Studio -->
                   <div class="dance-party-box" id="dancePartyBox" style="display: none;">
                     <div class="dance-party-head">
-                      <strong>Estudio Juegos de Guerra 3D (GPU OpenGL)</strong>
-                      <span class="badge-pill">7 Modos 3D/IA · Ventanita · SFX · LIVE Goal</span>
+                      <strong>Dance Party · Escenas Interactivas (GPU OpenGL)</strong>
+                      <span class="badge-pill" id="dpModesCountBadge">7 escenas interactivas · SFX · LIVE Goal</span>
                     </div>
 
-                    <!-- A. Modo 3D y Facciones -->
+                    <!-- A. Selección de Escena + Vista Previa -->
                     <div class="war3d-section">
-                      <div class="war3d-section-title">A. Modo de Juego 3D</div>
-                      <div class="war3d-mode-grid" id="dpModeGrid">
-                        <button type="button" class="war3d-mode-tile active" data-war-style="faction_war">
+                      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:8px;">
+                        <div class="war3d-section-title" style="margin:0;">A. Elige tu escena (7 opciones)</div>
+                        <button type="button" id="dpPreview3dBtn" class="btn btn-sm btn-primary">Ver vista previa</button>
+                      </div>
+                      <div class="war3d-mode-grid" id="dpModeGrid" role="radiogroup" aria-label="Escena interactiva">
+                        <button type="button" class="war3d-mode-tile active" data-war-style="faction_war" role="radio" aria-checked="true">
                           <strong>Teatro de Guerra 3D (Táctico)</strong>
                           <span>Búnkeres, Sector Central, Jets F-35, Contadores y Nuke</span>
                         </button>
-                        <button type="button" class="war3d-mode-tile" data-war-style="arena_royale">
+                        <button type="button" class="war3d-mode-tile" data-war-style="arena_royale" role="radio" aria-checked="false">
                           <strong>Batalla Campal 3D</strong>
                           <span>Tanques, Búnkeres, Caja Dorada y Titán 2X</span>
                         </button>
-                        <button type="button" class="war3d-mode-tile" data-war-style="king_duel">
+                        <button type="button" class="war3d-mode-tile" data-war-style="king_duel" role="radio" aria-checked="false">
                           <strong>Asedio Fortaleza 3D</strong>
                           <span>Rey Titán Dorado vs Oleadas en 4 Cuadrantes</span>
                         </button>
-                        <button type="button" class="war3d-mode-tile" data-war-style="spinner_clash">
+                        <button type="button" class="war3d-mode-tile" data-war-style="spinner_clash" role="radio" aria-checked="false">
                           <strong>Beyblade Xtreme 3D</strong>
                           <span>5 Estadios Rotativos · X-Dash, Evolución y Burst!</span>
                         </button>
-                        <button type="button" class="war3d-mode-tile" data-war-style="club_plaza">
+                        <button type="button" class="war3d-mode-tile" data-war-style="club_plaza" role="radio" aria-checked="false">
                           <strong>Pista VIP &amp; Trono</strong>
                           <span>Escenario Baile 3D + Escudo Rey 30s + DJ</span>
                         </button>
-                        <button type="button" class="war3d-mode-tile" data-war-style="goku_live">
+                        <button type="button" class="war3d-mode-tile" data-war-style="goku_live" role="radio" aria-checked="false">
                           <strong>Goku Interactivo (Anime)</strong>
                           <span>Saluda a cada persona que entra, habla con el chat IA y se transforma</span>
                         </button>
-                        <button type="button" class="war3d-mode-tile" data-war-style="vtuber_flow">
+                        <button type="button" class="war3d-mode-tile" data-war-style="vtuber_flow" role="radio" aria-checked="false">
                           <strong>VTuber IA Realista (Google Flow)</strong>
                           <span>Persona real con tus clips Veo 3 · Saluda, conversa con IA y voz clonada</span>
                         </button>
@@ -691,6 +699,13 @@
                       </select>
                       <div id="dpStyleGuide" class="dp-style-guide">
                         Teatro de Guerra 3D (Realismo Táctico): Valle militar con 4 Búnkeres destruibles (protegen el escudo del HQ), Sector Central capturable que lanza Jets F-35, contadores reales (Infantería AT > Tanques > Búnkeres, Apache > Tanques) y regalos 100% garantizados con escudo de despliegue y tu @Nombre.
+                      </div>
+                      <div id="dpPreview3dWrap" class="war3d-preview-card">
+                        <div id="dpPreview3dStatus" class="war3d-preview-status" role="status">
+                          <span>Aún no hay vista previa generada para esta escena.</span>
+                          <button type="button" id="dpPreview3dRetryBtn" class="btn btn-sm btn-accent-sm">Ver vista previa</button>
+                        </div>
+                        <img id="dpPreview3dImg" hidden alt="Vista previa 3D GPU" style="max-height: 460px; max-width: 100%; border-radius: 14px; border: 2px solid rgba(56,189,248,0.55); box-shadow: 0 10px 28px rgba(0,0,0,0.55);" />
                       </div>
 
                       <div id="dpTeamsRow" style="margin-top: 8px;">
@@ -779,7 +794,7 @@
                     </div>
 
                     <!-- B. Ventanita de Regalos -> Acciones (Posición + 5 Textos Editables) -->
-                    <div class="war3d-section">
+                    <div class="war3d-section" id="dpWarGiftSection">
                       <div class="war3d-section-title">B. Ventanita Flotante de Regalos (Opcional / Sin Barra Superior)</div>
                       <small class="hint" style="display:block;margin-bottom:8px;">El campo 3D ahora ocupa toda la pantalla sin barra superior de regalos. Coloca la ventanita flotante en una esquina o ocúltala si usarás solo el widget nativo de TikTok.</small>
 
@@ -841,7 +856,7 @@
                     </div>
 
                     <!-- C. Widget Nativo TikTok LIVE Goal (API Oficial) -->
-                    <div class="war3d-section">
+                    <div class="war3d-section" id="dpWarGoalSection">
                       <div class="war3d-section-head">
                         <label class="checkbox-container" style="margin: 0;">
                           <input type="checkbox" id="dpNativeGiftGoal" checked />
@@ -878,9 +893,9 @@
                       </div>
                     </div>
 
-                    <!-- D. Audio y Vista Previa GPU -->
-                    <div class="war3d-section">
-                      <div class="war3d-section-title">D. Audio (Música + SFX Guerra) y Vista Previa 3D</div>
+                    <!-- D. Audio de la escena -->
+                    <div class="war3d-section" id="dpAudioSection">
+                      <div class="war3d-section-title">D. Audio (Música y efectos)</div>
                       <div class="form-group" style="margin-bottom: 8px;">
                         <label for="dpMusicSelect">Música de fondo (loop)</label>
                         <div class="dp-music-row">
@@ -898,17 +913,13 @@
                         <div style="display: flex; align-items: center; gap: 14px; flex-wrap: wrap;">
                           <label class="checkbox-container" style="margin: 0;">
                             <input type="checkbox" id="dpSfxEnabled" checked />
-                            <span>Sonidos SFX de Guerra en vivo</span>
+                            <span id="dpSfxLabel">Sonidos SFX en vivo</span>
                           </label>
-                          <label class="checkbox-container" style="margin: 0;">
+                          <label class="checkbox-container" id="dpAmbientBotsWrap" style="margin: 0;">
                             <input type="checkbox" id="dpAmbientBots" checked />
                             <span>Oleadas autónomas iniciales</span>
                           </label>
                         </div>
-                        <button type="button" id="dpPreview3dBtn" class="btn btn-sm btn-primary">Actualizar Vista Previa 3D (GPU)</button>
-                      </div>
-                      <div id="dpPreview3dWrap" style="display: none; margin-top: 12px; text-align: center;">
-                        <img id="dpPreview3dImg" src="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/%3E" alt="Vista previa 3D GPU" style="max-height: 460px; max-width: 100%; border-radius: 14px; border: 2px solid rgba(56,189,248,0.55); box-shadow: 0 10px 28px rgba(0,0,0,0.55);" />
                       </div>
                     </div>
                   </div>
@@ -1143,12 +1154,15 @@
                   <div class="adv-drawer-body">
                     <div class="form-row">
                       <div class="form-group col-half">
-                        <label for="monEncoder">Codificador</label>
+                        <label for="monEncoder">Codificador de video</label>
                         <select id="monEncoder" aria-describedby="monEncoderInfo">
-                          <option value="auto" selected>Auto (Intel VAAPI)</option>
-                          <option value="x264">CPU libx264</option>
+                          <option value="auto" selected>Automático (aceleración de hardware si disponible)</option>
+                          <option value="x264">Software CPU (libx264)</option>
                         </select>
-                        <p class="rust-availability" id="monEncoderInfo">Auto usa Intel VAAPI si está disponible; libx264 fuerza codificación por CPU.</p>
+                        <details class="tech-details-inline" style="margin-top:4px;">
+                          <summary>Ver detalles</summary>
+                          <p class="rust-availability" id="monEncoderInfo">Auto usa Intel VAAPI si está disponible; libx264 fuerza codificación por CPU.</p>
+                        </details>
                       </div>
                       <div class="form-group col-half">
                         <label for="monUseVpn">Enrutamiento de red (VPN)</label>
@@ -1229,10 +1243,20 @@
                   </div>
                 </details>
 
-                <button type="button" id="saveMonitorBtn" class="btn btn-primary">
-                  <svg class="ico" aria-hidden="true"><use href="#ico-plus"/></svg>
-                  <span>Activar Monitor 24/7</span>
-                </button>
+                <div id="monRuleSummary" class="fb-schedule-summary" role="status">
+                  Resumen de la regla: completa URL origen y cuenta destino. Al activarse, iniciará al detectar directo y se detendrá cuando concluya.
+                </div>
+
+                <div class="inline-actions-row" style="gap:8px;flex-wrap:wrap;">
+                  <button type="button" id="saveMonitorPausedBtn" class="btn btn-secondary">
+                    <svg class="ico" aria-hidden="true"><use href="#ico-pause"/></svg>
+                    <span>Guardar regla en pausa</span>
+                  </button>
+                  <button type="button" id="saveMonitorBtn" class="btn btn-primary">
+                    <svg class="ico" aria-hidden="true"><use href="#ico-plus"/></svg>
+                    <span>Activar regla</span>
+                  </button>
+                </div>
               </form>
             </section>
 
@@ -1253,19 +1277,19 @@
           <section id="fbOfficialWizardCard" class="card oauth-wizard-card" style="display:none;margin-bottom:16px;">
             <div class="card-header">
               <div>
-                <h2>Conectar Página de Facebook en 1 Clic (Token Permanente — Nunca Expira)</h2>
-                <small class="hint">Canjea un token temporal en Token Permanente de Página y descubre todas tus Páginas automáticamente (sin cookies ni bloqueos)</small>
+                <h2>Conectar para Reels (Graph API de Meta)</h2>
+                <small class="hint">Canjea un token temporal por un Token de Página de larga duración para consultar tus Páginas, leer seguidores y publicar Reels vía Graph API.</small>
               </div>
               <span id="fbMetaAppBadge" class="tag">Meta App opcional</span>
             </div>
 
             <details class="adv-drawer" style="margin-bottom:10px;">
-              <summary>¿Cómo obtener App ID, App Secret y Token en 2 minutos? (Sin riesgo de bot)</summary>
+              <summary>¿Cómo obtener App ID, App Secret y Token temporal en Meta Developers?</summary>
               <div class="adv-drawer-body">
                 <ol class="oauth-steps-list">
                   <li>En <a href="https://developers.facebook.com/apps/" target="_blank" rel="noopener">Meta Developers</a> abre tu App → <strong>Configuración básica</strong> → copia <strong>App ID</strong> y <strong>App Secret</strong> (solo se hace 1 vez).</li>
                   <li>Pulsa <strong>Abrir Graph API Explorer ↗</strong> abajo, elige tu App, activa los permisos <code>pages_show_list</code>, <code>pages_read_engagement</code> y <code>pages_manage_posts</code> y pulsa <strong>Generate Access Token</strong>.</li>
-                  <li>Pega ese token abajo y pulsa <strong>Detectar Páginas y Generar Token Permanente</strong>. El servidor lo convierte en un Page Token permanente y conecta tus Páginas en 1 clic.</li>
+                  <li>Pega ese token temporal abajo y pulsa <strong>Detectar Páginas y canjear token</strong>. El servidor solicitará el Token de Página correspondiente y listará tus Páginas para conectarlas.</li>
                 </ol>
               </div>
             </details>
@@ -1273,7 +1297,7 @@
             <div class="oauth-step-box" style="margin-bottom:10px;">
               <div class="form-row" style="align-items:flex-end;">
                 <div class="form-group col-half" style="margin-bottom:0;">
-                  <label for="fbMetaAppId">Meta App ID (para generar token permanente que nunca vence)</label>
+                  <label for="fbMetaAppId">Meta App ID (para canje de larga duración)</label>
                   <input type="text" id="fbMetaAppId" placeholder="Ej: 1234567890123456" />
                 </div>
                 <div class="form-group col-half" style="margin-bottom:0;">
@@ -1281,7 +1305,7 @@
                   <div style="display:flex;gap:6px;align-items:center;">
                     <div class="input-pw-wrap" style="flex:1;">
                       <input type="password" id="fbMetaAppSecret" placeholder="App Secret..." />
-                      <button type="button" class="pw-toggle-btn" data-toggle-pw="fbMetaAppSecret" title="Mostrar u ocultar" aria-label="Mostrar u ocultar secreto"><svg class="ico" aria-hidden="true"><use href="#ico-eye"/></svg></button>
+                      <button type="button" class="pw-toggle-btn" data-toggle-pw="fbMetaAppSecret" title="Mostrar App Secret" aria-label="Mostrar App Secret"><svg class="ico" aria-hidden="true"><use href="#ico-eye"/></svg></button>
                     </div>
                     <button type="button" id="fbSaveMetaAppBtn" class="btn btn-sm btn-accent-sm">Guardar App</button>
                   </div>
@@ -1294,10 +1318,10 @@
               <div class="inline-actions-row" style="gap:8px;flex-wrap:wrap;">
                 <div class="input-pw-wrap" style="flex:1;min-width:240px;">
                   <input type="password" id="fbShortTokenInput" placeholder="EAAG..." />
-                  <button type="button" class="pw-toggle-btn" data-toggle-pw="fbShortTokenInput" title="Mostrar u ocultar" aria-label="Mostrar u ocultar token"><svg class="ico" aria-hidden="true"><use href="#ico-eye"/></svg></button>
+                  <button type="button" class="pw-toggle-btn" data-toggle-pw="fbShortTokenInput" title="Mostrar token temporal" aria-label="Mostrar token temporal"><svg class="ico" aria-hidden="true"><use href="#ico-eye"/></svg></button>
                 </div>
                 <a href="https://developers.facebook.com/tools/explorer/" target="_blank" rel="noopener" class="btn btn-sm btn-neutral-sm" style="text-decoration:none;">Abrir Graph API Explorer ↗</a>
-                <button type="button" id="fbExchangePagesBtn" class="btn btn-sm btn-primary">Detectar Páginas y Generar Token Permanente</button>
+                <button type="button" id="fbExchangePagesBtn" class="btn btn-sm btn-primary">Detectar Páginas y canjear token</button>
               </div>
             </div>
 
@@ -1409,7 +1433,7 @@
 
                 <div id="accFacebookArea" style="display: none;">
                   <div class="method-guide" style="margin-bottom:10px;">
-                    <div><strong>Para subir Reels automáticos y leer seguidores:</strong> pega el <strong>ID de tu Página</strong> y tu <strong>Token de acceso</strong> de Facebook. Si solo vas a hacer Facebook Live, con la clave de transmisión (arriba) es suficiente.</div>
+                    <div><strong>Credenciales manuales para Reels (opcional):</strong> si no usaste la tarjeta <strong>Conectar para Reels</strong> arriba, pega el <strong>ID de Página</strong> y el <strong>Token de Página</strong> aquí. Para <strong>Configurar Live</strong>, completa el Servidor RTMPS y la Stream Key arriba.</div>
                   </div>
                   <div class="form-row">
                     <div class="form-group col-half">
@@ -1417,10 +1441,10 @@
                       <input type="text" id="accFbPageId" placeholder="Ej: 123456789012345" />
                     </div>
                     <div class="form-group col-half">
-                      <label for="accFbAccessToken">Token de acceso de la Página</label>
+                      <label for="accFbAccessToken">Token de Página (Reels)</label>
                       <div class="input-pw-wrap">
                         <input type="password" id="accFbAccessToken" placeholder="EAAG..." />
-                        <button type="button" class="pw-toggle-btn" data-toggle-pw="accFbAccessToken" title="Mostrar u ocultar token" aria-label="Mostrar u ocultar token">
+                        <button type="button" class="pw-toggle-btn" data-toggle-pw="accFbAccessToken" title="Mostrar token de página" aria-label="Mostrar token de página">
                           <svg class="ico" aria-hidden="true"><use href="#ico-eye"/></svg>
                         </button>
                       </div>
@@ -1447,7 +1471,11 @@
                     <option value="true">Con VPN (p9x-vpn)</option>
                     <option value="false">Sin VPN (directo)</option>
                   </select>
-                  <small class="hint" style="display:block;margin-top:4px;">Si la VPN está caída y se exige p9x-vpn, la emisión se bloquea (HTTP 503) sin fuga a la IP del host.</small>
+                  <small class="hint" style="display:block;margin-top:4px;">Si la VPN está caída y la cuenta exige VPN, la emisión se bloquea sin fuga a tu IP.</small>
+                  <details class="tech-details-inline" style="margin-top:4px;">
+                    <summary>Ver detalles</summary>
+                    <small class="hint">En ese caso el servidor responde HTTP 503 (vpnDown) para proteger la IP del host.</small>
+                  </details>
                 </div>
 
                 <button type="button" id="saveAccountBtn" class="btn btn-primary">
@@ -1527,12 +1555,12 @@
                   <h2>Chat en Vivo y Simulador</h2>
                   <div class="inline-actions-row">
                     <button type="button" id="alClearQueueBtn" class="btn btn-sm btn-danger-sm" title="Limpiar alerta actual y cola">Limpiar Cola</button>
-                    <button type="button" id="alTestAllBtn" class="btn btn-sm btn-accent-sm">Probar Ahora</button>
+                    <button type="button" id="alTestAllBtn" class="btn btn-sm btn-accent-sm">Probar alerta predeterminada</button>
                   </div>
                 </div>
 
                 <div class="form-row" style="margin-bottom:10px;">
-                  <input type="text" id="alManualUserInput" placeholder="Conectar chat @usuario en vivo..." style="flex:1;" />
+                  <input type="text" id="alManualUserInput" aria-label="Usuario de chat para conectar" placeholder="Conectar chat @usuario en vivo..." style="flex:1;" />
                   <button type="button" id="alConnectManualBtn" class="btn btn-sm btn-primary btn-compact">Conectar</button>
                   <button type="button" id="alDisconnectManualBtn" class="btn btn-sm btn-danger-sm">Desconectar</button>
                 </div>
@@ -1542,19 +1570,20 @@
 
                 <div class="al-test-box">
                   <div class="form-row">
-                    <input type="text" id="alTestUser" value="Fans9X" placeholder="@usuario" style="flex:1;" />
-                    <input type="text" id="alTestMsg" value="Fuego en el directo!" placeholder="Mensaje simulado..." style="flex:2;" />
+                    <input type="text" id="alTestUser" aria-label="Usuario simulado" value="Fans9X" placeholder="@usuario" style="flex:1;" />
+                    <input type="text" id="alTestMsg" aria-label="Mensaje de prueba" value="Fuego en el directo!" placeholder="Mensaje simulado..." style="flex:2;" />
                   </div>
                   <div class="form-row" style="margin-top:8px;">
-                    <select id="alTestTarget" style="flex:1;">
+                    <select id="alTestTarget" aria-label="Destino de la prueba de alerta" style="flex:1;">
                       <option value="all">Todos (Panel + Overlay + Streams)</option>
                       <option value="preview">Solo Panel y /overlay</option>
                     </select>
-                    <select id="alTestGifId" style="flex:1;">
+                    <select id="alTestGifId" aria-label="GIF de prueba" style="flex:1;">
                       <option value="">Según reglas / pool automático</option>
                     </select>
-                    <button type="button" id="alRunCustomTestBtn" class="btn btn-sm btn-accent-sm">Simular</button>
+                    <button type="button" id="alRunCustomTestBtn" class="btn btn-sm btn-accent-sm">Simular este mensaje</button>
                   </div>
+                  <div id="alTestLastFeedback" class="hint" role="status" style="margin-top:6px;display:none;"></div>
                 </div>
 
                 <div style="margin-top:10px;">
@@ -1700,13 +1729,13 @@
                 <div class="card-header">
                   <h2>Vista Previa Overlay OBS</h2>
                   <div class="inline-actions-row">
-                    <button type="button" id="alCopyOverlayUrlBtn" class="btn btn-sm btn-accent-sm">Copiar URL OBS</button>
-                    <a id="alOpenOverlayLink" href="/overlay" target="_blank" rel="noopener" class="btn btn-sm btn-neutral-sm" style="text-decoration:none;">Abrir</a>
+                    <button type="button" id="alCopyOverlayUrlBtn" class="btn btn-sm btn-accent-sm">Copiar enlace para OBS</button>
+                    <a id="alOpenOverlayLink" href="/overlay" target="_blank" rel="noopener" class="btn btn-sm btn-neutral-sm" style="text-decoration:none;">Abrir vista previa del overlay</a>
                   </div>
                 </div>
 
                 <div class="form-row" style="margin-bottom:8px;align-items:center;">
-                  <select id="alOverlayStreamSelect" style="flex:1;min-width:150px;">
+                  <select id="alOverlayStreamSelect" aria-label="Fuente del overlay OBS" style="flex:1;min-width:150px;">
                     <option value="all">Todos los streams + preview</option>
                     <option value="preview">Solo pruebas (preview)</option>
                   </select>
@@ -1717,7 +1746,9 @@
                 </div>
 
                 <div class="form-group" style="margin-bottom:10px;">
+                  <label for="alOverlayUrlInput">Enlace para fuente de navegador en OBS</label>
                   <input type="text" id="alOverlayUrlInput" readonly value="" />
+                  <small id="alCopyOverlayFeedback" class="hint" role="status" style="display:none;margin-top:4px;"></small>
                 </div>
 
                 <div class="al-preview-frame-wrap">
@@ -1725,16 +1756,22 @@
                 </div>
               </section>
 
-              <section class="card" data-subtab-panel="rules">
+              <div id="alRulesSubtabs" class="subtab-bar" role="tablist" aria-label="Biblioteca de GIFs y reglas del chat" data-subtab-panel="rules" style="margin-bottom:0;">
+                <button type="button" class="subtab-btn active" data-al-rules-view="gifs" role="tab" aria-selected="true">Biblioteca de GIFs</button>
+                <button type="button" class="subtab-btn" data-al-rules-view="rules" role="tab" aria-selected="false">Reglas del chat</button>
+                <button type="button" class="subtab-btn" data-al-rules-view="both" role="tab" aria-selected="false">Ver ambas</button>
+              </div>
+
+              <section id="alGifLibraryCard" class="card" data-subtab-panel="rules">
                 <div class="card-header">
-                  <h2>Galería y Buscador de GIFs</h2>
+                  <h2>Biblioteca de GIFs</h2>
                   <span class="tag">Pool Activo</span>
                 </div>
 
                 <div class="al-online-box">
                   <div class="al-upload-row">
-                    <input type="text" id="alOnlineSearchInput" placeholder="Buscar GIF online (hype, dance, fire, gg, cat...)" />
-                    <select id="alOnlineSourceSelect" style="width:auto;min-width:130px;">
+                    <input type="text" id="alOnlineSearchInput" aria-label="Buscar GIF en línea" placeholder="Buscar GIF online (hype, dance, fire, gg, cat...)" />
+                    <select id="alOnlineSourceSelect" aria-label="Proveedor de búsqueda de GIFs" style="width:auto;min-width:130px;">
                       <option value="all">Todos (7TV + FFZ + Anime)</option>
                       <option value="7tv">7TV Animados</option>
                       <option value="ffz">FrankerFaceZ</option>
@@ -1754,25 +1791,25 @@
                     <button type="button" class="preset-chip" data-gifq="laugh">laugh</button>
                   </div>
                   <div class="al-upload-row" style="margin-bottom:8px;">
-                    <input type="url" id="alDirectGifUrlInput" placeholder="O pega enlace directo .gif / .webp..." />
+                    <input type="url" id="alDirectGifUrlInput" aria-label="Enlace directo de GIF o WebP" placeholder="O pega enlace directo .gif / .webp..." />
                     <button type="button" id="alImportUrlBtn" class="btn btn-sm btn-neutral-sm">Importar URL</button>
                   </div>
-                  <div id="alOnlineResultsHint" class="hint" style="margin-bottom:6px;">Busca arriba o elige una etiqueta rápida para añadir GIFs en 1 clic.</div>
+                  <div id="alOnlineResultsHint" class="hint" style="margin-bottom:6px;">Busca arriba o elige una etiqueta rápida y pulsa "Seleccionar GIF".</div>
                   <div id="alOnlineResultsGrid" class="al-online-grid"></div>
                 </div>
 
                 <div class="al-upload-row" style="margin-top:12px;">
-                  <input type="text" id="alGifNameInput" placeholder="Subida local: nombre (ej: Victoria)" />
-                  <input type="file" id="alGifFileInput" accept=".gif,.webp,.png" class="file-input" style="margin-bottom:0;" />
+                  <input type="text" id="alGifNameInput" aria-label="Nombre del GIF local" placeholder="Subida local: nombre (ej: Victoria)" />
+                  <input type="file" id="alGifFileInput" aria-label="Archivo de GIF local" accept=".gif,.webp,.png" class="file-input" style="margin-bottom:0;" />
                   <button type="button" id="alUploadGifBtn" class="btn btn-sm btn-primary btn-compact">Subir GIF</button>
                 </div>
 
                 <div id="alGifsGrid" class="al-gifs-grid"></div>
               </section>
 
-              <section class="card" data-subtab-panel="rules">
+              <section id="alChatRulesCard" class="card" data-subtab-panel="rules">
                 <div class="card-header">
-                  <h2>Reglas por Palabra o Comando</h2>
+                  <h2>Reglas del chat</h2>
                   <span class="tag tag-accent">Prioridad Alta</span>
                 </div>
 
@@ -1961,16 +1998,20 @@
                 </form>
 
                 <hr class="section-divider" />
-                <div class="discover-search-bar">
-                  <input type="text" id="ttsManualInput" placeholder="Escribe algo para probar la voz o hablar en vivo ahora..." />
+                <div class="discover-search-bar" style="flex-wrap:wrap;">
+                  <input type="text" id="ttsManualInput" aria-label="Texto para probar voz o hablar en directo" placeholder="Escribe algo para probar la voz o hablar en el directo..." />
                   <label class="checkbox-container" style="white-space:nowrap;">
                     <input type="checkbox" id="ttsManualAi" />
                     <span>Con IA</span>
                   </label>
-                  <button type="button" id="ttsSpeakNowBtn" class="btn btn-sm btn-accent-sm">
-                    <svg class="ico" aria-hidden="true"><use href="#ico-mic"/></svg> Hablar
+                  <button type="button" id="ttsPreviewLocalBtn" class="btn btn-sm btn-neutral-sm">
+                    <svg class="ico" aria-hidden="true"><use href="#ico-play"/></svg> Reproducir prueba
+                  </button>
+                  <button type="button" id="ttsSpeakNowBtn" class="btn btn-sm btn-accent-sm" disabled title="Requiere un directo activo">
+                    <svg class="ico" aria-hidden="true"><use href="#ico-mic"/></svg> Hablar en el directo
                   </button>
                 </div>
+                <small id="ttsLiveStateHint" class="hint" role="status" style="display:block;margin-top:4px;">Hablar en el directo está desactivado porque no hay una emisión activa. Usa "Reproducir prueba" para escuchar la voz aquí.</small>
                 <div id="ttsRecentFeed" class="growth-activity-feed" style="margin-top:8px;max-height:150px;"></div>
               </section>
             </section>
@@ -1987,15 +2028,15 @@
               </div>
 
               <div class="discover-search-bar">
-                <input type="text" id="discoverKeyword" placeholder="Buscar directos por juego, tema o @canal..." />
-                <select id="discoverMinViewers" title="Mínimo de espectadores">
+                <input type="text" id="discoverKeyword" aria-label="Buscar directos por juego, tema o canal" placeholder="Buscar directos por juego, tema o @canal..." />
+                <select id="discoverMinViewers" aria-label="Mínimo de espectadores" title="Mínimo de espectadores">
                   <option value="0">Cualquier audiencia</option>
                   <option value="20">20+ viewers</option>
                   <option value="100">100+ viewers</option>
                   <option value="500">500+ viewers</option>
                 </select>
                 <button type="button" id="discoverSearchBtn" class="btn btn-primary btn-compact">Buscar Lives</button>
-                <button type="button" id="discoverLookupBtn" class="btn btn-sm btn-accent-sm">Ver @Canal</button>
+                <button type="button" id="discoverLookupBtn" class="btn btn-sm btn-accent-sm">Buscar por canal</button>
                 <button type="button" id="discoverRefreshBtn" class="btn btn-sm btn-neutral-sm" title="Actualizar sin caché" aria-label="Actualizar sin caché">
                   <svg class="ico" aria-hidden="true"><use href="#ico-refresh"/></svg>
                 </button>
@@ -2027,8 +2068,8 @@
               </div>
 
               <form class="radar-add-form" onsubmit="return false;">
-                <input type="text" id="radarHandleInput" placeholder="@canal o URL de YouTube..." />
-                <input type="text" id="radarNoteInput" placeholder="Nota opcional..." />
+                <input type="text" id="radarHandleInput" aria-label="Canal o URL de YouTube para seguir" placeholder="@canal o URL de YouTube..." />
+                <input type="text" id="radarNoteInput" aria-label="Nota opcional del canal" placeholder="Nota opcional..." />
                 <button type="button" id="radarAddBtn" class="btn btn-sm btn-primary btn-compact">Seguir Canal</button>
               </form>
 
@@ -2060,8 +2101,8 @@
               <section class="card" data-subtab-panel="autopilot">
                 <div class="card-header">
                   <div>
-                    <h2>Campañas de Seguidores &amp; Piloto Automático</h2>
-                    <small class="hint">Sube videos 9:16 solos a TikTok y lee la meta de seguidores automáticamente</small>
+                    <h2>Campaña de contenido con meta de seguidores</h2>
+                    <small class="hint">Configura frecuencia, meta real de seguidores o prueba con "Simular sin publicar"</small>
                   </div>
                   <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                     <button type="button" id="growthGlobalPauseBtn" class="btn btn-sm btn-danger-sm" title="Detener o reanudar TODOS los pilotos automáticos al instante">
@@ -2133,7 +2174,7 @@
                     <div class="growth-autopilot-head">
                       <label class="checkbox-container" style="margin:0;">
                         <input type="checkbox" id="growthApEnabled" />
-                        <span><strong>Activar Piloto Automático (buscar, renderizar y subir solos)</strong></span>
+                        <span><strong>Activar publicación programada (buscar, renderizar y subir)</strong></span>
                       </label>
                       <span class="tag">TikTok Studio Directo</span>
                     </div>
@@ -2514,7 +2555,7 @@
                   </div>
                   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
                     <button type="button" id="cdramaAddSeriesBtn" class="btn btn-primary">
-                      <svg class="ico" aria-hidden="true"><use href="#ico-plus"/></svg> <span id="cdramaAddSeriesBtnLabel">Descargar y Cortar Novela con Suspenso</span>
+                      <svg class="ico" aria-hidden="true"><use href="#ico-plus"/></svg> <span id="cdramaAddSeriesBtnLabel">Crear clips de este video</span>
                     </button>
                     <button type="button" id="cdramaRefreshSeriesBtn" class="btn btn-secondary">
                       <svg class="ico" aria-hidden="true"><use href="#ico-refresh"/></svg> Actualizar Biblioteca
@@ -2737,7 +2778,13 @@
 
                   <div id="growthJobStatus" class="cookies-detect-box" style="display:none;"></div>
 
-                  <button type="button" id="growthRenderClipBtn" class="btn btn-primary">Renderizar Clip 9:16 (VAAPI)</button>
+                  <div class="inline-actions-row" style="gap:8px;flex-wrap:wrap;align-items:center;">
+                    <button type="button" id="growthRenderClipBtn" class="btn btn-primary">Exportar clip</button>
+                    <details class="tech-details-inline">
+                      <summary>Ver detalles</summary>
+                      <small class="hint">Genera un clip vertical 9:16 usando aceleración de hardware (Intel VAAPI) cuando está disponible.</small>
+                    </details>
+                  </div>
                 </form>
               </section>
 
@@ -2745,14 +2792,16 @@
                 <div class="card-header">
                   <div>
                     <h2>Clips Listos (<span id="growthClipsCount">0</span>)</h2>
-                    <span id="growthClipsSubtitle" class="hint">Sube directo a TikTok o descarga MP4</span>
+                    <span id="growthClipsSubtitle" class="hint">Previsualiza, sube a tu plataforma o descarga el MP4</span>
                   </div>
-                  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-                    <span id="growthStorageSummary" class="tag" title="Espacio usado en disco por clips y series">SSD: -- MB</span>
-                    <button type="button" id="growthCleanupStorageBtn" class="btn btn-sm btn-neutral-sm" title="Borrar MP4s ya publicados mayores a 3 días y archivos temporales">
-                      <svg class="ico" aria-hidden="true"><use href="#ico-trash"/></svg> Limpiar SSD
-                    </button>
-                  </div>
+                  <details class="adv-drawer" style="margin:0;">
+                    <summary>Almacenamiento (<span id="growthStorageSummary">SSD: -- MB</span>)</summary>
+                    <div class="adv-drawer-body" style="padding-top:8px;">
+                      <button type="button" id="growthCleanupStorageBtn" class="btn btn-sm btn-neutral-sm" title="Borrar MP4s ya publicados mayores a 3 días y archivos temporales">
+                        <svg class="ico" aria-hidden="true"><use href="#ico-trash"/></svg> Limpiar SSD
+                      </button>
+                    </div>
+                  </details>
                 </div>
                 <div id="growthUploadDestBar" class="growth-dest-bar" style="display:none;">
                   <div id="growthYtDestWrap" class="growth-dest-item" style="display:none;">
@@ -2840,7 +2889,7 @@
                 </div>
 
                 <div class="vpn-upload-box">
-                  <input type="file" id="ovpnFileInput" accept=".ovpn,.conf" multiple>
+                  <input type="file" id="ovpnFileInput" aria-label="Seleccionar archivos .ovpn" accept=".ovpn,.conf" multiple>
                   <label class="vpn-checkbox-row">
                     <input type="checkbox" id="ovpnActivateOnUpload" checked>
                     <span>Activar y conectar automáticamente el último archivo</span>
@@ -2853,8 +2902,8 @@
                 <details class="vpn-details">
                   <summary>Pegar contenido <code>.ovpn</code> manualmente</summary>
                   <div class="vpn-details-body">
-                    <input type="text" id="ovpnPasteName" placeholder="Nombre (ej. us-free-140.ovpn)" maxlength="80">
-                    <textarea id="ovpnPasteContent" rows="5" placeholder="Pega el contenido del archivo .ovpn..."></textarea>
+                    <input type="text" id="ovpnPasteName" aria-label="Nombre del perfil .ovpn" placeholder="Nombre (ej. us-free-140.ovpn)" maxlength="80">
+                    <textarea id="ovpnPasteContent" aria-label="Contenido del perfil .ovpn" rows="5" placeholder="Pega el contenido del archivo .ovpn..."></textarea>
                     <label class="vpn-checkbox-row">
                       <input type="checkbox" id="ovpnPasteActivate" checked>
                       <span>Activar y conectar al guardar</span>
@@ -2967,6 +3016,11 @@
 
         <!-- TAB 9: ANALÍTICA HISTÓRICA & AGENDA 24/7 -->
         <section id="tab-analytics" class="tab-panel" tabindex="-1">
+          <div id="anModeTabs" class="subtab-bar" role="tablist" aria-label="Programar directos o ver resultados" style="margin-bottom:14px;">
+            <button type="button" class="subtab-btn active" data-an-view="both" role="tab" aria-selected="true">Vista completa</button>
+            <button type="button" class="subtab-btn" data-an-view="schedule" role="tab" aria-selected="false">Programar directos</button>
+            <button type="button" class="subtab-btn" data-an-view="results" role="tab" aria-selected="false">Ver resultados</button>
+          </div>
           <div id="analyticsDashboardGrid" class="dashboard-grid">
             <section id="analyticsCoinsCol" class="streams-column" style="gap: 16px;">
               <section class="card">
@@ -3044,8 +3098,8 @@
                     <h2>Programador de Directos 24/7</h2>
                     <small class="hint">Programa el inicio de transmisiones dentro de una ventana horaria.</small>
                   </div>
-                  <button type="button" id="schedTickBtn" class="btn btn-sm btn-accent-sm">
-                    <svg class="ico" aria-hidden="true"><use href="#ico-refresh"/></svg> Evaluar Ahora
+                  <button type="button" id="schedTickBtn" class="btn btn-sm btn-accent-sm" title="Comprueba ahora si algún horario programado debe iniciar o detener un directo">
+                    <svg class="ico" aria-hidden="true"><use href="#ico-refresh"/></svg> Comprobar horarios ahora
                   </button>
                 </div>
 
@@ -3119,6 +3173,7 @@
                       <input type="time" id="schedEndTime" value="23:00" />
                     </div>
                   </div>
+                  <small id="schedTimezoneHint" class="hint" style="display:block;margin:-4px 0 8px;">Zona horaria local: America/Santo_Domingo</small>
 
                   <div class="form-group">
                     <label for="schedUseVpn">Enrutamiento de red (VPN)</label>
@@ -3294,11 +3349,18 @@
                   </div>
                 </div>
 
-                <div class="inline-actions-row" style="gap:8px;flex-wrap:wrap;">
+                <div class="inline-actions-row" style="gap:8px;flex-wrap:wrap;align-items:center;">
                   <button type="button" id="rbxGoLiveBtn" class="btn btn-sm btn-primary"><svg class="ico" aria-hidden="true"><use href="#ico-play"/></svg> Poner Roblox en Vivo</button>
-                  <button type="button" id="rbxStopLiveBtn" class="btn btn-sm btn-danger-sm"><svg class="ico" aria-hidden="true"><use href="#ico-stop"/></svg> Detener Vivo</button>
-                  <a id="rbxDownloadBatBtn" href="/api/roblox/launcher.bat" download="Iniciar_Roblox_Live.bat" class="btn btn-sm btn-accent-sm" style="text-decoration:none;"><svg class="ico" aria-hidden="true"><use href="#ico-download"/></svg> Descargar Capturadora PC (.bat)</a>
+                  <button type="button" id="rbxStopLiveBtn" class="btn btn-sm btn-danger-sm" disabled><svg class="ico" aria-hidden="true"><use href="#ico-stop"/></svg> Detener Vivo</button>
+                  <span id="rbxStopLiveHint" class="hint">No hay una emisión activa</span>
                 </div>
+                <details class="adv-drawer" style="margin-top:8px;">
+                  <summary>Configuración de capturadora para Windows</summary>
+                  <div class="adv-drawer-body">
+                    <p class="hint" style="margin:0 0 8px;">Descarga y ejecuta este script en tu PC Windows con Roblox abierto para enviar la señal de captura hacia este panel.</p>
+                    <a id="rbxDownloadBatBtn" href="/api/roblox/launcher.bat" download="Iniciar_Roblox_Live.bat" class="btn btn-sm btn-accent-sm" style="text-decoration:none;"><svg class="ico" aria-hidden="true"><use href="#ico-download"/></svg> Descargar capturadora para Windows</a>
+                  </div>
+                </details>
               </div>
 
               <div class="form-step" style="margin-top:14px;">
@@ -3323,7 +3385,7 @@
 
                   <div class="inline-actions-row" style="gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center;">
                     <button type="button" id="rbxWebPlayBtn" class="btn btn-sm btn-primary"><svg class="ico" aria-hidden="true"><use href="#ico-play"/></svg> Escuchar / Pausar</button>
-                    <button type="button" id="rbxWebNextBtn" class="btn btn-sm btn-neutral-sm">Siguiente</button>
+                    <button type="button" id="rbxWebNextBtn" class="btn btn-sm btn-neutral-sm">Siguiente pista</button>
                     <label class="checkbox-container" style="margin:0;">
                       <input type="checkbox" id="rbxAutoPlayWebChk" checked />
                       <span>Auto-sonar aquí al Poner en Vivo</span>
@@ -3435,7 +3497,7 @@
                     <button type="button" class="btn btn-sm btn-neutral-sm" data-rbx-stage="tropical_oasis">🌿 Oasis</button>
                     <button type="button" class="btn btn-sm btn-neutral-sm" data-rbx-stage="rooftop_lounge">🌇 Rooftop</button>
                     <button type="button" class="btn btn-sm btn-neutral-sm" data-rbx-stage="concert_arena">🎸 Festival</button>
-                    <button type="button" class="btn btn-sm btn-primary" data-rbx-stage="next">Siguiente</button>
+                    <button type="button" class="btn btn-sm btn-primary" data-rbx-stage="next">Siguiente escenario</button>
                   </div>
                 </div>
               </div>
@@ -3579,8 +3641,8 @@
             </div>
             <div class="vpn-kpi">
               <span class="vpn-kpi-lbl">Próximo Envío</span>
-              <strong id="ksKpiNext" class="vpn-kpi-val">HADES</strong>
-              <span id="ksKpiNextSub" class="vpn-kpi-sub">Rotación automática</span>
+              <strong id="ksKpiNext" class="vpn-kpi-val">Sin envío programado</strong>
+              <span id="ksKpiNextSub" class="vpn-kpi-sub">Agenda en pausa o sin horas</span>
             </div>
             <div class="vpn-kpi">
               <span class="vpn-kpi-lbl">Videos en Disco</span>
@@ -3596,24 +3658,24 @@
 
           <nav id="ksSubNav" class="ks-subnav" aria-label="Secciones de YouTube Shorts">
             <button type="button" class="ks-subtab active" data-ks-view="overview">Resumen</button>
-            <button type="button" class="ks-subtab" data-ks-view="remotion">Remotion AI Studio</button>
+            <button type="button" class="ks-subtab" data-ks-view="remotion">Crear con IA</button>
             <button type="button" class="ks-subtab" data-ks-view="schedule">Programación <span id="ksSubBadgeSlots" class="ks-subbadge">9</span></button>
             <button type="button" class="ks-subtab" data-ks-view="videos">Videos <span id="ksVideosCount" class="ks-subbadge">0</span></button>
             <button type="button" class="ks-subtab" data-ks-view="channels">Canales de YouTube</button>
             <button type="button" class="ks-subtab" data-ks-view="radar">Radar Personajes</button>
           </nav>
 
-          <!-- SUB-VISTA REMOTION AI STUDIO (Remotion + Remocn + Visuales SVG + QA Visual) -->
+          <!-- SUB-VISTA CREAR CON IA -->
           <div class="ks-subpanel" data-ks-panel="remotion">
             <div class="dashboard-grid">
               <section class="streams-column" style="gap:16px;">
                 <section class="card">
                   <div class="card-header">
                     <div>
-                      <h2>Remotion AI Studio (Tema Libre)</h2>
+                      <h2>Crear con IA (Tema Libre)</h2>
                       <p class="hint">Introduce un tema para preparar el guion, la voz y las escenas. Revisa el resultado del render en Videos.</p>
                     </div>
-                    <span id="ksRemotionSkillTag" class="tag tag-accent">Skill remotion-local-4b ✓</span>
+                    <span id="ksRemotionSkillTag" class="tag tag-accent">Motor local IA ✓</span>
                   </div>
 
                   <form class="stream-form" onsubmit="return false;">
@@ -3745,9 +3807,12 @@
                       <span>Solo guardar MP4 local (no subir a YouTube todavía)</span>
                     </label>
 
-                    <div class="ks-produce-actions">
+                    <div class="ks-produce-actions" style="display:flex;gap:8px;flex-wrap:wrap;">
+                      <button type="button" id="ksProduceOnlyBtn" class="btn btn-secondary">
+                        Producir Short
+                      </button>
                       <button type="button" id="ksProduceNowBtn" class="btn btn-primary">
-                        Generar Short Ahora
+                        Publicar Short
                       </button>
                       <button type="button" id="ksCancelProduceBtn" class="btn btn-danger" style="display:none;">
                         Cancelar producción
@@ -3812,8 +3877,8 @@
             <section class="card">
               <div class="card-header">
                 <div>
-                  <h2>Horarios Automáticos &amp; Protección Anti-Bot</h2>
-                  <small class="hint">Cada horario se desplaza aleatoriamente cada día (jitter humano) y evita minutos exactos</small>
+                  <h2>Programación de Shorts y Cadencia de Agenda</h2>
+                  <small class="hint">Cada envío se agenda en tu hora local con variación aleatoria para evitar patrones rígidos. <span id="ksScheduleTzHint">Zona horaria: America/Santo_Domingo</span></small>
                 </div>
                 <button type="button" id="ksAddSlotBtn" class="btn btn-sm btn-accent-sm">+ Agregar Hora</button>
               </div>
@@ -3837,21 +3902,26 @@
                   <input type="number" id="ksMaxVideos" min="5" max="100" value="27" />
                 </div>
                 <div class="form-group" style="margin:0;">
-                  <label for="ksJitterMin">Jitter humano diario (± min)</label>
-                  <input type="number" id="ksJitterMin" min="0" max="30" value="14" title="Desplaza aleatoriamente cada horario cada día y evita minutos exactos :00/:15/:30/:45" />
+                  <label for="ksJitterMin">Variación aleatoria de hora (± min)</label>
+                  <input type="number" id="ksJitterMin" min="0" max="30" value="14" title="Desplaza aleatoriamente cada horario cada día para espaciar envíos" />
                 </div>
                 <div class="form-group" style="margin:0;">
-                  <label for="ksMinGlobalGap">Pausa global entre canales (min)</label>
+                  <label for="ksMinGlobalGap">Pausa mínima entre canales (min)</label>
                   <input type="number" id="ksMinGlobalGap" min="0" max="120" value="25" title="Separación mínima global entre subidas consecutivas de distintos canales" />
                 </div>
               </div>
 
               <div id="ksScheduleList" class="ks-schedule-list"></div>
 
-              <button type="button" id="ksSaveSettingsBtn" class="btn btn-primary" style="margin-top:14px;width:100%;">
-                <svg class="ico" aria-hidden="true"><use href="#ico-save"/></svg>
-                <span>Guardar Horarios y Configuración</span>
-              </button>
+              <div class="inline-actions-row" style="margin-top:14px;gap:8px;flex-wrap:wrap;">
+                <button type="button" id="ksDiscardSettingsBtn" class="btn btn-secondary">
+                  Descartar cambios
+                </button>
+                <button type="button" id="ksSaveSettingsBtn" class="btn btn-primary" style="flex:1;min-width:220px;">
+                  <svg class="ico" aria-hidden="true"><use href="#ico-save"/></svg>
+                  <span>Guardar Horarios y Configuración</span>
+                </button>
+              </div>
             </section>
           </div>
 
@@ -3889,7 +3959,7 @@
             <section class="card oauth-wizard-card">
               <div class="card-header">
                 <div>
-                  <h2>Canales YouTube, OAuth2 y Respaldo Zendriver</h2>
+                  <h2 id="ksChannelsHeading" tabindex="-1">Canales YouTube, OAuth2 y Respaldo Zendriver</h2>
                   <small class="hint">Autoriza tus canales, controla el Circuit Breaker de cuota o carga cookies de respaldo</small>
                 </div>
                 <span id="ksGoogleAppBadge" class="tag">Paso 1 pendiente</span>
@@ -4012,9 +4082,9 @@
 
           <div id="fbNoAccountsNotice" class="cookies-detect-box detect-warn" style="display:none;margin-top:14px;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
             <div>
-              <strong>Paso 1 requerido:</strong> Conecta tu Página con el asistente de <strong>Token Permanente en 1 Clic</strong> dentro de Cuentas Facebook para subir Reels o leer seguidores sin riesgo de bloqueo.
+              <strong>Paso 1 requerido:</strong> Conecta una página en <strong>Conectar para Reels</strong> (Graph API de Meta) dentro de Cuentas Facebook para crear campañas o publicar Reels.
             </div>
-            <button type="button" id="fbAddAccountShortcutBtn" class="btn btn-sm btn-primary">Conectar Página Facebook</button>
+            <button type="button" id="fbAddAccountShortcutBtn" class="btn btn-sm btn-primary">Conectar página para Reels</button>
           </div>
 
           <div class="dashboard-grid" style="margin-top:14px;">
@@ -4032,6 +4102,7 @@
                   <div class="form-group">
                     <label for="fbCampAccountSelect">¿En qué Página de Facebook?</label>
                     <select id="fbCampAccountSelect"></select>
+                    <div id="fbCampAccountBlockNotice" class="fb-inline-block-notice" role="alert" style="display:none;"></div>
                   </div>
 
                   <div class="form-row">
@@ -4088,10 +4159,10 @@
                     </div>
                   </details>
 
-                  <div class="form-row options-row" style="margin-bottom:10px;">
+                  <div class="form-row options-row" style="margin-bottom:8px;">
                     <label class="checkbox-container">
                       <input type="checkbox" id="fbCampEnabled" />
-                      <span><strong>Ejecutar según el horario</strong></span>
+                      <span><strong>Activar programación</strong></span>
                     </label>
                     <label class="checkbox-container">
                       <input type="checkbox" id="fbCampAutoPublish" />
@@ -4099,7 +4170,12 @@
                     </label>
                   </div>
 
-                  <div class="inline-actions-row">
+                  <div id="fbScheduleSummary" class="fb-schedule-summary" role="status">
+                    Modo borrador: la campaña se guardará pausada sin programar ni publicar todavía.
+                  </div>
+
+                  <div class="inline-actions-row" style="gap:8px;flex-wrap:wrap;">
+                    <button type="button" id="fbSaveDraftBtn" class="btn btn-secondary">Guardar borrador</button>
                     <button type="button" id="fbSaveCampBtn" class="btn btn-primary">Crear campaña</button>
                     <button type="button" id="fbCancelCampEditBtn" class="btn btn-secondary" hidden>Cancelar edición</button>
                   </div>
@@ -4119,11 +4195,12 @@
               <section class="card">
                 <div class="card-header">
                   <h2>Subir un Video Ya Creado como Reel</h2>
-                  <span class="tag tag-accent">1 Clic</span>
+                  <span class="tag tag-accent">Publicación manual</span>
                 </div>
                 <div class="form-group">
                   <label for="fbQuickClipAccount">Elige la Página destino</label>
                   <select id="fbQuickClipAccount"></select>
+                  <div id="fbQuickClipBlockNotice" class="fb-inline-block-notice" role="alert" style="display:none;"></div>
                 </div>
                 <div id="fbQuickClipsGrid" class="ks-oauth-list"></div>
               </section>
@@ -4152,8 +4229,8 @@
         <section id="tab-voice-studio" class="tab-panel" tabindex="-1" aria-label="Estudio de Voz IA">
           <div class="vs-header-bar">
             <div>
-              <h2 style="margin:0;font-size:1.25rem;display:flex;align-items:center;gap:8px;"><svg class="ico" aria-hidden="true"><use href="#ico-mic"/></svg> Estudio de Voz IA — Clonación &amp; Generador TTS</h2>
-              <p class="hint" style="margin:4px 0 0;">100% local con <strong>Qwen3-TTS 1.7B INT8</strong>. Dirige la emoción/estilo real o clona la voz de una persona con un clip de 5 a 15 segundos.</p>
+              <h2 style="margin:0;font-size:1.25rem;display:flex;align-items:center;gap:8px;"><svg class="ico" aria-hidden="true"><use href="#ico-mic"/></svg> Crear audio con IA — Voces locales y clonación</h2>
+              <p class="hint" style="margin:4px 0 0;">Genera locuciones en local o clona una voz autorizada con un clip limpio de 8 a 15 segundos.</p>
             </div>
             <div class="vs-status-pills">
               <span id="vsEngineBadge" class="tag">Conectando :5002...</span>
@@ -4256,7 +4333,10 @@
                 <h2>2. Clonar Voz de una Persona</h2>
                 <span class="tag tag-accent">1.7B ICL Real</span>
               </div>
-              <p class="hint" style="margin-top:0;">Sube un audio limpio de <strong>8 a 15 segundos</strong> (sin música). El sistema lo auto-transcribe con Whisper para clonar su <strong>acento, cadencia y timbre exacto</strong> en Qwen3-TTS 1.7B Base.</p>
+              <div class="fb-inline-block-notice" role="note" style="margin:0 0 10px;">
+                <span><strong>Autorización requerida:</strong> utiliza únicamente tu propia voz o grabaciones con consentimiento expreso del titular de la voz.</span>
+              </div>
+              <p class="hint" style="margin-top:0;">Sube un audio limpio de <strong>8 a 15 segundos</strong> (sin música). El sistema lo auto-transcribe para clonar su <strong>acento, cadencia y timbre</strong> en local.</p>
 
               <div class="form-group">
                 <label for="vsCloneName">Nombre para la voz clonada</label>
@@ -4321,7 +4401,7 @@
                 <input type="number" id="warmupHoursStart" min="0" max="23" value="8" aria-label="Hora inicio" />
                 <span>–</span>
                 <input type="number" id="warmupHoursEnd" min="0" max="23" value="23" aria-label="Hora fin" />
-                <button type="button" id="warmupSaveHoursBtn" class="btn btn-sm btn-neutral-sm">Guardar</button>
+                <button type="button" id="warmupSaveHoursBtn" class="btn btn-sm btn-neutral-sm">Guardar ajustes generales</button>
               </div>
 
               <button type="button" id="warmupRefreshBtn" class="btn btn-sm btn-accent-sm">

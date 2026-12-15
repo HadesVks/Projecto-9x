@@ -22,10 +22,10 @@
       ],
       labels: {
         'platform-home': 'Resumen TikTok',
-        'growth-autopilot': 'Campañas de Growth',
-        warmup: 'Warmup',
-        'growth-series': 'C-Drama y momentos',
-        'growth-clips': 'Clips de Growth',
+        'growth-autopilot': 'Campaña de contenido con meta de seguidores',
+        warmup: 'Preparación de cuentas (Warmup)',
+        'growth-series': 'Convertir videos largos en clips',
+        'growth-clips': 'Recortar video vertical',
         war3d: 'Dance Party',
         streams: 'Directos',
         roblox: 'Roblox Dance Live',
@@ -33,10 +33,10 @@
         discover: 'Buscar Directos',
         'alerts-core': 'Alertas y OBS',
         'alerts-rules': 'GIFs y Reglas',
-        'alerts-tts': 'Co-Host y Voz en Vivo',
-        analytics: 'Ganancias y Horarios',
+        'alerts-tts': 'Voz interactiva para directos',
+        analytics: 'Programar directos y resultados',
         accounts: 'Cuentas TikTok',
-        vpn: 'Conexión VPN'
+        vpn: 'VPN (Solo TikTok)'
       }
     },
     youtube: {
@@ -49,12 +49,12 @@
       labels: {
         'platform-home': 'Resumen YouTube',
         'kids-shorts': 'YouTube Shorts',
-        'growth-clips': 'Clips de Growth',
+        'growth-clips': 'Recortar video vertical',
         streams: 'YouTube Live',
         roblox: 'Roblox Dance Live',
         monitors: 'Retransmitir 24/7',
         discover: 'Buscar en YouTube',
-        analytics: 'Horarios 24/7',
+        analytics: 'Programar directos y resultados',
         accounts: 'Cuentas YouTube'
       }
     },
@@ -68,10 +68,10 @@
       labels: {
         'platform-home': 'Resumen Facebook',
         'facebook-reels': 'Campañas de Reels',
-        'growth-clips': 'Clips de Growth',
+        'growth-clips': 'Recortar video vertical',
         streams: 'Facebook Live',
         monitors: 'Retransmitir 24/7',
-        analytics: 'Horarios 24/7',
+        analytics: 'Programar directos y resultados',
         accounts: 'Cuentas Facebook'
       }
     },
@@ -85,20 +85,20 @@
       labels: {
         accounts: 'Todas mis cuentas',
         streams: 'Todos los directos',
-        warmup: 'Warmup',
-        analytics: 'Ganancias y Horarios',
-        vpn: 'VPN y Red'
+        warmup: 'Preparación de cuentas (Warmup)',
+        analytics: 'Programar directos y resultados',
+        vpn: 'VPN (Solo TikTok)'
       }
     },
     voice: {
       id: 'voice',
-      name: 'Estudio de Voz IA',
-      subtitle: 'Clona cualquier voz desde un audio y prueba todas las voces locales de Qwen3-TTS 1.7B.',
+      name: 'Crear audio con IA',
+      subtitle: 'Genera audio local con voces predefinidas o clona una voz autorizada desde una muestra corta.',
       accent: '#38bdf8',
       defaultTab: 'voice-studio',
       tabs: ['voice-studio'],
       labels: {
-        'voice-studio': 'Clonador & Generador TTS'
+        'voice-studio': 'Crear audio con IA'
       }
     }
   };
@@ -109,19 +109,19 @@
     roblox: ['video', 'Captura de Roblox', 'Ejecuta el capturador en el PC y confirma que llega señal. El botón de emisión envía esa captura a la cuenta seleccionada.'],
     monitors: ['activity', 'Monitores 24/7', 'Cada monitor revisa un origen y puede activar su retransmisión. Pausarlo suspende las próximas comprobaciones.'],
     discover: ['compass', 'Descubrimiento', 'Busca una fuente en vivo para cargarla en Directos o añádela al Radar para seguir su estado.'],
-    'growth-autopilot': ['trending', 'Campañas de Growth', 'Define la cuenta, el objetivo y la frecuencia. Un ciclo seco genera material sin publicar.'],
-    'growth-series': ['video', 'Series C-Drama', 'Importa una serie, revisa sus partes y genera una vista previa antes de asignar o activar la campaña.'],
-    'growth-clips': ['video', 'Taller de clips', 'Busca un origen, prepara el corte y revisa el archivo generado. Publicar es una acción aparte.'],
-    'kids-shorts': ['video', 'YouTube Shorts', 'Gestiona canales, prepara videos en Remotion, revisa el Radar y programa la producción. Verifica el resultado en Videos.'],
-    'facebook-reels': ['video', 'Facebook Reels', 'Vincula una página y prepara una campaña. Puedes revisar un borrador antes de autorizar la publicación.'],
-    'alerts-core': ['bell', 'Alertas y OBS', 'Conecta el chat del directo y copia el enlace a una fuente de navegador de OBS. Una prueba muestra la alerta en el overlay.'],
-    'alerts-rules': ['bell', 'Reglas y recursos', 'Asocia el evento de un directo con un GIF o sonido. Guardar aplica la regla a los próximos eventos.'],
-    'alerts-tts': ['mic', 'Voz en vivo', 'Elige cuándo lee mensajes el co-host. Una prueba permite comprobar voz y volumen antes de activar la lectura.'],
+    'growth-autopilot': ['trending', 'Campaña de contenido con meta de seguidores', 'Define la cuenta, el objetivo y la frecuencia. Usa "Simular sin publicar" para generar material de prueba sin publicarlo.'],
+    'growth-series': ['video', 'Convertir videos largos en clips', 'Importa un video largo, revisa sus partes y genera una vista previa antes de activar una campaña.'],
+    'growth-clips': ['video', 'Recortar video vertical', 'Busca un origen, crea una vista previa vertical y exporta el clip listo para publicar.'],
+    'kids-shorts': ['video', 'YouTube Shorts', 'Gestiona canales, crea Shorts con IA, revisa el Radar y programa la agenda. Verifica los resultados en Videos.'],
+    'facebook-reels': ['video', 'Facebook Reels', 'Vincula una página y prepara una campaña. Puedes guardar un borrador antes de activar la programación o publicación.'],
+    'alerts-core': ['bell', 'Alertas y OBS', 'Conecta el chat del directo y copia el enlace para OBS. Las pruebas muestran exactamente el evento y mensaje usado.'],
+    'alerts-rules': ['bell', 'GIFs y reglas', 'Gestiona tu biblioteca de GIFs y define las reglas del chat por separado.'],
+    'alerts-tts': ['mic', 'Voz interactiva para directos', 'Configura cuándo lee mensajes el co-host. Usa "Reproducir prueba" para probar en local o "Hablar en el directo" con una emisión activa.'],
     accounts: ['users', 'Cuentas de emisión', 'Añade una cuenta con el método de acceso de su plataforma. Verificar consulta la sesión o la conexión configurada.'],
-    warmup: ['activity', 'Warmup por cuenta', 'Define el horario y elige conexión directa o p9x-vpn. Consulta la ruta efectiva y el resultado de la última ejecución.'],
-    analytics: ['activity', 'Analítica y horarios', 'Consulta los ingresos registrados y programa cuándo debe iniciar una emisión. El horario habilitado se evalúa automáticamente.'],
-    vpn: ['shield', 'VPN y red', 'Consulta el túnel, la IP de salida y el tráfico. Las acciones de conexión cambian la ruta del tráfico configurado.'],
-    'voice-studio': ['mic', 'Estudio de voz', 'Genera una muestra o crea un perfil desde un audio. Encontrarás el resultado en el reproductor del estudio.']
+    warmup: ['activity', 'Preparación de cuentas (Warmup)', 'Define el horario y elige conexión directa o p9x-vpn. Consulta la ruta efectiva, pausas programadas y el resultado de la última ejecución.'],
+    analytics: ['activity', 'Programar directos y resultados', 'Separa la programación de horarios automáticos de la consulta de resultados y sesiones LIVE.'],
+    vpn: ['shield', 'VPN (Solo TikTok)', 'Red aislada exclusiva para TikTok. YouTube y Facebook operan en conexión directa sin pasar por el túnel.'],
+    'voice-studio': ['mic', 'Crear audio con IA', 'Genera un audio de muestra o crea un perfil de voz autorizado desde una grabación.']
   };
 
   let deps = {
@@ -345,6 +345,18 @@
       const primary = growthTargets[0] || null;
       const vpnUp = Boolean(hubState.vpn?.tunUp);
 
+      const formatTargetGoalProgress = (target) => {
+        if (!target) return null;
+        const rawCur = target.currentFollowers ?? target.followers;
+        const rawGoal = target.goalFollowers ?? target.followersGoal ?? target.goal;
+        const curNum = Number(rawCur);
+        const goalNum = Number(rawGoal);
+        const hasGoal = Number.isFinite(goalNum) && goalNum > 0;
+        const curSafe = Number.isFinite(curNum) && curNum >= 0 ? curNum : 0;
+        if (!hasGoal) return 'Meta no configurada';
+        return `${curSafe.toLocaleString()}/${goalNum.toLocaleString()} seguidores`;
+      };
+
       const nextSteps = [];
       if (ttAccs.length === 0) {
         nextSteps.push({
@@ -366,16 +378,21 @@
       if (activeAp === 0) {
         nextSteps.push({
           done: false,
-          title: 'Activa tu Piloto Automático para subir videos y llegar a 1,000 seguidores',
-          desc: 'Configura tema, meta y frecuencia para que la cuenta crezca sola.',
-          btnLabel: 'Abrir Campañas de Growth',
+          title: 'Configura tu campaña de contenido con meta de seguidores',
+          desc: 'Define tema, meta de seguidores y frecuencia o usa "Simular sin publicar" antes de activarla.',
+          btnLabel: 'Abrir Campañas',
           tab: 'growth'
         });
       } else {
+        const goalTxt = formatTargetGoalProgress(primary);
         nextSteps.push({
           done: true,
-          title: `Piloto Automático activo (${activeAp} campaña)`,
-          desc: primary ? `Meta @${primary.handle}: ${primary.currentFollowers}/${primary.goalFollowers} seguidores` : 'Subiendo videos programados',
+          title: `Campaña de contenido activa (${activeAp} campaña)`,
+          desc: primary
+            ? (goalTxt === 'Meta no configurada'
+              ? `@${primary.handle || primary.name || 'cuenta'}: Meta no configurada`
+              : `Meta @${primary.handle || primary.name || 'cuenta'}: ${goalTxt}`)
+            : 'Subiendo videos programados',
           btnLabel: 'Ver Progreso',
           tab: 'growth'
         });
@@ -390,6 +407,19 @@
         });
       }
 
+      const wuAccsLocal = Array.isArray(hubState.warmup?.accounts) ? hubState.warmup.accounts : [];
+      const wuCooldownLocal = wuAccsLocal.filter((a) => Boolean(a.inCooldown)).length;
+      const wuReadyLocal = wuAccsLocal.filter((a) => a.enabled !== false && !a.inCooldown).length;
+      const wuSummaryBadge = hubState.warmup?.activeSession
+        ? `En curso @${hubState.warmup.activeSession.handle}`
+        : (!wuAccsLocal.length
+          ? 'No configurado'
+          : (hubState.warmup?.enabled === false
+            ? 'En pausa'
+            : (wuCooldownLocal > 0
+              ? `${wuReadyLocal} listas · ${wuCooldownLocal} pausa prog.`
+              : `${wuReadyLocal} listas`)));
+
       const sections = [
         {
           title: 'Contenido y Videos Automáticos',
@@ -397,38 +427,34 @@
             {
               tab: 'growth-autopilot',
               icon: 'trending-up',
-              title: 'Piloto Automático 0→1K',
-              desc: 'Configura campañas automáticas, frecuencia diaria y meta de seguidores en TikTok.',
-              badge: activeAp > 0 ? `${activeAp} piloto activo` : 'Configurar',
+              title: 'Campaña de contenido con meta de seguidores',
+              desc: 'Configura campañas automáticas, frecuencia diaria, meta real de seguidores o simula sin publicar.',
+              badge: activeAp > 0 ? `${activeAp} activa(s)` : (growthTargets.length > 0 ? 'En pausa' : 'No configurado'),
               badgeClass: activeAp > 0 ? 'is-ok' : ''
             },
             {
               tab: 'warmup',
               icon: 'activity',
-              title: 'Warmup',
-              desc: 'Calienta cuentas nuevas y revive cuentas en 0 vistas con navegación orgánica programada.',
-              badge: hubState.warmup?.activeSession
-                ? `En curso @${hubState.warmup.activeSession.handle}`
-                : (hubState.warmup?.enabled
-                  ? `${(hubState.warmup.accounts || []).filter((a) => a.enabled).length} activas`
-                  : 'Pausado'),
+              title: 'Preparación de cuentas (Warmup)',
+              desc: 'Prepara cuentas nuevas y reactiva cuentas con baja visibilidad mediante navegación orgánica programada.',
+              badge: wuSummaryBadge,
               badgeClass: hubState.warmup?.activeSession
                 ? 'is-live'
-                : (hubState.warmup?.enabled ? 'is-ok' : '')
+                : (wuCooldownLocal > 0 ? 'is-warn' : (wuAccsLocal.length > 0 && hubState.warmup?.enabled ? 'is-ok' : ''))
             },
             {
               tab: 'growth-series',
               icon: 'clapperboard',
-              title: 'C-Drama y momentos (C-Drama)',
-              desc: 'Divide episodios completos en partes verticales con auto-doblaje y subtítulos.',
-              badge: 'Series IA',
+              title: 'Convertir videos largos en clips',
+              desc: 'Divide videos largos o episodios en clips verticales con estilo opcional de suspenso y subtítulos.',
+              badge: 'Clips largos',
               badgeClass: ''
             },
             {
               tab: 'growth-clips',
               icon: 'scissors',
-              title: 'Clips de Growth 9:16',
-              desc: 'Busca videos virales, recórtalos con gancho y publícalos en 1 clic.',
+              title: 'Recortar video vertical',
+              desc: 'Busca videos, crea una vista previa vertical y exporta clips 9:16 listos para publicar.',
               badge: `${growthClips.length} clips`,
               badgeClass: ''
             }
@@ -441,17 +467,17 @@
               tab: 'war3d',
               icon: 'swords',
               title: 'Dance Party (GPU)',
-              desc: 'Guerra de Bases, Tanques PvP, Fortaleza Rey y Trompos 3D con ventanita de regalos configurable, SFX y LIVE Goal nativo.',
-              badge: '4 Modos 3D · GPU',
+              desc: 'Elige entre 7 escenas interactivas (Guerra de Bases, Batalla Campal, Fortaleza, Beyblade, Pista VIP, Goku y VTuber IA) con vista previa 3D.',
+              badge: '7 escenas interactivas',
               badgeClass: 'is-ok'
             },
             {
               tab: 'streams',
               icon: 'radio',
-              title: 'Iniciar un Directo TikTok',
-              desc: 'Retransmite otro directo en vertical o abre una Pista 3D interactiva al instante.',
-              badge: activeStreams.length > 0 ? `${activeStreams.length} en vivo` : 'Apagado',
-              badgeClass: activeStreams.length > 0 ? 'is-live' : ''
+              title: 'Configurar un Directo TikTok',
+              desc: 'Retransmite otro directo en vertical o abre una Pista 3D interactiva.',
+              badge: activeStreams.length > 0 ? `${activeStreams.length} en vivo` : (liveAccs.length > 0 ? 'Listo' : 'No configurado'),
+              badgeClass: activeStreams.length > 0 ? 'is-live' : (liveAccs.length > 0 ? 'is-ok' : '')
             },
             {
               tab: 'roblox',
@@ -473,7 +499,7 @@
               tab: 'discover',
               icon: 'compass',
               title: 'Buscar Directos para Retransmitir',
-              desc: 'Explora directos en vivo en YouTube y retransmitelos en 1 clic a tu cuenta TikTok.',
+              desc: 'Explora directos en vivo en YouTube para cargarlos en Directos de TikTok.',
               badge: 'Explorador',
               badgeClass: ''
             },
@@ -563,8 +589,9 @@
               ? `YouTube Shorts activo (${(ks.settings?.schedule || []).filter((s) => s.enabled !== false).length} horarios diarios)`
               : 'YouTube Shorts está pausado'),
           desc: statusBits.join(' · '),
-          btnLabel: ksExpired > 0 ? 'Renovar OAuth' : 'Abrir Kids Shorts',
-          tab: 'kids-shorts'
+          btnLabel: ksExpired > 0 ? 'Conectar canal para Shorts' : 'Abrir Kids Shorts',
+          tab: 'kids-shorts',
+          ksSubview: ksExpired > 0 ? 'channels' : null
         },
         {
           done: ytRtmpAccs.length > 0,
@@ -724,7 +751,7 @@
             tab: 'growth',
             icon: 'scissors',
             title: 'Recortar Videos en Vertical 9:16',
-            desc: 'Recorta videos virales desde YouTube para luego publicarlos en un clic como Facebook Reel.',
+            desc: 'Recorta videos desde YouTube para prepararlos como borrador o Reel en tu Página.',
             badge: `${growthClips.length} guardados`,
             badgeClass: ''
           }
@@ -736,7 +763,7 @@
           {
             tab: 'streams',
             icon: 'radio',
-            title: 'Iniciar Facebook Live',
+            title: 'Configurar Facebook Live',
             desc: 'Transmite en vivo en tu Página o perfil usando tu clave de transmisión RTMPS.',
             badge: fbReadyLive.length > 0 ? 'Listo' : 'Falta Stream Key',
             badgeClass: fbReadyLive.length > 0 ? 'is-ok' : ''
@@ -784,9 +811,10 @@
 
     if (document.documentElement.dataset.backend === 'rust') {
       const groups = [
-        ['Emisión', ['streams', 'roblox', 'war3d', 'monitors', 'discover']],
         ['Contenido', ['kids-shorts', 'growth-clips', 'growth-series', 'growth-autopilot', 'facebook-reels', 'voice-studio']],
-        ['Ajustes', ['accounts', 'analytics', 'vpn', 'warmup', 'alerts-core', 'alerts-rules', 'alerts-tts']]
+        ['Directos', ['streams', 'roblox', 'war3d', 'monitors', 'discover']],
+        ['Resultados', ['analytics']],
+        ['Cuentas y herramientas', ['accounts', 'warmup', 'alerts-core', 'alerts-rules', 'alerts-tts', 'vpn']]
       ];
       container.innerHTML = `
         <div class="plat-home-hero plat-hero-${esc(platformId)}">
@@ -817,7 +845,7 @@
           <strong>${esc(st.title)}</strong>
           <span>${esc(st.desc)}</span>
         </div>
-        <button type="button" class="btn btn-sm ${st.done ? 'btn-neutral-sm' : 'btn-primary'}" data-open-platform="${esc(platformId)}" data-open-tab="${esc(st.tab)}">
+        <button type="button" class="btn btn-sm ${st.done ? 'btn-neutral-sm' : 'btn-primary'}" data-open-platform="${esc(platformId)}" data-open-tab="${esc(st.tab)}"${st.ksSubview ? ` data-ks-subview="${esc(st.ksSubview)}"` : ''}>
           ${esc(st.btnLabel)} →
         </button>
       </div>
@@ -969,6 +997,28 @@
     const bcTab = el('bcTabName');
     if (bcPlat) bcPlat.textContent = cfg.name;
     if (bcTab) bcTab.textContent = cfg.labels?.[hubState.tab] || hubState.tab;
+
+    const backStudioBtn = el('pcbBackToStudioBtn');
+    if (backStudioBtn) {
+      const showStudioBack = ['tiktok', 'youtube', 'facebook'].includes(cfg.id) && hubState.tab !== 'platform-home';
+      backStudioBtn.style.display = showStudioBack ? 'inline-flex' : 'none';
+      if (showStudioBack) {
+        backStudioBtn.dataset.openPlatform = cfg.id;
+        backStudioBtn.dataset.openTab = 'platform-home';
+        const lbl = backStudioBtn.querySelector('span:last-of-type');
+        if (lbl) lbl.textContent = `Volver al estudio ${cfg.name}`;
+      }
+    }
+  }
+
+  function resetViewportScroll() {
+    try {
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+      document.documentElement.scrollTop = 0;
+      document.body.scrollTop = 0;
+      const mainEl = document.querySelector('.studio-main');
+      if (mainEl && typeof mainEl.scrollTop === 'number') mainEl.scrollTop = 0;
+    } catch {}
   }
 
   function openHome({ pushHistory = true } = {}) {
@@ -989,6 +1039,7 @@
     renderHubMetrics();
     if (el('hubChartDrawer')?.open) renderOverviewChart();
     hydrateIcons();
+    resetViewportScroll();
     window.Projecto9xMotion?.animateHomeOverview?.('#view-hub');
   }
 
@@ -1022,6 +1073,7 @@
       deps.onPlatformChanged(cfg.id, chosenTab);
     }
     hydrateIcons();
+    resetViewportScroll();
     window.Projecto9xMotion?.cancelChannel?.('home');
     const animPanel = chosenTab.startsWith('growth-') ? 'growth'
       : (chosenTab.startsWith('alerts-') ? 'alerts' : (chosenTab === 'war3d' ? 'streams' : chosenTab));
@@ -1070,6 +1122,7 @@
       deps.onPlatformChanged(hubState.platform, tabKey);
     }
     hydrateIcons();
+    resetViewportScroll();
     const animPanel = tabKey.startsWith('growth-') ? 'growth'
       : (tabKey.startsWith('alerts-') ? 'alerts' : (tabKey === 'war3d' ? 'streams' : tabKey));
     const animContainer = tabKey === 'platform-home'
@@ -1142,39 +1195,72 @@
     if (el('hubKpiAutomators')) el('hubKpiAutomators').textContent = String(totalAutomators);
     if (el('hubKpiAccounts')) el('hubKpiAccounts').textContent = String(accounts.length);
 
-    const isRust = document.documentElement.dataset.backend === 'rust';
+    const ttLiveReady = ttAccs.filter((a) => a.verified && !/Sin permiso/i.test(String(a.statusText || ''))).length;
+    const fbReadyReels = fbAccs.filter((a) => a.hasFbToken && a.fbPageId);
+    const fbReadyLive = fbAccs.filter((a) => a.hasStreamKey);
+    const fbCampsList = Array.isArray(hubState.facebook?.campaigns) ? hubState.facebook.campaigns : [];
+
     if (el('hubTtStatus')) {
-      el('hubTtStatus').textContent = ttLive > 0 ? `${ttLive} En Vivo` : (isRust ? (ttAccs.length ? 'Cuentas disponibles' : 'Sin cuentas') : (ttActiveAutopilots > 0 ? 'Piloto Activo' : 'Listo'));
-      el('hubTtStatus').className = `hub-status-pill ${ttLive > 0 ? 'is-live' : (ttActiveAutopilots > 0 ? 'is-ok' : '')}`;
+      let ttStatusTxt = '';
+      let ttStatusCls = '';
+      if (ttLive > 0) {
+        ttStatusTxt = `${ttLive} En Vivo`;
+        ttStatusCls = 'is-live';
+      } else {
+        const campPart = growthTargets.length === 0
+          ? 'Campañas: no configurado'
+          : (ttActiveAutopilots > 0 ? `Campañas: ${ttActiveAutopilots} activa(s)` : 'Campañas: en pausa');
+        const livePart = ttLiveReady > 0
+          ? 'Live: listo'
+          : (ttAccs.length > 0 ? 'Live: falta permiso/clave' : 'Live: no configurado');
+        ttStatusTxt = `${campPart} · ${livePart}`;
+        ttStatusCls = (ttActiveAutopilots > 0 || ttLiveReady > 0) ? 'is-ok' : (ttAccs.length === 0 ? 'is-warn' : '');
+      }
+      el('hubTtStatus').textContent = ttStatusTxt;
+      el('hubTtStatus').className = `hub-status-pill ${ttStatusCls}`.trim();
     }
     if (el('hubTtAccounts')) el('hubTtAccounts').textContent = String(ttAccs.length);
-    if (el('hubTtAutopilots')) el('hubTtAutopilots').textContent = `${isRust ? growthTargets.length + ' campañas guardadas' : ttActiveAutopilots + ' pilotos'}`;
+    if (el('hubTtAutopilots')) {
+      el('hubTtAutopilots').textContent = growthTargets.length === 0
+        ? 'Sin campañas'
+        : `${ttActiveAutopilots} activa(s) · ${growthTargets.length} guardada(s)`;
+    }
     if (el('hubTtGoal')) {
-      el('hubTtGoal').textContent = primaryTarget
-        ? `@${primaryTarget.handle}: ${fmtCompact(primaryTarget.currentFollowers)}/${fmtCompact(primaryTarget.goalFollowers)}`
-        : `${ttPublished} subidos`;
+      if (primaryTarget) {
+        const rawCur = primaryTarget.currentFollowers ?? primaryTarget.followers;
+        const rawGoal = primaryTarget.goalFollowers ?? primaryTarget.followersGoal ?? primaryTarget.goal;
+        const curNum = Number(rawCur);
+        const goalNum = Number(rawGoal);
+        const hasGoal = Number.isFinite(goalNum) && goalNum > 0;
+        const handleLabel = primaryTarget.handle || primaryTarget.name || 'cuenta';
+        el('hubTtGoal').textContent = hasGoal
+          ? `@${handleLabel}: ${fmtCompact(Number.isFinite(curNum) ? curNum : 0)}/${fmtCompact(goalNum)}`
+          : `@${handleLabel}: Meta no configurada`;
+      } else {
+        el('hubTtGoal').textContent = ttPublished > 0 ? `${ttPublished} subidos` : 'Meta no configurada';
+      }
     }
 
     if (el('hubYtStatus')) {
-      let ytStatusTxt = 'Pausado';
+      let ytStatusTxt = '';
       let ytStatusCls = '';
       if (ytLive > 0) {
         ytStatusTxt = `${ytLive} En Vivo`;
         ytStatusCls = 'is-live';
-      } else if (ks.isProducing) {
-        ytStatusTxt = 'Produciendo...';
-        ytStatusCls = 'is-warn';
-      } else if (ksExpired > 0) {
-        ytStatusTxt = `${ksExpired} OAuth exp.`;
-        ytStatusCls = 'is-warn';
-      } else if (ksQuota > 0) {
-        ytStatusTxt = `${ksQuota} Cuota pausada`;
-        ytStatusCls = 'is-warn';
-      } else if (ksEnabled) {
-        ytStatusTxt = 'Automático';
-        ytStatusCls = 'is-ok';
-      } else if (isRust && ksChTotal === 0) {
-        ytStatusTxt = 'Biblioteca';
+      } else {
+        const shortsPart = ks.isProducing
+          ? 'Shorts: produciendo'
+          : (ksExpired > 0
+            ? `Shorts: ${ksExpired} OAuth exp.`
+            : (ksQuota > 0
+              ? 'Shorts: cuota pausada'
+              : (ksChTotal === 0
+                ? 'Shorts: no configurado'
+                : (ksEnabled ? 'Shorts: activo' : 'Shorts: en pausa'))));
+        const livePart = ytRtmpAccs.length > 0 ? 'Live: listo' : 'Live: falta clave';
+        ytStatusTxt = `${shortsPart} · ${livePart}`;
+        if (ks.isProducing || ksExpired > 0 || ksQuota > 0) ytStatusCls = 'is-warn';
+        else if (ksEnabled || ytRtmpAccs.length > 0) ytStatusCls = 'is-ok';
       }
       el('hubYtStatus').textContent = ytStatusTxt;
       el('hubYtStatus').className = `hub-status-pill ${ytStatusCls}`.trim();
@@ -1201,7 +1287,7 @@
       } else if (ksEnabled && ksSlots > 0) {
         schedParts.push(`${ksSlots}/día`);
       } else if (!schedParts.length) {
-        schedParts.push('Manual');
+        schedParts.push('No configurado');
       }
       if (ksExpired > 0) schedParts.push(`${ksExpired} exp.`);
       if (ksQuota > 0) schedParts.push(`${ksQuota} cuota`);
@@ -1209,10 +1295,23 @@
     }
 
     if (el('hubFbStatus')) {
-      el('hubFbStatus').textContent = fbLive > 0
-        ? `${fbLive} En Vivo`
-        : (isRust ? (fbAccs.length ? 'Cuentas disponibles' : 'Sin cuentas') : (fbActiveAp > 0 ? 'Reels Activos' : (fbAccs.length > 0 ? 'Listo' : 'Falta Página')));
-      el('hubFbStatus').className = `hub-status-pill ${fbLive > 0 ? 'is-live' : (fbActiveAp > 0 ? 'is-ok' : (fbAccs.length === 0 ? 'is-warn' : ''))}`;
+      let fbStatusTxt = '';
+      let fbStatusCls = '';
+      if (fbLive > 0) {
+        fbStatusTxt = `${fbLive} En Vivo`;
+        fbStatusCls = 'is-live';
+      } else {
+        const reelsPart = fbReadyReels.length === 0
+          ? 'Reels: falta conectar página'
+          : (fbActiveAp > 0 ? `Reels: ${fbActiveAp} activa(s)` : (fbCampsList.length > 0 ? 'Reels: en pausa' : 'Reels: listo'));
+        const livePart = fbReadyLive.length > 0 ? 'Live: listo' : 'Live: falta clave';
+        fbStatusTxt = `${reelsPart} · ${livePart}`;
+        fbStatusCls = (fbActiveAp > 0 || (fbReadyReels.length > 0 && fbReadyLive.length > 0))
+          ? 'is-ok'
+          : ((fbReadyReels.length === 0 || fbReadyLive.length === 0) ? 'is-warn' : '');
+      }
+      el('hubFbStatus').textContent = fbStatusTxt;
+      el('hubFbStatus').className = `hub-status-pill ${fbStatusCls}`.trim();
     }
     if (el('hubFbPages')) el('hubFbPages').textContent = String(fbAccs.length);
     if (el('hubFbFollowers')) el('hubFbFollowers').textContent = fmtCompact(fbFollowers);
@@ -1250,25 +1349,28 @@
       pipeBadge.className = `cmd-kpi-badge ${producing || totalAutomators > 0 ? 'is-ok' : ''}`;
     }
 
-    // Warmup & cooldown telemetry
+    // Warmup & pausa programada telemetry
     const wuAccs = Array.isArray(hubState.warmup?.accounts) ? hubState.warmup.accounts : [];
     const wuCooldowns = wuAccs.filter((a) => Boolean(a.inCooldown));
     const wuReady = wuAccs.filter((a) => a.enabled !== false && !a.inCooldown);
     if (el('cmdKpiWarmup')) {
-      el('cmdKpiWarmup').textContent = wuAccs.length ? `${wuReady.length} / ${wuAccs.length}` : '0 / 0';
+      el('cmdKpiWarmup').textContent = wuAccs.length ? `${wuReady.length} / ${wuAccs.length}` : 'No configurado';
     }
     if (el('cmdKpiWarmupSub')) {
       el('cmdKpiWarmupSub').textContent = wuAccs.length
-        ? `${wuReady.length} listas · ${wuCooldowns.length} en cooldown`
-        : 'Sin cuentas Warmup configuradas';
+        ? `${wuReady.length} listas · ${wuCooldowns.length} en pausa programada`
+        : 'Sin cuentas en preparación (Warmup)';
     }
     const wuBadge = el('cmdWarmupBadge');
     if (wuBadge) {
       if (!wuAccs.length) {
-        wuBadge.textContent = 'Sin cuentas';
+        wuBadge.textContent = 'No configurado';
+        wuBadge.className = 'cmd-kpi-badge';
+      } else if (hubState.warmup?.enabled === false) {
+        wuBadge.textContent = 'En pausa';
         wuBadge.className = 'cmd-kpi-badge';
       } else if (wuCooldowns.length > 0) {
-        wuBadge.textContent = `${wuCooldowns.length} cooldown`;
+        wuBadge.textContent = `${wuCooldowns.length} pausa prog.`;
         wuBadge.className = 'cmd-kpi-badge is-warn';
       } else {
         wuBadge.textContent = hubState.warmup?.activeSession ? 'En sesión' : 'Saludable';
@@ -1281,14 +1383,14 @@
     if (vpnBadge) {
       const vpn = hubState.vpn;
       if (!vpn) {
-        vpnBadge.textContent = 'VPN: …';
+        vpnBadge.textContent = 'VPN (Solo TikTok): …';
         vpnBadge.className = 'cmd-kpi-badge';
       } else if (vpn.tunUp || vpn.connected || vpn.active) {
         const label = vpn.country || vpn.exitIp || vpn.activeProfile || 'p9x-vpn';
-        vpnBadge.textContent = `VPN: ${label}`;
+        vpnBadge.textContent = `VPN (Solo TikTok): ${label}`;
         vpnBadge.className = 'cmd-kpi-badge is-ok';
       } else {
-        vpnBadge.textContent = 'VPN: Directa';
+        vpnBadge.textContent = 'VPN (Solo TikTok): Directa';
         vpnBadge.className = 'cmd-kpi-badge is-warn';
       }
     }
@@ -1321,7 +1423,7 @@
               <strong>Sin directos activos ahora</strong>
               <span>${esc(accounts.length)} cuenta(s) configuradas · ${esc(activeMonitors.length)} monitor(es) 24/7 · ${esc(growthTargets.length)} campaña(s) Growth</span>
             </div>
-            <button type="button" class="cmd-chip-btn" data-open-platform="tiktok" data-open-tab="streams">Iniciar</button>
+            <button type="button" class="cmd-chip-btn" data-open-platform="tiktok" data-open-tab="streams">Configurar directo</button>
           </div>
         `);
       }
@@ -1336,9 +1438,9 @@
         const handle = acc.handle ? `@${acc.handle}` : (acc.accountId || 'Cuenta');
         const route = acc.lastRunMetrics?.effectiveRoute || (acc.useVpn ? 'p9x-vpn' : 'direct');
         const detail = acc.inCooldown
-          ? (acc.lastError || acc.cooldownReason || 'En cooldown activo')
+          ? (acc.lastError || acc.cooldownReason || 'En pausa programada activa')
           : `Ruta: ${route} · Sesiones hoy: ${Number(acc.sessionsToday || 0)}/${Number(acc.sessionsPerDay || 0)}`;
-        const badgeText = acc.inCooldown ? (acc.cooldownReason || 'Cooldown') : 'Lista';
+        const badgeText = acc.inCooldown ? 'Pausa programada' : 'Lista';
         const badgeCls = acc.inCooldown ? 'is-warn' : 'is-ok';
         rows.push(`
           <div class="cmd-ops-row">
@@ -1522,7 +1624,11 @@
         e.preventDefault();
         const plat = openBtn.dataset.openPlatform;
         const tab = openBtn.dataset.openTab || null;
+        const ksSubview = openBtn.dataset.ksSubview || null;
         openPlatform(plat, tab);
+        if (ksSubview && tab === 'kids-shorts') {
+          window.Projecto9xKidsShorts?.openSubView?.(ksSubview, { focusHeader: true });
+        }
       }
     });
 

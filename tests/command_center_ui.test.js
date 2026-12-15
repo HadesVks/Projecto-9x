@@ -351,7 +351,7 @@ describe('Command Center Overview & anime.js Motion Engine', () => {
             assert.ok(check.subContrast >= 4.5, `${theme}: contraste subtítulo ${check.subContrast} < 4.5`);
             assert.equal(check.kpiLive, '1');
             assert.equal(check.kpiWarmup, '0 / 1');
-            assert.match(check.vpnBadge, /VPN: US/);
+            assert.match(check.vpnBadge, /VPN(?:\s*\(Solo TikTok\))?:\s*US/);
             assert.match(check.liveFeedText, /Creador TT/);
             assert.match(check.warmupText, /captcha_required/);
           }

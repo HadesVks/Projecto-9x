@@ -131,9 +131,15 @@ const dom = {
   lpAlertBadge: document.getElementById('lpAlertBadge'),
   lpDonBanner: document.getElementById('lpDonBanner'),
   dancePartyBox: document.getElementById('dancePartyBox'),
+  streamStep1Title: document.getElementById('streamStep1Title'),
   streamStep2Title: document.getElementById('streamStep2Title'),
+  streamFbLiveKeyNotice: document.getElementById('streamFbLiveKeyNotice'),
   dpModeGrid: document.getElementById('dpModeGrid'),
   dpStyleSelect: document.getElementById('dpStyleSelect'),
+  dpWarGiftSection: document.getElementById('dpWarGiftSection'),
+  dpWarGoalSection: document.getElementById('dpWarGoalSection'),
+  dpAmbientBotsWrap: document.getElementById('dpAmbientBotsWrap'),
+  dpSfxLabel: document.getElementById('dpSfxLabel'),
   dpGoalCoins: document.getElementById('dpGoalCoins'),
   dpTeamsRow: document.getElementById('dpTeamsRow'),
   dpTeamA: document.getElementById('dpTeamA'),
@@ -167,6 +173,8 @@ const dom = {
   dpPreview3dBtn: document.getElementById('dpPreview3dBtn'),
   dpPreview3dWrap: document.getElementById('dpPreview3dWrap'),
   dpPreview3dImg: document.getElementById('dpPreview3dImg'),
+  dpPreview3dStatus: document.getElementById('dpPreview3dStatus'),
+  dpPreview3dRetryBtn: document.getElementById('dpPreview3dRetryBtn'),
   streamDonationBox: document.getElementById('streamDonationBox'),
   restreamLiveGoalBox: document.getElementById('restreamLiveGoalBox'),
   rsNativeGiftGoal: document.getElementById('rsNativeGiftGoal'),
@@ -532,14 +540,21 @@ function renderStreamLaunchError(err) {
   }
   const isVpnDown = Boolean(err.vpnDown || (err.status === 503 && /vpn|tun-p9x/i.test(String(err.message || ''))));
   const title = isVpnDown
-    ? 'HTTP 503 · VPN (p9x-vpn) caída — transmisión bloqueada sin fuga a IP local'
-    : `Error al iniciar transmisión${err.status ? ` (HTTP ${err.status})` : ''}`;
+    ? 'La VPN de TikTok (p9x-vpn) no está activa — emisión bloqueada sin fuga a tu IP'
+    : 'No se pudo iniciar la transmisión';
+  const techDetail = isVpnDown
+    ? 'HTTP 503 · VPN (p9x-vpn) caída'
+    : `Detalle técnico${err.status ? ` (HTTP ${err.status})` : ''}`;
   box.innerHTML = `
     <strong>${esc(title)}</strong>
     <div>${esc(err.message || 'No se pudo iniciar la transmisión.')}</div>
+    <details class="tech-details-inline" style="margin-top:6px;">
+      <summary>Ver detalles</summary>
+      <div class="hint" style="margin-top:4px;">${esc(techDetail)}</div>
+    </details>
     ${isVpnDown ? `
       <div class="live-error-banner-actions">
-        <button type="button" class="btn btn-sm btn-accent-sm" data-err-act="open-vpn">Abrir VPN y Red</button>
+        <button type="button" class="btn btn-sm btn-accent-sm" data-err-act="open-vpn">Abrir VPN (Solo TikTok)</button>
         <button type="button" class="btn btn-sm btn-neutral-sm" data-err-act="force-direct">Usar Sin VPN (directo)</button>
       </div>
     ` : ''}
@@ -628,18 +643,28 @@ function switchTab(target, opts = {}) {
   dom.tabPanels.forEach((p) => p.classList.toggle('active', p.id === `tab-${panelTarget}`));
   const streamsPanel = document.getElementById('tab-streams');
   if (streamsPanel) streamsPanel.classList.toggle('is-war3d-studio', isWar3d);
+  if (dom.streamStep1Title) {
+    dom.streamStep1Title.textContent = isWar3d ? '2. Cuenta y Destino' : '1. Cuenta y Origen';
+  }
   if (dom.streamStep2Title) {
-    dom.streamStep2Title.textContent = isWar3d ? '2. Estudio Juegos de Guerra 3D' : '2. Encuadre y Calidad';
+    dom.streamStep2Title.textContent = isWar3d ? '1. Escena Interactiva y Calidad' : '2. Encuadre y Calidad';
   }
   if (isWar3d && dom.modeSelect) {
     dom.modeSelect.value = 'dance_party';
     updateLayoutPreview();
-    if (state.bootstrapped && dom.dpPreview3dImg && (!dom.dpPreview3dImg.src || dom.dpPreview3dImg.src.startsWith('data:image/svg+xml'))) {
+    if (state.bootstrapped && dom.dpPreview3dImg && dom.dpPreview3dImg.hidden) {
       handleLoadWarPreview3D();
     }
   } else if (panelTarget === 'streams' && dom.modeSelect && dom.modeSelect.value === 'dance_party') {
     dom.modeSelect.value = 'vertical_blur';
     updateLayoutPreview();
+  }
+  if (!opts.fromHub) {
+    try {
+      window.scrollTo({ top: 0, left: 0, behavior: 'auto' });
+      const mainEl = document.querySelector('.studio-main');
+      if (mainEl && typeof mainEl.scrollTop === 'number') mainEl.scrollTop = 0;
+    } catch {}
   }
   if (panelTarget === 'discover' && state.bootstrapped && !state.discover.radarLoadedOnce && state.radar.length > 0) {
     loadRadarStatus(false);
@@ -682,13 +707,13 @@ function updateSsePill(mode) {
   if (!dom.ssePill) return;
   dom.ssePill.className = 'sys-pill';
   if (mode === 'open') {
-    dom.ssePill.textContent = 'SSE: Vivo';
+    dom.ssePill.textContent = '● SSE: Conectado';
     dom.ssePill.classList.add('pill-ok');
   } else if (mode === 'reconnecting') {
-    dom.ssePill.textContent = 'SSE: Reconectando';
+    dom.ssePill.textContent = '◐ SSE: Reconectando';
     dom.ssePill.classList.add('pill-warn');
   } else {
-    dom.ssePill.textContent = 'SSE: Sin señal';
+    dom.ssePill.textContent = '✕ SSE: Sin señal';
     dom.ssePill.classList.add('pill-danger');
   }
 }
@@ -1532,8 +1557,8 @@ function applyAccountFormPlatformScope(platformId) {
       dom.accPlatformHelpBox.innerHTML = `
         <div><strong>Para directos YouTube Live / Roblox Live:</strong> pega aquí tu <strong>Stream Key RTMP</strong> de YouTube Studio.</div>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:4px;">
-          <small>Los 3 canales automáticos de <strong>Kids Shorts</strong> (Hades, Angel, Itskacks) usan OAuth2 dentro de su propio panel.</small>
-          <button type="button" class="btn btn-sm btn-accent-sm" data-open-platform="youtube" data-open-tab="kids-shorts">Abrir Kids Shorts OAuth2</button>
+          <small>Los canales automáticos de <strong>YouTube Shorts</strong> usan OAuth2 dentro de la pestaña Canales de YouTube.</small>
+          <button type="button" class="btn btn-sm btn-accent-sm" data-open-platform="youtube" data-open-tab="kids-shorts" data-ks-subview="channels">Conectar canal para Shorts</button>
         </div>`;
     }
     if (dom.accountsListTitle) dom.accountsListTitle.textContent = 'Cuentas de YouTube Live (RTMP)';
@@ -1542,13 +1567,13 @@ function applyAccountFormPlatformScope(platformId) {
     if (dom.accountsCookieHealthBanner) dom.accountsCookieHealthBanner.style.display = 'none';
     if (dom.accountsBackupCard) dom.accountsBackupCard.style.display = 'none';
   } else if (plat === 'facebook') {
-    if (dom.accFormTitle) dom.accFormTitle.textContent = 'Conectar Página de Facebook';
-    if (dom.accFormBadge) dom.accFormBadge.textContent = 'Facebook';
+    if (dom.accFormTitle) dom.accFormTitle.textContent = 'Configurar Live (Facebook RTMPS)';
+    if (dom.accFormBadge) dom.accFormBadge.textContent = 'Facebook Live';
     if (dom.accName) dom.accName.placeholder = 'Ej: Mi Página de Facebook...';
     if (dom.accPlatformHelpBox) {
       dom.accPlatformHelpBox.style.display = '';
       dom.accPlatformHelpBox.innerHTML = `
-        <div><strong>Una sola conexión sirve para todo:</strong> pega el <strong>ID de Página + Token</strong> (para Reels automáticos y leer seguidores) y/o tu <strong>Stream Key RTMPS</strong> (para Facebook Live).</div>`;
+        <div><strong>Flujos separados:</strong> usa la tarjeta superior <strong>Conectar para Reels</strong> para Graph API y publicación de Reels, o este formulario <strong>Configurar Live</strong> para tu servidor RTMPS y clave de transmisión.</div>`;
     }
     if (dom.accountsListTitle) dom.accountsListTitle.textContent = 'Páginas de Facebook';
     if (dom.accountsListHint) dom.accountsListHint.textContent = 'Verifica seguidores de tu Página o edita Token y Stream Key';
@@ -1743,6 +1768,23 @@ function syncSelectedAccountUI() {
       : '@usuario TikTok (opcional si no es cuenta TikTok)';
   }
   updateStreamRouteHint();
+  if (dom.streamFbLiveKeyNotice) {
+    const isFbAcc = Boolean(acc && acc.platform === 'facebook');
+    const missingFbKey = isFbAcc && !acc.hasStreamKey;
+    if (missingFbKey) {
+      dom.streamFbLiveKeyNotice.innerHTML = `
+        <span><strong>Falta clave de Facebook Live:</strong> la página "${esc(acc.name)}" aún no tiene Stream Key RTMPS configurada.</span>
+        <button type="button" class="btn btn-sm btn-primary" data-open-platform="facebook" data-open-tab="accounts">Configurar Live</button>
+      `;
+      dom.streamFbLiveKeyNotice.style.display = 'flex';
+    } else {
+      dom.streamFbLiveKeyNotice.style.display = 'none';
+      dom.streamFbLiveKeyNotice.innerHTML = '';
+    }
+    if (dom.launchStreamBtn && isFbAcc) {
+      dom.launchStreamBtn.disabled = missingFbKey;
+    }
+  }
   renderStreamLaunchError(null);
   window.Projecto9xPro?.refreshAccountsDropdown?.();
   updateLayoutPreview();
@@ -2643,7 +2685,17 @@ function renderMonitors(force = false) {
   }
 }
 
-async function handleSaveMonitor() {
+function updateMonitorRuleSummary() {
+  const box = document.getElementById('monRuleSummary');
+  if (!box) return;
+  const src = dom.monChannelUrl?.value?.trim() || 'URL origen pendiente';
+  const acc = state.accounts.find((a) => a.id === dom.monAccountSelect?.value);
+  const dest = acc ? `${acc.name} (${getPlatformDisplayName(acc.platform)})` : 'Cuenta destino pendiente';
+  const interval = Math.max(30, Number(dom.monIntervalSec?.value) || 60);
+  box.textContent = `Fuente: ${src} → Destino: ${dest} · Condición: inicia al detectar directo (revisión cada ${interval}s) y se detiene al finalizar.`;
+}
+
+async function handleSaveMonitor({ startPaused = false } = {}) {
   const name = dom.monName.value.trim();
   const channelUrl = dom.monChannelUrl.value.trim();
   const accountId = dom.monAccountSelect.value;
@@ -2653,8 +2705,10 @@ async function handleSaveMonitor() {
     return;
   }
 
+  const pausedBtn = document.getElementById('saveMonitorPausedBtn');
   dom.saveMonitorBtn.disabled = true;
-  dom.saveMonitorBtn.textContent = 'Guardando vigilante...';
+  if (pausedBtn) pausedBtn.disabled = true;
+  dom.saveMonitorBtn.textContent = startPaused ? 'Guardando en pausa...' : 'Activando regla...';
 
   try {
     const data = await apiJson('/api/monitors', {
@@ -2664,6 +2718,7 @@ async function handleSaveMonitor() {
         name,
         channelUrl,
         accountId,
+        enabled: !startPaused,
         titleTemplate: dom.monTitle.value.trim(),
         tiktokTitle: dom.monTitle.value.trim(),
         topicId: dom.monTopic?.value || '5',
@@ -2700,12 +2755,16 @@ async function handleSaveMonitor() {
     dom.monName.value = '';
     dom.monChannelUrl.value = '';
     if (dom.monAlertsTarget) dom.monAlertsTarget.value = '';
-    notify(`Auto-Restreamer "${data.monitor?.name || name}" activado.`);
+    updateMonitorRuleSummary();
+    notify(startPaused
+      ? `Regla "${data.monitor?.name || name}" guardada en pausa.`
+      : `Regla "${data.monitor?.name || name}" activada.`);
   } catch (err) {
     notify(err.message, true);
   } finally {
     dom.saveMonitorBtn.disabled = false;
-    dom.saveMonitorBtn.innerHTML = `${uiIcon('plus')} <span>Activar Monitor 24/7</span>`;
+    if (pausedBtn) pausedBtn.disabled = false;
+    dom.saveMonitorBtn.innerHTML = `${uiIcon('plus')} <span>Activar regla</span>`;
   }
 }
 
@@ -3113,7 +3172,9 @@ function syncWar3dVisualSelectors() {
 
   if (dom.dpModeGrid) {
     for (const tile of dom.dpModeGrid.querySelectorAll('.war3d-mode-tile')) {
-      tile.classList.toggle('active', tile.dataset.warStyle === style);
+      const isSelected = tile.dataset.warStyle === style;
+      tile.classList.toggle('active', isSelected);
+      tile.setAttribute('aria-checked', isSelected ? 'true' : 'false');
     }
   }
   if (dom.dpHudPosGrid) {
@@ -3144,6 +3205,18 @@ function syncWar3dVisualSelectors() {
   }
 }
 
+function setWarPreview3dStatus(message, { isError = false, showRetry = true, retryLabel = 'Ver vista previa' } = {}) {
+  if (!dom.dpPreview3dStatus) return;
+  dom.dpPreview3dStatus.className = `war3d-preview-status${isError ? ' is-error' : ''}`;
+  dom.dpPreview3dStatus.style.display = 'flex';
+  dom.dpPreview3dStatus.innerHTML = `
+    <span>${esc(message)}</span>
+    ${showRetry ? `<button type="button" id="dpPreview3dRetryBtn" class="btn btn-sm btn-accent-sm">${esc(retryLabel)}</button>` : ''}
+  `;
+  dom.dpPreview3dRetryBtn = document.getElementById('dpPreview3dRetryBtn');
+  dom.dpPreview3dRetryBtn?.addEventListener('click', handleLoadWarPreview3D);
+}
+
 async function handleLoadWarPreview3D() {
   if (!dom.dpPreview3dBtn || !dom.dpPreview3dWrap || !dom.dpPreview3dImg) return;
   const style = dom.dpStyleSelect?.value || 'faction_war';
@@ -3155,27 +3228,48 @@ async function handleLoadWarPreview3D() {
   const giftHudTitle = dom.dpGiftHudTitle?.value.trim().slice(0, 24) || '';
   const giftLabels = getGiftLabelsFromForm();
   dom.dpPreview3dBtn.disabled = true;
-  dom.dpPreview3dBtn.textContent = 'Renderizando GPU 3D...';
+  dom.dpPreview3dBtn.textContent = 'Generando vista previa...';
+  dom.dpPreview3dWrap.style.display = 'block';
+  dom.dpPreview3dImg.hidden = true;
+  setWarPreview3dStatus('Generando vista previa de la escena seleccionada...', { showRetry: false });
   try {
     const vtuberProfile = window.Projecto9xVtuber?.getSelectedProfileId?.() || 'default';
     const params = { style, lang, teamA, teamB, giftHudMode, giftHudPos, giftHudTitle, vtuberProfile, _t: String(Date.now()) };
     if (Object.keys(giftLabels).length > 0) params.giftLabels = JSON.stringify(giftLabels);
     const qs = new URLSearchParams(params);
     const res = await fetch(`/api/dance-party/preview?${qs.toString()}`, { credentials: 'same-origin' });
-    if (!res.ok) throw new Error('Error generando vista previa 3D.');
+    if (!res.ok) throw new Error(`No se pudo generar la vista previa 3D (HTTP ${res.status}).`);
     const blob = await res.blob();
+    if (!blob || blob.size === 0) throw new Error('El servidor devolvió un frame vacío para esta escena.');
     const url = URL.createObjectURL(blob);
+    await new Promise((resolve, reject) => {
+      const probe = new Image();
+      probe.onload = () => {
+        if (probe.naturalWidth > 0 && probe.naturalHeight > 0) resolve();
+        else reject(new Error('La imagen de vista previa llegó sin dimensiones válidas.'));
+      };
+      probe.onerror = () => reject(new Error('No se pudo decodificar la imagen de vista previa 3D.'));
+      probe.src = url;
+    });
     if (dom.dpPreview3dImg.dataset.objUrl) {
       try { URL.revokeObjectURL(dom.dpPreview3dImg.dataset.objUrl); } catch {}
     }
     dom.dpPreview3dImg.dataset.objUrl = url;
     dom.dpPreview3dImg.src = url;
+    dom.dpPreview3dImg.hidden = false;
+    if (dom.dpPreview3dStatus) dom.dpPreview3dStatus.style.display = 'none';
     dom.dpPreview3dWrap.style.display = 'block';
   } catch (err) {
+    dom.dpPreview3dImg.hidden = true;
+    setWarPreview3dStatus(err?.message || 'Error generando la vista previa 3D.', {
+      isError: true,
+      showRetry: true,
+      retryLabel: 'Reintentar vista previa'
+    });
     notify(err.message, true);
   } finally {
     dom.dpPreview3dBtn.disabled = false;
-    dom.dpPreview3dBtn.textContent = 'Actualizar Vista Previa 3D (GPU)';
+    dom.dpPreview3dBtn.textContent = 'Ver vista previa';
   }
 }
 
@@ -3192,13 +3286,30 @@ const DANCE_STYLE_GUIDES = {
 function updateDanceStyleGuide() {
   if (!dom.dpStyleGuide || !dom.dpStyleSelect) return;
   const st = dom.dpStyleSelect.value || 'faction_war';
+  const isWarScene = ['faction_war', 'arena_royale', 'king_duel', 'spinner_clash'].includes(st);
+  const isVtuber = st === 'vtuber_flow';
   dom.dpStyleGuide.textContent = DANCE_STYLE_GUIDES[st] || DANCE_STYLE_GUIDES.faction_war;
   if (dom.dpTeamsRow) {
     dom.dpTeamsRow.style.display = st === 'faction_war' ? 'block' : 'none';
   }
   const vtBox = document.getElementById('vtuberStudioBox');
   if (vtBox) {
-    vtBox.style.display = st === 'vtuber_flow' ? 'block' : 'none';
+    vtBox.style.display = isVtuber ? 'block' : 'none';
+  }
+  if (dom.dpAmbientBotsWrap) {
+    dom.dpAmbientBotsWrap.style.display = isWarScene ? 'inline-flex' : 'none';
+  }
+  if (dom.dpSfxLabel) {
+    dom.dpSfxLabel.textContent = isWarScene ? 'Sonidos SFX de Guerra en vivo' : 'Sonidos SFX interactivos en vivo';
+  }
+  if (dom.dpWarGiftSection) {
+    dom.dpWarGiftSection.style.display = isVtuber ? 'none' : '';
+  }
+  if (dom.dpWarGoalSection) {
+    const plat = getActivePlatformFilter();
+    const selAcc = state.accounts.find((a) => a.id === dom.accountSelect?.value);
+    const isTikTok = plat ? plat === 'tiktok' : (!selAcc || selAcc.platform === 'tiktok');
+    dom.dpWarGoalSection.style.display = isTikTok ? '' : 'none';
   }
   syncWar3dVisualSelectors();
 }
@@ -3242,8 +3353,13 @@ function updateLayoutPreview() {
 
   if (dom.sourceKindSwitch) {
     for (const btn of dom.sourceKindSwitch.querySelectorAll('.kind-btn')) {
-      btn.classList.toggle('active', btn.dataset.kind === (isDance ? 'dance_party' : 'restream'));
+      const active = btn.dataset.kind === (isDance ? 'dance_party' : 'restream');
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     }
+  }
+  if (dom.streamsContainer && getFilteredStreamsForActivePlatform().length === 0) {
+    renderStreams();
   }
 
   if (dom.sourceUrlGroup) dom.sourceUrlGroup.style.display = isDance ? 'none' : '';
@@ -3671,13 +3787,18 @@ function updateStopAllButton() {
 function renderStreams() {
   updateStopAllButton();
   renderAlertStreamTargets();
+  window.Projecto9xPro?.syncTtsLiveAvailability?.();
   const plat = getActivePlatformFilter();
   const list = getFilteredStreamsForActivePlatform();
   if (list.length === 0) {
     const platLabel = plat ? getPlatformDisplayName(plat) : 'Projecto 9x';
+    const isDance = dom.modeSelect?.value === 'dance_party';
+    const emptyPrompt = isDance
+      ? 'Elige una escena y abre la vista previa.'
+      : 'Pega el enlace de origen.';
     dom.streamsContainer.innerHTML = `
-      <div class="empty-state">
-        No hay transmisiones activas en ${esc(platLabel)}. Selecciona una cuenta y pega un enlace en vivo para comenzar.
+      <div class="empty-state" data-empty-source="${isDance ? 'dance_party' : 'restream'}">
+        No hay transmisiones activas en ${esc(platLabel)}. ${emptyPrompt}
       </div>
     `;
     return;
@@ -3808,8 +3929,15 @@ async function handleLaunchStream() {
     notify('Primero configura o selecciona una cuenta destino.', true);
     return;
   }
+  const selectedAcc = state.accounts.find((a) => a.id === accountId);
+  if (selectedAcc && selectedAcc.platform === 'facebook' && !selectedAcc.hasStreamKey) {
+    const msg = `La página "${selectedAcc.name}" no tiene Stream Key RTMPS configurada para Facebook Live. Agrégala en Cuentas Facebook → Configurar Live antes de iniciar.`;
+    renderStreamLaunchError(msg);
+    notify(msg, true);
+    return;
+  }
   if (!isDance && !sourceUrl) {
-    notify('Pega la URL del directo de origen.', true);
+    notify('Pega el enlace de origen del directo.', true);
     return;
   }
 
@@ -4406,7 +4534,7 @@ function renderAlertsGifsAndSelects() {
 
   if (!dom.alGifsGrid) return;
   if (gifs.length === 0) {
-    dom.alGifsGrid.innerHTML = '<div class="empty-state">No hay GIFs en la galería todavía.</div>';
+    dom.alGifsGrid.innerHTML = '<div class="empty-state">Tu biblioteca de GIFs está vacía. Selecciona un GIF del buscador de arriba o sube un archivo local.</div>';
     return;
   }
 
@@ -4584,7 +4712,7 @@ function renderOnlineGifResults() {
   }
   if (items.length === 0) {
     dom.alOnlineResultsGrid.innerHTML = state.onlineGifSearch.loadedOnce
-      ? '<div class="hint" style="grid-column:1/-1;padding:10px;">Sin resultados para esa búsqueda. Prueba otra palabra en inglés o cambia la fuente.</div>'
+      ? '<div class="hint" style="grid-column:1/-1;padding:10px;">Búsqueda sin resultados para ese término. Prueba otra palabra o cambia el proveedor.</div>'
       : '';
     return;
   }
@@ -4603,7 +4731,7 @@ function renderOnlineGifResults() {
           data-url="${esc(item.url)}"
           data-title="${esc(item.title)}"
           ${isPlaced ? 'disabled' : ''}
-        >${isPlaced ? `${uiIcon('check')} Colocado` : `${uiIcon('plus')} Colocar`}</button>
+        >${isPlaced ? `${uiIcon('check')} En biblioteca` : `${uiIcon('plus')} Seleccionar GIF`}</button>
       </div>
     `;
   }).join('');
@@ -4630,8 +4758,8 @@ async function handleSearchOnlineGifs(overrideQuery = null) {
     state.onlineGifSearch.items = Array.isArray(data.items) ? data.items : [];
     if (dom.alOnlineResultsHint) {
       dom.alOnlineResultsHint.textContent = state.onlineGifSearch.items.length > 0
-        ? `Mostrando ${state.onlineGifSearch.items.length} GIFs${query ? ` para "${query}"` : ' populares'}. Pulsa "Colocar" para añadirlo a tu galería.`
-        : `No se encontraron GIFs para "${query}". Prueba términos como "hype", "fire", "dance" o "cat".`;
+        ? `Mostrando ${state.onlineGifSearch.items.length} GIFs${query ? ` para "${query}"` : ' populares'}. Pulsa "Seleccionar GIF" para añadirlo a tu biblioteca.`
+        : `Búsqueda sin resultados para "${query}". Prueba términos como "hype", "fire", "dance" o "cat".`;
     }
   } catch (err) {
     notify(err.message, true);
@@ -4937,16 +5065,25 @@ async function handleSaveAlertRule() {
 
 async function handleTriggerAlertTest(opts = {}) {
   try {
+    const isDefaultPreset = Boolean(opts.defaultPreset);
     const streamId = opts.streamId || dom.alTestTarget?.value || 'all';
-    const user = opts.user || dom.alTestUser?.value.trim() || 'Fans9X';
-    const text = opts.text !== undefined ? opts.text : (dom.alTestMsg?.value.trim() || '¡Prueba en vivo!');
-    const gifId = opts.gifId !== undefined ? opts.gifId : (dom.alTestGifId?.value || null);
+    const user = opts.user || (isDefaultPreset ? 'AlertaDemo9X' : (dom.alTestUser?.value.trim() || 'Fans9X'));
+    const text = opts.text !== undefined
+      ? opts.text
+      : (isDefaultPreset ? 'Prueba de alerta predeterminada' : (dom.alTestMsg?.value.trim() || '¡Prueba en vivo!'));
+    const gifId = opts.gifId !== undefined ? opts.gifId : (isDefaultPreset ? null : (dom.alTestGifId?.value || null));
+    const eventLabel = isDefaultPreset ? 'alerta predeterminada' : 'mensaje simulado';
     await apiJson('/api/alerts/test', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ streamId, user, text, gifId: gifId || null })
     });
-    notify('Alerta de prueba disparada.');
+    const fb = document.getElementById('alTestLastFeedback');
+    if (fb) {
+      fb.textContent = `Última prueba (${eventLabel}): @${user} — "${text}" (destino: ${streamId}).`;
+      fb.style.display = 'block';
+    }
+    notify(`Enviada (${eventLabel}): @${user} — "${text}".`);
   } catch (err) {
     notify(err.message, true);
   }
@@ -5114,6 +5251,7 @@ function bindEvents() {
     });
   }
   if (dom.dpPreview3dBtn) dom.dpPreview3dBtn.addEventListener('click', handleLoadWarPreview3D);
+  if (dom.dpPreview3dRetryBtn) dom.dpPreview3dRetryBtn.addEventListener('click', handleLoadWarPreview3D);
   if (dom.dancePartyBox) {
     dom.dancePartyBox.addEventListener('click', (e) => {
       const modeTile = e.target.closest('.war3d-mode-tile');
@@ -5156,8 +5294,14 @@ function bindEvents() {
   if (dom.monDonDisplayMode) dom.monDonDisplayMode.addEventListener('change', syncMonitorDonationFields);
   if (dom.monAccountSelect) dom.monAccountSelect.addEventListener('change', syncMonitorPlatformUI);
   if (dom.saveMonitorBtn) {
-    dom.saveMonitorBtn.addEventListener('click', handleSaveMonitor);
+    dom.saveMonitorBtn.addEventListener('click', () => handleSaveMonitor({ startPaused: false }));
   }
+  document.getElementById('saveMonitorPausedBtn')?.addEventListener('click', () => handleSaveMonitor({ startPaused: true }));
+  for (const inp of [dom.monChannelUrl, dom.monAccountSelect, dom.monIntervalSec]) {
+    inp?.addEventListener('input', updateMonitorRuleSummary);
+    inp?.addEventListener('change', updateMonitorRuleSummary);
+  }
+  updateMonitorRuleSummary();
 
   dom.streamsContainer.addEventListener('click', (e) => {
     const btn = e.target.closest('button');
@@ -5467,8 +5611,28 @@ function bindEvents() {
   if (dom.alDeleteSoundBtn) dom.alDeleteSoundBtn.addEventListener('click', handleDeleteAlertSound);
   if (dom.alResetSoundBtn) dom.alResetSoundBtn.addEventListener('click', () => handleSelectAlertSound(''));
   if (dom.alClearQueueBtn) dom.alClearQueueBtn.addEventListener('click', handleClearAlertQueue);
-  if (dom.alTestAllBtn) dom.alTestAllBtn.addEventListener('click', () => handleTriggerAlertTest({ streamId: 'all' }));
-  if (dom.alRunCustomTestBtn) dom.alRunCustomTestBtn.addEventListener('click', () => handleTriggerAlertTest());
+  if (dom.alTestAllBtn) dom.alTestAllBtn.addEventListener('click', () => handleTriggerAlertTest({ streamId: 'all', defaultPreset: true }));
+  if (dom.alRunCustomTestBtn) dom.alRunCustomTestBtn.addEventListener('click', () => handleTriggerAlertTest({ defaultPreset: false }));
+
+  const alRulesTabs = document.getElementById('alRulesSubtabs');
+  if (alRulesTabs) {
+    const applyAlRulesView = (view) => {
+      alRulesTabs.querySelectorAll('[data-al-rules-view]').forEach((b) => {
+        const active = b.dataset.alRulesView === view;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+      });
+      const libCard = document.getElementById('alGifLibraryCard');
+      const rulesCard = document.getElementById('alChatRulesCard');
+      if (libCard) libCard.style.display = (view === 'gifs' || view === 'both') ? '' : 'none';
+      if (rulesCard) rulesCard.style.display = (view === 'rules' || view === 'both') ? '' : 'none';
+    };
+    alRulesTabs.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-al-rules-view]');
+      if (btn) applyAlRulesView(btn.dataset.alRulesView);
+    });
+    applyAlRulesView('gifs');
+  }
   if (dom.alConnectManualBtn) dom.alConnectManualBtn.addEventListener('click', handleConnectManualChat);
   if (dom.alManualUserInput) {
     dom.alManualUserInput.addEventListener('keydown', (e) => {
@@ -5496,18 +5660,40 @@ function bindEvents() {
   if (dom.alCopyOverlayUrlBtn) {
     dom.alCopyOverlayUrlBtn.addEventListener('click', async () => {
       const url = dom.alOverlayUrlInput?.value || '';
+      const fb = document.getElementById('alCopyOverlayFeedback');
       if (!url) return;
+      let copied = false;
       try {
-        if (navigator.clipboard?.writeText) {
+        if (window.isSecureContext && navigator.clipboard?.writeText) {
           await navigator.clipboard.writeText(url);
-        } else {
-          dom.alOverlayUrlInput.select();
-          document.execCommand('copy');
+          copied = true;
         }
-        notify('URL OBS Overlay copiada al portapapeles.');
-      } catch {
+      } catch {}
+      if (!copied) {
+        try {
+          dom.alOverlayUrlInput.focus();
+          dom.alOverlayUrlInput.select();
+          dom.alOverlayUrlInput.setSelectionRange?.(0, url.length);
+          copied = Boolean(document.execCommand && document.execCommand('copy'));
+        } catch {
+          copied = false;
+        }
+      }
+      if (copied) {
+        if (fb) {
+          fb.textContent = 'Enlace copiado al portapapeles. Pégalo en OBS → Fuente de navegador.';
+          fb.style.display = 'block';
+        }
+        notify('Enlace para OBS copiado al portapapeles.');
+      } else {
+        dom.alOverlayUrlInput.focus();
         dom.alOverlayUrlInput.select();
-        notify('Selecciona y copia la URL del campo.', true);
+        dom.alOverlayUrlInput.setSelectionRange?.(0, url.length);
+        if (fb) {
+          fb.textContent = 'Copia manual requerida: el navegador bloqueó el portapapeles en HTTP. Pulsa Ctrl+C sobre el enlace seleccionado.';
+          fb.style.display = 'block';
+        }
+        notify('Copia manual requerida: pulsa Ctrl+C sobre el enlace seleccionado.', true);
       }
     });
   }
@@ -6140,7 +6326,14 @@ async function handleDiscoverSearch(forceRefresh = false, overrideKeyword = '') 
     }
     renderDiscoverResults();
   } catch (err) {
-    setDiscoverBanner(`Error: ${err.message}`, 'warn');
+    const rawMsg = String(err?.message || 'Error consultando el canal.');
+    const needsKey = /api[\s_-]?key|rapidapi|quota|cuota|403|401/i.test(rawMsg);
+    setDiscoverBanner(
+      needsKey
+        ? `Falta API Key o la cuota está agotada para esta consulta (${rawMsg}). Puedes seguir usando URLs directas (/live) en Directos o configurar tu clave en el servidor.`
+        : `Error al buscar por canal: ${rawMsg}`,
+      'warn'
+    );
   } finally {
     if (dom.discoverSearchBtn) dom.discoverSearchBtn.disabled = false;
     if (dom.discoverRefreshBtn) dom.discoverRefreshBtn.disabled = false;
@@ -6177,7 +6370,14 @@ async function handleDiscoverLookup(overrideTarget = '') {
     }
     renderDiscoverResults();
   } catch (err) {
-    setDiscoverBanner(`Error: ${err.message}`, 'warn');
+    const rawMsg = String(err?.message || 'Error consultando el canal.');
+    const needsKey = /api[\s_-]?key|rapidapi|quota|cuota|403|401/i.test(rawMsg);
+    setDiscoverBanner(
+      needsKey
+        ? `Falta API Key o la cuota está agotada para esta consulta (${rawMsg}). Puedes seguir usando URLs directas (/live) en Directos o configurar tu clave en el servidor.`
+        : `Error al buscar por canal: ${rawMsg}`,
+      'warn'
+    );
   } finally {
     if (dom.discoverLookupBtn) dom.discoverLookupBtn.disabled = false;
   }

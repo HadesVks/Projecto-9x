@@ -353,7 +353,7 @@
     const cooldownMs = ap.cooldownUntil ? (Date.parse(ap.cooldownUntil) - Date.now()) : 0;
     if (cooldownMs > 0) {
       const hrsLeft = Math.max(1, Math.ceil(cooldownMs / 3600000));
-      return `<span class="badge badge-checking">${esc(ap.cooldownReason || 'Cooldown manual')} · vence ${esc(new Date(ap.cooldownUntil).toLocaleString('es-DO'))} (${hrsLeft} h)</span>`;
+      return `<span class="badge badge-checking">${esc(ap.cooldownReason || 'Pausa programada')} · vence ${esc(new Date(ap.cooldownUntil).toLocaleString('es-DO'))} (${hrsLeft} h)</span>`;
     }
     if (ap.status === 'paused_fyp') {
       return '<span class="badge badge-error">Pausado: Bloqueo FYP</span>';
@@ -385,13 +385,17 @@
     })();
 
     container.innerHTML = localState.targets.map((gt) => {
-      const goal = Math.max(100, Number(gt.goalFollowers) || 1000);
-      const cur = Math.max(0, Number(gt.currentFollowers) || 0);
+      const rawGoal = gt.goalFollowers ?? gt.followersGoal ?? gt.goal;
+      const parsedGoal = Number(rawGoal);
+      const hasGoal = Number.isFinite(parsedGoal) && parsedGoal > 0;
+      const goal = hasGoal ? parsedGoal : 0;
+      const rawCur = gt.currentFollowers ?? gt.followers;
+      const cur = Math.max(0, Number.isFinite(Number(rawCur)) ? Number(rawCur) : 0);
       const startF = Math.max(0, Number(gt.startFollowers) || 0);
       const gained = cur - startF;
-      const pct = Math.min(100, Math.round((cur / goal) * 100));
-      const rem = Math.max(0, goal - cur);
-      const unlocked = Boolean(gt.canGoLive) || cur >= goal;
+      const pct = hasGoal ? Math.min(100, Math.round((cur / goal) * 100)) : 0;
+      const rem = hasGoal ? Math.max(0, goal - cur) : 0;
+      const unlocked = Boolean(gt.canGoLive) || (hasGoal && cur >= goal);
       const ap = gt.autopilot || {};
       const topics = Array.isArray(ap.topics) ? ap.topics : [];
       const uploadsToday = ap.uploadsTodayDate === todayKey ? (ap.uploadsToday || 0) : 0;
@@ -399,9 +403,11 @@
 
       const goalBadge = gt.canGoLive
         ? '<span class="badge badge-running"><span class="dot"></span>LIVE Desbloqueado</span>'
-        : cur >= goal
-          ? '<span class="badge badge-starting">Meta alcanzada</span>'
-          : `<span class="badge badge-checking">Faltan ${rem.toLocaleString()}</span>`;
+        : (!hasGoal
+          ? '<span class="badge badge-checking">Meta no configurada</span>'
+          : (cur >= goal
+            ? '<span class="badge badge-starting">Meta alcanzada</span>'
+            : `<span class="badge badge-checking">Faltan ${rem.toLocaleString()}</span>`));
 
       const sparkline = buildSparklineSvg(gt.followerHistory || []);
       const an = gt.analytics || {};
@@ -460,8 +466,8 @@
               <div class="growth-progress-fill ${unlocked ? 'unlocked' : ''}" style="width:${pct}%"></div>
             </div>
             <div class="growth-progress-labels">
-              <span><strong>${cur.toLocaleString()}</strong> / ${goal.toLocaleString()} seguidores (${gainedTag})</span>
-              <span><strong>${pct}%</strong></span>
+              <span>${hasGoal ? `<strong>${cur.toLocaleString()}</strong> / ${goal.toLocaleString()} seguidores (${gainedTag})` : `<strong>${cur.toLocaleString()}</strong> seguidores · Meta no configurada`}</span>
+              <span><strong>${hasGoal ? `${pct}%` : '—'}</strong></span>
             </div>
             <div class="growth-sparkline-row">
               <span>Lectura TikTok: ${esc(formatRelativeTime(gt.lastCheckedAt))} (cada ${Number(ap.pollIntervalMin) || 15}m)</span>
@@ -494,8 +500,8 @@
             <button type="button" class="btn btn-sm ${ap.useVpn !== false ? 'btn-neutral-sm' : 'btn-accent-sm'} gt-btn" data-act="toggle-vpn" data-id="${esc(gt.id)}" title="Cambiar entre ProtonVPN aislado o IP directa residencial del servidor para esta cuenta">
               ${uiIcon('shield')} ${ap.useVpn !== false ? 'Red: VPN' : 'Red: Directa'}
             </button>
-            <button type="button" class="btn btn-sm ${(ap.cooldownUntil && Date.parse(ap.cooldownUntil) > Date.now()) ? 'btn-danger-sm' : 'btn-neutral-sm'} gt-btn" data-act="toggle-cooldown" data-id="${esc(gt.id)}" title="Activar enfriamiento de 48h o cancelar cooldown activo">
-              ${uiIcon('pause')} ${(ap.cooldownUntil && Date.parse(ap.cooldownUntil) > Date.now()) ? 'Quitar Cooldown' : 'Cooldown 48h'}
+            <button type="button" class="btn btn-sm ${(ap.cooldownUntil && Date.parse(ap.cooldownUntil) > Date.now()) ? 'btn-danger-sm' : 'btn-neutral-sm'} gt-btn" data-act="toggle-cooldown" data-id="${esc(gt.id)}" title="Activar pausa programada de 48h o cancelar pausa activa">
+              ${uiIcon('pause')} ${(ap.cooldownUntil && Date.parse(ap.cooldownUntil) > Date.now()) ? 'Quitar pausa programada' : 'Pausa programada 48h'}
             </button>
             <button type="button" class="btn btn-sm btn-neutral-sm gt-btn" data-act="edit-campaign" data-id="${esc(gt.id)}">
               ${uiIcon('sliders')} Editar
@@ -506,8 +512,8 @@
             <button type="button" class="btn btn-sm btn-neutral-sm gt-btn" data-act="check-studio" data-id="${esc(gt.id)}" title="Comprobar cookies en TikTok Studio">
               ${uiIcon('shield')} Studio
             </button>
-            <button type="button" class="btn btn-sm btn-neutral-sm gt-btn" data-act="dry-run" data-id="${esc(gt.id)}" title="Probar ciclo completo sin pulsar Publicar">
-              ${uiIcon('eye')} Simular
+            <button type="button" class="btn btn-sm btn-neutral-sm gt-btn" data-act="dry-run" data-id="${esc(gt.id)}" title="Generar video y validar flujo sin pulsar Publicar">
+              ${uiIcon('eye')} Simular sin publicar
             </button>
             <button type="button" class="btn btn-sm btn-neutral-sm gt-btn" data-act="verify" data-id="${esc(gt.id)}">
               ${uiIcon('check')} ${gt.accountId ? 'LIVE' : 'Sync'}
@@ -653,6 +659,7 @@
           <textarea class="growth-clip-copybox" readonly rows="3">${esc(c.postText || '')}</textarea>
           <div class="growth-clip-actions">
             ${primaryActionBtn}
+            ${isFB ? '<button type="button" class="btn btn-sm btn-neutral-sm" data-open-platform="facebook" data-open-tab="facebook-reels">Ir a Facebook Reels</button>' : ''}
             <button type="button" class="btn btn-sm btn-accent-sm gc-btn" data-act="copy" data-id="${esc(c.id)}">${uiIcon('copy')} Copiar</button>
             <a href="${esc(c.url)}" download="${esc(c.filename)}" class="btn btn-sm btn-neutral-sm">${uiIcon('download')} MP4</a>
             ${isTT && !c.posted ? `<button type="button" class="btn btn-sm btn-neutral-sm gc-btn" data-act="posted" data-id="${esc(c.id)}" title="Marcar manualmente como subido">${uiIcon('check')}</button>` : ''}
@@ -1443,7 +1450,7 @@
       if (el('growthClipHook') && pick.dataset.title) {
         el('growthClipHook').value = pick.dataset.title.split(/\s+/).slice(0, 7).join(' ').toUpperCase();
       }
-      deps.notify?.('Video cargado. Pulsa "Sugerir Gancho" o "Renderizar Clip 9:16".');
+      deps.notify?.('Video cargado. Pulsa "Sugerir Gancho" o "Exportar clip".');
     });
 
     el('growthAiSuggestBtn')?.addEventListener('click', runAiSuggest);
@@ -1467,8 +1474,8 @@
       if (maxInp) maxInp.disabled = !isEpic;
       if (btnLbl) {
         btnLbl.textContent = isEpic
-          ? 'Descargar y Extraer Momentos Épicos'
-          : 'Descargar y Cortar Novela con Suspenso';
+          ? 'Crear clips de momentos destacados'
+          : 'Crear clips de este video';
       }
     }
     el('cdramaSeriesMode')?.addEventListener('change', syncCdramaIngestModeUi);
