@@ -625,6 +625,7 @@ pub async fn render_story_video(
     ]);
 
     let mut child = Command::new("ffmpeg")
+        .kill_on_drop(true)
         .args(&ff_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -807,11 +808,17 @@ pub async fn render_story_video(
         ]
     };
 
-    let mix_status = Command::new("ffmpeg")
-        .args(&mix_args)
-        .status()
-        .await
-        .map_err(|e| P9xError::Internal(format!("ffmpeg story mix failed: {e}")))?;
+    let mix_status = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        Command::new("ffmpeg")
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .args(&mix_args)
+            .status(),
+    )
+    .await
+    .map_err(|_| P9xError::Internal("ffmpeg story mix timeout (180s)".into()))?
+    .map_err(|e| P9xError::Internal(format!("ffmpeg story mix failed: {e}")))?;
     let _ = std::fs::remove_dir_all(&tmpdir);
     if !mix_status.success() {
         return Err(P9xError::Internal(

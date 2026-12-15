@@ -15,6 +15,7 @@ import math
 import os
 import random
 import re
+import signal
 import subprocess
 import tempfile
 import time
@@ -428,7 +429,7 @@ def render_story_video(story: dict, out_mp4: Path) -> dict:
                 str(raw_video),
             ]
 
-        proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE)
+        proc = subprocess.Popen(ff_cmd, stdin=subprocess.PIPE, start_new_session=True)
         accent = palette["accent"]
         highlight = palette["highlight"]
         grid_col = palette["grid"]
@@ -563,8 +564,11 @@ def render_story_video(story: dict, out_mp4: Path) -> dict:
             try:
                 ret = proc.wait(timeout=30)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                ret = proc.wait()
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                ret = proc.wait(timeout=5)
         if ret != 0 or not raw_video.exists():
             raise RuntimeError(f"FFmpeg falló renderizando video base (rc={ret})")
 

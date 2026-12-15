@@ -819,6 +819,8 @@ impl AlertEngine {
         let output = tokio::time::timeout(
             Duration::from_secs(15),
             Command::new("ffmpeg")
+                .kill_on_drop(true)
+                .stdin(std::process::Stdio::null())
                 .args([
                     "-y",
                     "-hide_banner",
@@ -1836,6 +1838,8 @@ impl AlertEngine {
             let ff_out = tokio::time::timeout(
                 Duration::from_secs(15),
                 Command::new("ffmpeg")
+                    .kill_on_drop(true)
+                    .stdin(std::process::Stdio::null())
                     .args([
                         "-y",
                         "-hide_banner",

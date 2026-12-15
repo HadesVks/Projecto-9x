@@ -121,7 +121,7 @@ async fn shutdown_signal(state: AppState) {
         _ = ctrl_c => {},
         _ = terminate => {},
     }
-    tracing::info!("Shutdown signal received — closing SSE, stopping streams, and flushing state");
+    tracing::info!("Shutdown signal received — closing SSE, stopping streams, workers and flushing state");
     let _ = state.shutdown_tx.send(true);
     for s in state.streams.list_streams() {
         let _ = state.streams.stop_stream(&s.id).await;
@@ -129,6 +129,27 @@ async fn shutdown_signal(state: AppState) {
     state.roblox_ingest
         .stop_live(state.tiktok.clone(), state.vpn.clone(), state.use_vpn)
         .await;
+    // Cancel active Remotion & Kids Shorts workers cleanly
+    let _ = state.remotion.cancel_production("Apagado del servidor");
+    let _ = state.kids_shorts.cancel_production().await;
+    // Stop Roblox chat Node subprocess and all manual Webcast listeners
+    {
+        let mut active = state.roblox_chat.lock().await;
+        if let Some(stop) = active.take() {
+            state
+                .roblox_chat_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = stop.send(());
+        }
+    }
+    {
+        let mut chats = state.manual_chats.lock().await;
+        for (key, conn) in chats.drain() {
+            conn.disconnect();
+            state.alerts.disconnect_chat(&key);
+        }
+    }
+    state.roblox.disconnect_streamlabs();
     let _ = state.analytics.save();
 }
 

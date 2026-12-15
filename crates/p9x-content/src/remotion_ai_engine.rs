@@ -18,6 +18,7 @@ use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::LazyLock;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 
@@ -691,27 +692,33 @@ impl RemotionAiEngine {
         std::fs::write(&concat_txt, concat_body)?;
 
         let voice_wav = audio_dir.join("voice_norm.wav");
-        let status = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                &concat_txt.to_string_lossy(),
-                "-af",
-                "highpass=f=75,equalizer=f=220:width_type=o:width=1.2:g=2,equalizer=f=3200:width_type=o:width=1.5:g=2.2,acompressor=threshold=-18dB:ratio=2.4:attack=10:release=120,loudnorm=I=-15:TP=-1.2:LRA=9",
-                "-ar",
-                "44100",
-                "-ac",
-                "2",
-                "-c:a",
-                "pcm_s16le",
-                &voice_wav.to_string_lossy(),
-            ])
-            .status()
-            .await?;
+        let status = tokio::time::timeout(
+            Duration::from_secs(180),
+            Command::new("ffmpeg")
+                .kill_on_drop(true)
+                .stdin(Stdio::null())
+                .args([
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    &concat_txt.to_string_lossy(),
+                    "-af",
+                    "highpass=f=75,equalizer=f=220:width_type=o:width=1.2:g=2,equalizer=f=3200:width_type=o:width=1.5:g=2.2,acompressor=threshold=-18dB:ratio=2.4:attack=10:release=120,loudnorm=I=-15:TP=-1.2:LRA=9",
+                    "-ar",
+                    "44100",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "pcm_s16le",
+                    &voice_wav.to_string_lossy(),
+                ])
+                .status(),
+        )
+        .await
+        .map_err(|_| P9xError::Internal("Timeout en FFmpeg concat voice_norm (180s)".into()))??;
         if !status.success() {
             let _ = std::fs::remove_dir_all(&work_dir);
             return Err(P9xError::Internal("FFmpeg concat voice_norm falló".into()));
@@ -745,25 +752,31 @@ impl RemotionAiEngine {
         if let Some(p) = public_audio.parent() {
             std::fs::create_dir_all(p)?;
         }
-        let mix_ok = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-i",
-                &voice_wav.to_string_lossy(),
-                "-i",
-                &bgm_wav.to_string_lossy(),
-                "-filter_complex",
-                build_bgm_ducking_filtergraph(),
-                "-map",
-                "[aout]",
-                "-c:a",
-                "libmp3lame",
-                "-b:a",
-                "256k",
-                &public_audio.to_string_lossy(),
-            ])
-            .status()
-            .await?;
+        let mix_ok = tokio::time::timeout(
+            Duration::from_secs(180),
+            Command::new("ffmpeg")
+                .kill_on_drop(true)
+                .stdin(Stdio::null())
+                .args([
+                    "-y",
+                    "-i",
+                    &voice_wav.to_string_lossy(),
+                    "-i",
+                    &bgm_wav.to_string_lossy(),
+                    "-filter_complex",
+                    build_bgm_ducking_filtergraph(),
+                    "-map",
+                    "[aout]",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "256k",
+                    &public_audio.to_string_lossy(),
+                ])
+                .status(),
+        )
+        .await
+        .map_err(|_| P9xError::Internal("Timeout en FFmpeg BGM ducking mix (180s)".into()))??;
         if !mix_ok.success() {
             let _ = std::fs::remove_dir_all(&work_dir);
             return Err(P9xError::Internal("FFmpeg BGM ducking mix falló".into()));
@@ -886,21 +899,26 @@ impl RemotionAiEngine {
             .await?;
 
         let thumb_path = PathBuf::from(format!("{}.thumb.jpg", out_mp4.to_string_lossy()));
-        let _ = Command::new("ffmpeg")
-            .args([
-                "-y",
-                "-ss",
-                "2.0",
-                "-i",
-                &out_mp4.to_string_lossy(),
-                "-frames:v",
-                "1",
-                "-q:v",
-                "3",
-                &thumb_path.to_string_lossy(),
-            ])
-            .status()
-            .await;
+        let _ = tokio::time::timeout(
+            Duration::from_secs(30),
+            Command::new("ffmpeg")
+                .kill_on_drop(true)
+                .stdin(Stdio::null())
+                .args([
+                    "-y",
+                    "-ss",
+                    "2.0",
+                    "-i",
+                    &out_mp4.to_string_lossy(),
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "3",
+                    &thumb_path.to_string_lossy(),
+                ])
+                .status(),
+        )
+        .await;
 
         let mut yt_title = sanitize_spanish(
             sb.get("youtube_title")
@@ -975,7 +993,10 @@ impl RemotionAiEngine {
         for (i, fr) in frames.iter().enumerate() {
             let fname = format!("qa_frame_{}.png", i + 1);
             let out_png = qa_dir.join(&fname);
-            let status = Command::new(&remotion_bin)
+            let mut still_cmd = Command::new(&remotion_bin);
+            still_cmd
+                .kill_on_drop(true)
+                .stdin(Stdio::null())
                 .current_dir(&self.paths.remotion_studio_dir)
                 .args([
                     "still",
@@ -986,9 +1007,27 @@ impl RemotionAiEngine {
                     &format!("--browser-executable={}", self.chrome_bin.to_string_lossy()),
                 ])
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await;
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            still_cmd.process_group(0);
+            let status = match still_cmd.spawn() {
+                Ok(mut child) => {
+                    let _pg_guard = ProcessGroupGuard::new(child.id());
+                    match tokio::time::timeout(Duration::from_secs(120), child.wait()).await {
+                        Ok(Ok(s)) => Ok(s),
+                        Ok(Err(e)) => Err(e),
+                        Err(_) => {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "remotion still timeout",
+                            ))
+                        }
+                    }
+                }
+                Err(e) => Err(e),
+            };
             if status.is_ok_and(|s| s.success()) && out_png.exists() {
                 let (ok, info) = check_still_visual_health(&out_png).await;
                 if !ok {
@@ -1038,7 +1077,10 @@ impl RemotionAiEngine {
             .join(".bin")
             .join("remotion");
 
-        let mut child = Command::new(&remotion_bin)
+        let mut render_cmd = Command::new(&remotion_bin);
+        render_cmd
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
             .current_dir(&self.paths.remotion_studio_dir)
             .args([
                 "render",
@@ -1053,54 +1095,131 @@ impl RemotionAiEngine {
                 "--log=info",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        render_cmd.process_group(0);
+
+        let mut child = render_cmd
             .spawn()
             .map_err(|e| P9xError::Internal(format!("remotion render spawn failed: {e}")))?;
+        let _pg_guard = ProcessGroupGuard::new(child.id());
+
+        // Drain stderr concurrently to prevent >64KB pipe deadlock.
+        let stderr_drain = child.stderr.take().map(|stderr| {
+            tokio::spawn(async move {
+                let mut err_lines = BufReader::new(stderr).lines();
+                let mut tail = String::new();
+                while let Ok(Some(line)) = err_lines.next_line().await {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        tail = trimmed.chars().take(240).collect();
+                    }
+                }
+                tail
+            })
+        });
 
         let mut last_pct = 70_u32;
-        if let Some(stdout) = child.stdout.take() {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if let Some(cap) = RE_RENDER_FRAMES.captures(&line) {
-                    let cur: u32 = cap
-                        .get(1)
-                        .or_else(|| cap.get(3))
-                        .or_else(|| cap.get(5))
-                        .and_then(|m| m.as_str().parse().ok())
-                        .unwrap_or(0);
-                    let tot: u32 = cap
-                        .get(2)
-                        .or_else(|| cap.get(4))
-                        .or_else(|| cap.get(6))
-                        .and_then(|m| m.as_str().parse().ok())
-                        .unwrap_or(total_frames)
-                        .max(1);
-                    let pct = 70 + (((cur as f64 / tot as f64).min(1.0)) * 26.0) as u32;
-                    if pct >= last_pct + 2 {
-                        last_pct = pct;
-                        on_progress(RemotionProgress {
-                            pct,
-                            stage: "render".into(),
-                            message: format!("Renderizando Remotion ({cur}/{tot} frames)..."),
-                            qa: None,
-                            result: None,
-                        });
+        let render_res = tokio::time::timeout(Duration::from_secs(900), async {
+            if let Some(stdout) = child.stdout.take() {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(cap) = RE_RENDER_FRAMES.captures(&line) {
+                        let cur: u32 = cap
+                            .get(1)
+                            .or_else(|| cap.get(3))
+                            .or_else(|| cap.get(5))
+                            .and_then(|m| m.as_str().parse().ok())
+                            .unwrap_or(0);
+                        let tot: u32 = cap
+                            .get(2)
+                            .or_else(|| cap.get(4))
+                            .or_else(|| cap.get(6))
+                            .and_then(|m| m.as_str().parse().ok())
+                            .unwrap_or(total_frames)
+                            .max(1);
+                        let pct = 70 + (((cur as f64 / tot as f64).min(1.0)) * 26.0) as u32;
+                        if pct >= last_pct + 2 {
+                            last_pct = pct;
+                            on_progress(RemotionProgress {
+                                pct,
+                                stage: "render".into(),
+                                message: format!("Renderizando Remotion ({cur}/{tot} frames)..."),
+                                qa: None,
+                                result: None,
+                            });
+                        }
                     }
                 }
             }
-        }
+            child
+                .wait()
+                .await
+                .map_err(|e| P9xError::Internal(format!("remotion render wait failed: {e}")))
+        })
+        .await;
 
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| P9xError::Internal(format!("remotion render wait failed: {e}")))?;
+        let status = match render_res {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                return Err(P9xError::Internal(
+                    "remotion render excedió el timeout de 900s".into(),
+                ));
+            }
+        };
+        let err_tail = if let Some(h) = stderr_drain {
+            tokio::time::timeout(Duration::from_secs(2), h)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         if !status.success() {
             return Err(P9xError::Internal(format!(
-                "remotion render falló (exit {:?})",
-                status.code()
+                "remotion render falló (exit {:?}{})",
+                status.code(),
+                if err_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {err_tail}")
+                }
             )));
         }
         Ok(())
+    }
+}
+
+struct ProcessGroupGuard {
+    pgid: Option<u32>,
+}
+
+impl ProcessGroupGuard {
+    fn new(pgid: Option<u32>) -> Self {
+        Self { pgid }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        if let Some(pid) = self.pgid {
+            let target = format!("-{pid}");
+            let _ = std::process::Command::new("kill")
+                .args(["-TERM", &target])
+                .status();
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &target])
+                .status();
+        }
     }
 }
 
@@ -1109,20 +1228,25 @@ pub async fn check_still_visual_health(png_path: &Path) -> (bool, String) {
     if sz < 25_000 {
         return (false, format!("archivo muy pequeño ({sz} B)"));
     }
-    let Ok(out) = Command::new("ffmpeg")
-        .args([
-            "-v",
-            "info",
-            "-i",
-            &png_path.to_string_lossy(),
-            "-vf",
-            "signalstats,metadata=mode=print:file=-",
-            "-f",
-            "null",
-            "-",
-        ])
-        .output()
-        .await
+    let Ok(Ok(out)) = tokio::time::timeout(
+        Duration::from_secs(30),
+        Command::new("ffmpeg")
+            .kill_on_drop(true)
+            .stdin(Stdio::null())
+            .args([
+                "-v",
+                "info",
+                "-i",
+                &png_path.to_string_lossy(),
+                "-vf",
+                "signalstats,metadata=mode=print:file=-",
+                "-f",
+                "null",
+                "-",
+            ])
+            .output(),
+    )
+    .await
     else {
         return (true, format!("ok ({}KB)", sz / 1024));
     };
@@ -1152,7 +1276,10 @@ pub async fn render_suspense_pack_overlays(
     let spec_path = out_dir.join("suspense_spec.json");
     atomic_write_json(&spec_path, spec, None)?;
 
-    let out = Command::new("node")
+    let mut pack_cmd = Command::new("node");
+    pack_cmd
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
         .current_dir(remotion_studio_dir)
         .args([
             &script.to_string_lossy(),
@@ -1161,8 +1288,17 @@ pub async fn render_suspense_pack_overlays(
             "--out-dir",
             &out_dir.to_string_lossy(),
         ])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    pack_cmd.process_group(0);
+    let child = pack_cmd
+        .spawn()
+        .map_err(|e| P9xError::Internal(format!("render_suspense_pack.mjs spawn failed: {e}")))?;
+    let _pg_guard = ProcessGroupGuard::new(child.id());
+    let out = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
         .await
+        .map_err(|_| P9xError::Internal("render_suspense_pack.mjs timeout (180s)".into()))?
         .map_err(|e| P9xError::Internal(format!("render_suspense_pack.mjs failed: {e}")))?;
 
     if !out.status.success() {

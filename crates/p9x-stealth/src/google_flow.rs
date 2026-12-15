@@ -249,27 +249,33 @@ pub async fn normalize_clip(input_path: &Path, output_path: &Path) -> P9xResult<
     if let Some(parent) = output_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let out = Command::new("ffmpeg")
-        .args([
-            "-y",
-            "-i",
-            &input_path.display().to_string(),
-            "-vf",
-            "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=24,format=yuv420p",
-            "-an",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-movflags",
-            "+faststart",
-            &output_path.display().to_string(),
-        ])
-        .output()
-        .await
-        .map_err(|e| P9xError::Internal(format!("Failed spawning ffmpeg: {e}")))?;
+    let out = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        Command::new("ffmpeg")
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .args([
+                "-y",
+                "-i",
+                &input_path.display().to_string(),
+                "-vf",
+                "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=24,format=yuv420p",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "20",
+                "-movflags",
+                "+faststart",
+                &output_path.display().to_string(),
+            ])
+            .output(),
+    )
+    .await
+    .map_err(|_| P9xError::Internal("ffmpeg normalize_clip timeout (180s)".into()))?
+    .map_err(|e| P9xError::Internal(format!("Failed spawning ffmpeg: {e}")))?;
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);

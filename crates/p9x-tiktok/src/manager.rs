@@ -394,8 +394,13 @@ fn kill_pid_graceful(pid: u32) {
     if !is_pid_alive(pid) {
         return;
     }
+    let pgid = format!("-{pid}");
+    let pid_s = pid.to_string();
     let _ = std::process::Command::new("kill")
-        .args(["-TERM", &pid.to_string()])
+        .args(["-TERM", &pgid])
+        .status();
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid_s])
         .status();
     for _ in 0..10 {
         if !is_pid_alive(pid) {
@@ -404,7 +409,10 @@ fn kill_pid_graceful(pid: u32) {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let _ = std::process::Command::new("kill")
-        .args(["-KILL", &pid.to_string()])
+        .args(["-KILL", &pgid])
+        .status();
+    let _ = std::process::Command::new("kill")
+        .args(["-KILL", &pid_s])
         .status();
 }
 

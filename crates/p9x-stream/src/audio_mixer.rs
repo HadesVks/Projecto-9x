@@ -278,6 +278,8 @@ impl LiveAudioMixer {
     /// Starts decoding a looping BGM track via FFmpeg into `bgm_queue`.
     pub fn start_bgm_track(&self, track_path: &Path) -> P9xResult<()> {
         let mut child = Command::new("ffmpeg")
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
             .args([
                 "-hide_banner",
                 "-loglevel",
@@ -332,7 +334,14 @@ impl LiveAudioMixer {
         }
         if let Ok(mut g) = self.decoder_child.lock() {
             if let Some(mut prev) = g.take() {
-                let _ = prev.start_kill();
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    handle.spawn(async move {
+                        let _ = prev.kill().await;
+                        let _ = prev.wait().await;
+                    });
+                } else {
+                    let _ = prev.start_kill();
+                }
             }
             *g = Some(child);
         }
@@ -367,7 +376,14 @@ impl LiveAudioMixer {
         if let Ok(mut g) = self.decoder_child.lock()
             && let Some(mut c) = g.take()
         {
-            let _ = c.start_kill();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = c.kill().await;
+                    let _ = c.wait().await;
+                });
+            } else {
+                let _ = c.start_kill();
+            }
         }
     }
 }

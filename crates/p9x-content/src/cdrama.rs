@@ -797,11 +797,17 @@ impl CdramaEngine {
             out_mp4.to_string_lossy().to_string(),
         ]);
 
-        let status = Command::new("ffmpeg")
-            .args(&args)
-            .status()
-            .await
-            .map_err(|e| P9xError::Internal(format!("ffmpeg cdrama render failed: {e}")))?;
+        let status = tokio::time::timeout(
+            std::time::Duration::from_secs(300),
+            Command::new("ffmpeg")
+                .kill_on_drop(true)
+                .stdin(std::process::Stdio::null())
+                .args(&args)
+                .status(),
+        )
+        .await
+        .map_err(|_| P9xError::Internal("ffmpeg cdrama render timeout (300s)".into()))?
+        .map_err(|e| P9xError::Internal(format!("ffmpeg cdrama render failed: {e}")))?;
         let _ = std::fs::remove_dir_all(&tmpdir);
         if !status.success() {
             return Err(P9xError::Internal(

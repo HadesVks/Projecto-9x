@@ -433,18 +433,23 @@ pub fn build_final_audio_mix_filtergraph(
 }
 
 pub async fn ffprobe_duration(path: &Path) -> f64 {
-    let Ok(out) = Command::new("ffprobe")
-        .args([
-            "-v",
-            "error",
-            "-show_entries",
-            "format=duration",
-            "-of",
-            "default=noprint_wrappers=1:nokey=1",
-            &path.to_string_lossy(),
-        ])
-        .output()
-        .await
+    let Ok(Ok(out)) = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        Command::new("ffprobe")
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=noprint_wrappers=1:nokey=1",
+                &path.to_string_lossy(),
+            ])
+            .output(),
+    )
+    .await
     else {
         return 0.0;
     };
@@ -589,24 +594,31 @@ pub async fn build_dubbed_voice_track(
         if tts_dur > slot && slot > 0.4 {
             let tempo = (tts_dur / slot).clamp(1.02, 1.38);
             let fit_wav = tmpdir.join(format!("tts_fit_{idx:03}.wav"));
-            let status = Command::new("ffmpeg")
-                .args([
-                    "-y",
-                    "-v",
-                    "error",
-                    "-i",
-                    &raw_wav.to_string_lossy(),
-                    "-af",
-                    &format!("atempo={tempo:.4},aresample=48000"),
-                    "-ar",
-                    "48000",
-                    "-ac",
-                    "2",
-                    &fit_wav.to_string_lossy(),
-                ])
-                .status()
-                .await;
-            if let Ok(s) = status
+            let status = tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                Command::new("ffmpeg")
+                    .kill_on_drop(true)
+                    .stdin(std::process::Stdio::null())
+                    .args([
+                        "-y",
+                        "-v",
+                        "error",
+                        "-i",
+                        &raw_wav.to_string_lossy(),
+                        "-af",
+                        &format!("atempo={tempo:.4},aresample=48000"),
+                        "-ar",
+                        "48000",
+                        "-ac",
+                        "2",
+                        &fit_wav.to_string_lossy(),
+                    ])
+                    .status(),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok());
+            if let Some(s) = status
                 && s.success()
                 && fit_wav.exists()
             {
@@ -670,11 +682,17 @@ pub async fn build_dubbed_voice_track(
         out_dub_wav.to_string_lossy().to_string(),
     ]);
 
-    let status = Command::new("ffmpeg")
-        .args(&args)
-        .status()
-        .await
-        .map_err(|e| P9xError::Internal(format!("ffmpeg dub mix failed: {e}")))?;
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        Command::new("ffmpeg")
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .args(&args)
+            .status(),
+    )
+    .await
+    .map_err(|_| P9xError::Internal("ffmpeg dub mix timeout (180s)".into()))?
+    .map_err(|e| P9xError::Internal(format!("ffmpeg dub mix failed: {e}")))?;
     if !status.success() {
         return Err(P9xError::Internal("ffmpeg dub mix exited non-zero".into()));
     }
@@ -813,11 +831,17 @@ pub async fn process_clip(
         out_audio_wav.to_string_lossy().to_string(),
     ]);
 
-    let status = Command::new("ffmpeg")
-        .args(&args)
-        .status()
-        .await
-        .map_err(|e| P9xError::Internal(format!("ffmpeg final audio mix failed: {e}")))?;
+    let status = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        Command::new("ffmpeg")
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .args(&args)
+            .status(),
+    )
+    .await
+    .map_err(|_| P9xError::Internal("ffmpeg final audio mix timeout (180s)".into()))?
+    .map_err(|e| P9xError::Internal(format!("ffmpeg final audio mix failed: {e}")))?;
     let _ = std::fs::remove_dir_all(&tmpdir);
     if !status.success() {
         return Err(P9xError::Internal(

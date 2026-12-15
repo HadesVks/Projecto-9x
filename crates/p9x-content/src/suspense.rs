@@ -432,25 +432,31 @@ pub async fn analyze_audio_drama_curve(
     if !video_path.is_file() {
         return Ok(Vec::new());
     }
-    let output = Command::new("ffmpeg")
-        .args([
-            "-hide_banner",
-            "-v",
-            "error",
-            "-vn",
-            "-i",
-            &video_path.to_string_lossy(),
-            "-ac",
-            "1",
-            "-ar",
-            "8000",
-            "-f",
-            "s16le",
-            "-",
-        ])
-        .output()
-        .await
-        .map_err(|e| P9xError::Internal(format!("ffmpeg audio drama scan failed: {e}")))?;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(180),
+        Command::new("ffmpeg")
+            .kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
+            .args([
+                "-hide_banner",
+                "-v",
+                "error",
+                "-vn",
+                "-i",
+                &video_path.to_string_lossy(),
+                "-ac",
+                "1",
+                "-ar",
+                "8000",
+                "-f",
+                "s16le",
+                "-",
+            ])
+            .output(),
+    )
+    .await
+    .map_err(|_| P9xError::Internal("ffmpeg audio drama scan timeout (180s)".into()))?
+    .map_err(|e| P9xError::Internal(format!("ffmpeg audio drama scan failed: {e}")))?;
 
     if !output.status.success() || output.stdout.len() < 3200 {
         return Ok(Vec::new());

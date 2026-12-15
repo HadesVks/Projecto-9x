@@ -974,6 +974,8 @@ impl WarmupEngine {
         let out = tokio::time::timeout(
             Duration::from_secs(timeout_sec.max(60)),
             Command::new("python3")
+                .kill_on_drop(true)
+                .stdin(std::process::Stdio::null())
                 .arg(&script_path)
                 .args(&cli_args)
                 .output(),
