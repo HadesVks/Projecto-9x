@@ -563,6 +563,7 @@ pub async fn build_dubbed_voice_track(
             speed: Some(1.10),
             instruct: None,
             lang: Some("es".to_string()),
+            ..Default::default()
         };
         let Ok(audio_bytes) = tts.synthesize(&req).await else {
             continue;

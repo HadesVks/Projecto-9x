@@ -111,17 +111,221 @@ async fn serve_vendor_asset(
 
 // ── Safety ───────────────────────────────────────────────────────────────────
 
-async fn get_safety(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({ "ok": true, "safety": state.safety.snapshot() }))
+fn parse_safety_entry(
+    raw: &serde_json::Value,
+    prev: Option<&p9x_core::AccountSafetyEntry>,
+) -> p9x_core::AccountSafetyEntry {
+    let now = chrono::Utc::now().to_rfc3339();
+    let ok = raw
+        .get("ok")
+        .and_then(|v| v.as_bool())
+        .or_else(|| raw.get("success").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    let active_violations = raw
+        .get("active_violations")
+        .or_else(|| raw.get("activeViolations"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let history_violations = raw
+        .get("history_violations")
+        .or_else(|| raw.get("historyViolations"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let revoked_permissions = raw
+        .get("revoked_permissions")
+        .or_else(|| raw.get("revokedPermissions"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let score_transactions = raw
+        .get("score_transactions")
+        .or_else(|| raw.get("scoreTransactions"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let score = raw
+        .get("score")
+        .and_then(|v| v.as_f64())
+        .or_else(|| raw.pointer("/standing/score").and_then(|v| v.as_f64()))
+        .or_else(|| prev.and_then(|p| p.score));
+    let score_max = raw
+        .get("score_max")
+        .or_else(|| raw.get("scoreMax"))
+        .and_then(|v| v.as_f64())
+        .or_else(|| prev.and_then(|p| p.score_max))
+        .or(Some(100.0));
+    let score_available = raw
+        .get("score_available")
+        .or_else(|| raw.get("scoreAvailable"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(score.is_some());
+    let score_tier = raw
+        .get("score_tier")
+        .or_else(|| raw.get("scoreTier"))
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| {
+            match score {
+                Some(s) if s >= 90.0 => "Excelente".into(),
+                Some(s) if s >= 75.0 => "Precaución".into(),
+                Some(_) => "Riesgo".into(),
+                None => "Sin revisar".into(),
+            }
+        });
+    let active_count = raw
+        .get("active_count")
+        .or_else(|| raw.get("activeCount"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(active_violations.len());
+    let history_count = raw
+        .get("history_count")
+        .or_else(|| raw.get("historyCount"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(history_violations.len());
+    let transactions_total = raw
+        .get("transactions_total")
+        .or_else(|| raw.get("transactionsTotal"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(score_transactions.len());
+    let err_msg = raw
+        .get("error")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let status = if !ok {
+        "error".to_string()
+    } else if active_count > 0 || !revoked_permissions.is_empty() {
+        "active_violation".to_string()
+    } else {
+        "clean".to_string()
+    };
+
+    p9x_core::AccountSafetyEntry {
+        ok,
+        checked_at: now.clone(),
+        status,
+        score,
+        score_max,
+        score_available,
+        score_tier,
+        alarm_type: raw
+            .get("alarm_type")
+            .or_else(|| raw.get("alarmType"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        alarm_end_time: raw
+            .get("alarm_end_time")
+            .or_else(|| raw.get("alarmEndTime"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        latest_updated_time: raw
+            .get("latest_updated_time")
+            .or_else(|| raw.get("latestUpdatedTime"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0),
+        revoked_permissions,
+        active_count,
+        history_count,
+        active_violations,
+        history_violations,
+        transactions_total,
+        score_transactions,
+        room_flags: raw
+            .get("room_flags")
+            .or_else(|| raw.get("roomFlags"))
+            .and_then(|v| v.as_object())
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default(),
+        errors: err_msg.clone().into_iter().collect(),
+        error: err_msg.clone(),
+        last_error_at: if err_msg.is_some() { Some(now) } else { None },
+        extra: Default::default(),
+    }
 }
 
-async fn check_safety_all(State(state): State<AppState>) -> Json<serde_json::Value> {
+fn record_safety_result_and_alert(
+    state: &AppState,
+    acc: &p9x_core::Account,
+    raw: &serde_json::Value,
+) -> p9x_core::P9xResult<p9x_core::AccountSafetyEntry> {
+    let prev = state.safety.snapshot().by_account.get(&acc.id).cloned();
+    let entry = parse_safety_entry(raw, prev.as_ref());
+    state.safety.record_account_result(&acc.id, entry.clone())?;
+
+    let account_label = if !acc.username.trim().is_empty() {
+        format!("@{}", acc.username.trim().trim_start_matches('@'))
+    } else if !acc.name.trim().is_empty() {
+        acc.name.clone()
+    } else {
+        acc.id.clone()
+    };
+
+    let prev_active = prev.as_ref().map(|p| p.active_count).unwrap_or(0);
+    let prev_score = prev.as_ref().and_then(|p| p.score);
+    if entry.ok && entry.active_count > 0 && (entry.active_count > prev_active || prev.is_none()) {
+        let first = entry.active_violations.first();
+        let title = first
+            .and_then(|v| v.get("title").and_then(|s| s.as_str()))
+            .unwrap_or("Restricción LIVE detectada");
+        let reason = first
+            .and_then(|v| v.get("reason").and_then(|s| s.as_str()))
+            .unwrap_or("Revisa el panel de infracciones");
+        let alert = serde_json::json!({
+            "type": "active_violation",
+            "accountId": acc.id,
+            "accountLabel": account_label,
+            "title": title,
+            "reason": reason,
+            "activeCount": entry.active_count,
+            "score": entry.score,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        });
+        let _ = state.safety.push_alert(alert.clone());
+        state.bus.emit("safety_alert", alert);
+    } else if entry.ok
+        && let (Some(old_s), Some(new_s)) = (prev_score, entry.score)
+        && (new_s - old_s).abs() >= 0.5
+    {
+        let alert = serde_json::json!({
+            "type": "score_change",
+            "accountId": acc.id,
+            "accountLabel": account_label,
+            "previousScore": old_s,
+            "score": new_s,
+            "timestamp": chrono::Utc::now().to_rfc3339(),
+        });
+        let _ = state.safety.push_alert(alert.clone());
+        state.bus.emit("safety_alert", alert);
+    }
+
+    Ok(entry)
+}
+
+async fn get_safety(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "safety": state.build_safety_snapshot_json(),
+    }))
+}
+
+async fn check_safety_all(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
     let all = state.store.list_accounts_safe();
+    let mut checked = 0usize;
+    let mut failed = 0usize;
+    let mut errors: Vec<serde_json::Value> = Vec::new();
     for acc in &all {
         if acc.platform == "tiktok"
             && acc.auth_type == "cookies"
             && let Some(raw) = state.store.get_account_raw(&acc.id)
         {
+            checked += 1;
             let cookies = state.store.account_cookies_abs_path(&raw);
             let args = vec![
                 "--check-violations".into(),
@@ -130,12 +334,37 @@ async fn check_safety_all(State(state): State<AppState>) -> Json<serde_json::Val
                 "--light-mode".into(),
                 "1".into(),
             ];
-            let _ = run_tiktok_command(&state.tiktok, &state.vpn, state.use_vpn, args, 25).await;
+            let res_val = match run_tiktok_command(&state.tiktok, &state.vpn, state.use_vpn, args, 25).await {
+                Ok(v) => v,
+                Err(err) => serde_json::json!({ "ok": false, "error": err.to_string() }),
+            };
+            let entry = record_safety_result_and_alert(&state, &raw, &res_val)?;
+            if !entry.ok {
+                failed += 1;
+                errors.push(serde_json::json!({
+                    "accountId": raw.id,
+                    "error": entry.error.unwrap_or_else(|| "Error consultando infracciones.".into()),
+                }));
+            }
         }
     }
-    let snap = state.safety.snapshot();
-    state.bus.emit("safety_updated", serde_json::to_value(&snap).unwrap_or_default());
-    Json(serde_json::json!({ "ok": true, "success": true, "safety": snap }))
+    let snap = state.build_safety_snapshot_json();
+    state.bus.emit("safety_updated", snap.clone());
+    if checked > 0 && failed == checked {
+        let detail = errors
+            .first()
+            .and_then(|e| e.get("error").and_then(|v| v.as_str()))
+            .unwrap_or("Error consultando infracciones de TikTok.");
+        return Err(ApiError(P9xError::BadGateway(detail.to_string())));
+    }
+    Ok(Json(serde_json::json!({
+        "ok": failed == 0,
+        "success": failed == 0,
+        "checked": checked,
+        "failed": failed,
+        "errors": errors,
+        "safety": snap,
+    })))
 }
 
 async fn check_safety_one(
@@ -152,11 +381,27 @@ async fn check_safety_one(
         "--cookies".into(),
         cookies.to_string_lossy().into(),
     ];
-    let res = run_tiktok_command(&state.tiktok, &state.vpn, state.use_vpn, args, 35)
-        .await
-        .unwrap_or_else(|e| serde_json::json!({ "ok": false, "error": e.to_string() }));
-    state.bus.emit("safety_updated", serde_json::to_value(state.safety.snapshot()).unwrap_or_default());
-    Ok(Json(serde_json::json!({ "ok": true, "success": true, "accountId": account_id, "result": res })))
+    let res_val = match run_tiktok_command(&state.tiktok, &state.vpn, state.use_vpn, args, 35).await {
+        Ok(v) => v,
+        Err(err) => serde_json::json!({ "ok": false, "error": err.to_string() }),
+    };
+    let entry = record_safety_result_and_alert(&state, &acc, &res_val)?;
+    let snap = state.build_safety_snapshot_json();
+    state.bus.emit("safety_updated", snap.clone());
+    if !entry.ok {
+        return Err(ApiError(P9xError::BadGateway(
+            entry
+                .error
+                .unwrap_or_else(|| "Error consultando infracciones del canal.".into()),
+        )));
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "accountId": account_id,
+        "result": res_val,
+        "safety": snap,
+    })))
 }
 
 // ── Accounts ─────────────────────────────────────────────────────────────────
@@ -189,16 +434,82 @@ async fn streamlabs_auth_start(State(state): State<AppState>) -> ApiResult<Json<
     Ok(Json(res))
 }
 
+fn percent_decode_query_val(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            )
+        {
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub(crate) fn extract_streamlabs_code(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let query_part = trimmed
+        .split_once('?')
+        .map(|(_, q)| q)
+        .or_else(|| trimmed.contains("code=").then_some(trimmed));
+    if let Some(q) = query_part {
+        let q = q.split('#').next().unwrap_or(q);
+        for pair in q.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k.trim() == "code"
+            {
+                let decoded = percent_decode_query_val(v.trim());
+                if !decoded.trim().is_empty() {
+                    return decoded.trim().to_string();
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 async fn streamlabs_auth_exchange(
     State(state): State<AppState>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let code = body.get("code").and_then(|v| v.as_str()).unwrap_or("");
+    let raw_code = body
+        .get("codeOrUrl")
+        .or_else(|| body.get("code"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let code = extract_streamlabs_code(raw_code);
+    if code.is_empty() {
+        return Err(ApiError(P9xError::BadRequest(
+            "Falta 'codeOrUrl' o 'code' de autorización Streamlabs.".into(),
+        )));
+    }
     let verifier = body
         .get("codeVerifier")
         .or_else(|| body.get("verifier"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
         .unwrap_or("");
+    if verifier.is_empty() {
+        return Err(ApiError(P9xError::BadRequest(
+            "Falta 'codeVerifier' de Streamlabs.".into(),
+        )));
+    }
     let res = run_tiktok_command(
         &state.tiktok,
         &state.vpn,
@@ -206,7 +517,7 @@ async fn streamlabs_auth_exchange(
         vec![
             "--streamlabs-auth-exchange".into(),
             "--code".into(),
-            code.into(),
+            code,
             "--verifier".into(),
             verifier.into(),
         ],
@@ -1231,8 +1542,13 @@ async fn analytics_csv(State(state): State<AppState>) -> Response {
 
 async fn analytics_clear(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
     state.analytics.clear()?;
-    state.bus.emit("analytics_updated", state.analytics.summary_json());
-    Ok(Json(serde_json::json!({ "ok": true })))
+    let summary = state.analytics.summary_json();
+    state.bus.emit("analytics_updated", summary.clone());
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "analytics": summary,
+    })))
 }
 
 async fn list_schedules(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -1449,5 +1765,48 @@ mod tests {
         assert_eq!(acc.stream_key, "secret-key");
         assert!(acc.verified);
         assert!(!acc.extra.contains_key("cookiesJson"));
+    }
+
+    #[tokio::test]
+    async fn safety_record_persists_entry_and_emits_safety_alert_event() {
+        let root = std::env::temp_dir().join(p9x_core::short_id("p9x-safety-persist"));
+        let mut paths = p9x_core::AppPaths::new(&root);
+        paths.kids_shorts_base_dir = root.join("kids");
+        let state = AppState::bootstrap(paths.clone()).unwrap();
+        let acc = Account {
+            id: "acc-safety-1".into(),
+            name: "Canal Safety".into(),
+            platform: "tiktok".into(),
+            auth_type: "cookies".into(),
+            username: "canalsafety".into(),
+            ..Default::default()
+        };
+        state.store.upsert_account(acc.clone(), None).unwrap();
+
+        let mut rx = state.bus.subscribe_main();
+        let raw = serde_json::json!({
+            "ok": true,
+            "score": 82.0,
+            "score_max": 100.0,
+            "score_available": true,
+            "active_violations": [{ "title": "Alerta Test", "reason": "Motivo prueba" }]
+        });
+        let entry = record_safety_result_and_alert(&state, &acc, &raw).unwrap();
+        assert!(entry.ok);
+        assert_eq!(entry.active_count, 1);
+        assert_eq!(entry.status, "active_violation");
+
+        let ev = rx.try_recv().expect("safety_alert SSE event expected");
+        assert_eq!(ev.event, "safety_alert");
+        assert_eq!(ev.data["type"], "active_violation");
+        assert_eq!(ev.data["accountId"], "acc-safety-1");
+
+        // Reload from disk to verify persistence
+        let reloaded = p9x_core::SafetyMonitor::load(paths.safety_state_json).unwrap();
+        let persisted = reloaded.snapshot();
+        assert_eq!(persisted.by_account["acc-safety-1"].active_count, 1);
+        assert_eq!(persisted.alerts_log.len(), 1);
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

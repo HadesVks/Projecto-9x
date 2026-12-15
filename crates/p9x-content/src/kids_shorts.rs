@@ -883,8 +883,10 @@ impl KidsShortsBridge {
     pub fn delete_zendriver_cookies(&self, channel_id: &str) -> P9xResult<serde_json::Value> {
         let cid = channel_id.trim().to_lowercase();
         let path = self.zendriver_cookies_path(&cid)?;
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            let verified =
+                p9x_core::util::ensure_existing_path_within(&self.zendriver_data_dir, &path)?;
+            let _ = std::fs::remove_file(verified);
             self.push_log("info", &format!("Cookies Zendriver eliminadas para '{cid}'."));
         }
         self.emit_state();
@@ -1645,18 +1647,31 @@ impl KidsShortsBridge {
     }
 
     pub fn delete_video(&self, filename: &str) -> P9xResult<serde_json::Value> {
-        let safe = Path::new(filename)
+        let raw = filename.trim();
+        if raw.contains('/') || raw.contains('\\') || raw.contains("..") {
+            return Err(P9xError::BadRequest("Nombre de video inválido.".into()));
+        }
+        let safe = Path::new(raw)
             .file_name()
             .and_then(|s| s.to_str())
-            .filter(|s| s.ends_with(".mp4"))
+            .filter(|s| *s == raw && s.ends_with(".mp4"))
             .ok_or_else(|| P9xError::BadRequest("Nombre de video inválido.".into()))?;
         let mp4 = self.output_dir.join(safe);
-        if !mp4.exists() {
+        if std::fs::symlink_metadata(&mp4).is_err() {
             return Err(P9xError::NotFound("Video no encontrado.".into()));
         }
-        let _ = std::fs::remove_file(&mp4);
-        let _ = std::fs::remove_file(format!("{}.meta.json", mp4.to_string_lossy()));
-        let _ = std::fs::remove_file(format!("{}.thumb.jpg", mp4.to_string_lossy()));
+        let verified_mp4 =
+            p9x_core::util::ensure_existing_path_within(&self.output_dir, &mp4)?;
+        std::fs::remove_file(&verified_mp4)?;
+        for suffix in [".meta.json", ".thumb.jpg"] {
+            let sidecar = self.output_dir.join(format!("{safe}{suffix}"));
+            if std::fs::symlink_metadata(&sidecar).is_ok()
+                && let Ok(verified_sidecar) =
+                    p9x_core::util::ensure_existing_path_within(&self.output_dir, &sidecar)
+            {
+                let _ = std::fs::remove_file(verified_sidecar);
+            }
+        }
         self.push_log("info", &format!("Video eliminado: {safe}"));
         self.emit_state();
         Ok(serde_json::json!({ "deleted": true, "filename": safe }))
@@ -2884,6 +2899,18 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(!kids_base.join("output/orphaned.mp4.part").exists());
         assert!(kids_base.join("output/short_shadow_guess_hades_1.mp4").exists());
+
+        // 6. delete_video blocks traversal and symlinks escaping output_dir
+        assert!(bridge.delete_video("../escape.mp4").is_err());
+        assert!(bridge.delete_video("sub/escape.mp4").is_err());
+        let outside = tmp.join("outside_secret.mp4");
+        std::fs::write(&outside, b"keep").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, kids_base.join("output/link.mp4")).unwrap();
+            assert!(bridge.delete_video("link.mp4").is_err());
+            assert!(outside.exists());
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

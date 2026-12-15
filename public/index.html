@@ -3180,7 +3180,7 @@
                   <span id="rbxLiveStreamBadge" class="tag">Directo: apagado</span>
                 </div>
                 <p class="hint" style="margin-bottom:10px;">
-                  Abre Roblox y ejecuta <strong>Iniciar_Roblox_Live.bat</strong> (solo captura Roblox; si sales a Chrome/otra ventana no la muestra). Pulsa <strong>Poner Roblox en Vivo</strong> manualmente; al cerrar Roblox la captura y el directo terminan solos.
+                  Elige la calidad y descarga <strong>Iniciar_Roblox_Live.bat</strong>. Ejecútalo con Roblox Player abierto. Cuando el panel detecte la captura, elige el formato y pulsa <strong>Poner Roblox en Vivo</strong>.
                 </p>
 
                 <div class="form-row">
@@ -3338,6 +3338,39 @@
                     <input type="range" id="rbxWebVolRange" aria-label="Volumen de música en vivo y panel" min="0" max="100" value="65" style="flex:1;" />
                   </div>
                   <audio id="rbxWebAudioPlayer" controls preload="metadata" style="width:100%;height:34px;"></audio>
+                </div>
+
+                <div class="p9x-surface-box" style="padding:10px;margin-top:8px;">
+                  <div class="form-group" style="margin-bottom:8px;">
+                    <label for="rbxMusicStyleSelect">Estilo de coreografía R15</label>
+                    <div class="inline-actions-row" style="gap:6px;flex-wrap:wrap;">
+                      <select id="rbxMusicStyleSelect" style="flex:1;min-width:140px;">
+                        <option value="edm">EDM / Electrónica</option>
+                        <option value="dembow">Dembow / Reggaetón</option>
+                        <option value="hiphop">Hip-Hop / Trap</option>
+                        <option value="latin">Latino / Salsa</option>
+                        <option value="pop">Pop / Club</option>
+                        <option value="phonk">Phonk / Drift</option>
+                        <option value="rock">Rock / Energy</option>
+                      </select>
+                      <button type="button" id="rbxApplyStyleBtn" class="btn btn-sm btn-accent-sm">Aplicar estilo</button>
+                    </div>
+                  </div>
+                  <div class="form-row" style="margin-bottom:8px;align-items:flex-end;">
+                    <div class="form-group col-half" style="margin-bottom:0;">
+                      <label for="rbxRobloxSoundIdInput">Audio interno Roblox (Sound ID opcional)</label>
+                      <input type="text" id="rbxRobloxSoundIdInput" placeholder="Ej: rbxassetid://1848354536 o vacío (auto)" />
+                    </div>
+                    <div class="form-group col-half" style="margin-bottom:0;">
+                      <label for="rbxRobloxSoundVolInput">Volumen interno Roblox (%)</label>
+                      <input type="number" id="rbxRobloxSoundVolInput" min="0" max="100" step="5" value="65" />
+                    </div>
+                  </div>
+                  <div class="inline-actions-row" style="gap:6px;flex-wrap:wrap;align-items:center;">
+                    <button type="button" id="rbxPlayRobloxSoundBtn" class="btn btn-sm btn-primary">Sonar en Roblox</button>
+                    <button type="button" id="rbxStopRobloxSoundBtn" class="btn btn-sm btn-neutral-sm">Silenciar Roblox</button>
+                    <small id="rbxRobloxSoundStatus" class="hint" style="margin:0;">Audio dentro de Roblox: silenciado (modo DJ Web).</small>
+                  </div>
                 </div>
               </div>
 

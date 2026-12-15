@@ -8,7 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use p9x_core::{P9xError, TtsConfig, TtsSynthesizeRequest, atomic_write_bytes, build_windows_launcher_bat};
+use p9x_core::{P9xError, TtsConfig, TtsSynthesizeRequest, atomic_write_bytes};
 use p9x_interactive::GiftDonationInput;
 use std::collections::HashMap;
 use std::fs;
@@ -100,15 +100,120 @@ async fn alerts_import_gif_url(
     Ok(Json(serde_json::json!({ "ok": true, "gif": gif })))
 }
 
+fn validate_alert_upload_filename(
+    raw: &str,
+    allowed_exts: &[&str],
+    label: &str,
+) -> p9x_core::P9xResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+    {
+        return Err(P9xError::BadRequest(format!(
+            "Nombre de archivo de {label} inválido."
+        )));
+    }
+    let ext = std::path::Path::new(trimmed)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !allowed_exts.iter().any(|e| *e == ext) {
+        return Err(P9xError::BadRequest(format!(
+            "Extensión de {label} no permitida: .{ext}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_data_base64(raw: &str) -> p9x_core::P9xResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(P9xError::BadRequest("Falta el campo 'dataBase64'.".into()));
+    }
+    let payload = if let Some(rest) = trimmed.strip_prefix("data:") {
+        let Some((meta, b64)) = rest.split_once(',') else {
+            return Err(P9xError::BadRequest(
+                "Prefijo data URI malformado en 'dataBase64'.".into(),
+            ));
+        };
+        if !meta.to_ascii_lowercase().ends_with(";base64") {
+            return Err(P9xError::BadRequest(
+                "El data URI debe usar codificación ';base64'.".into(),
+            ));
+        }
+        b64.trim()
+    } else {
+        trimmed
+    };
+    if payload.is_empty() || BASE64.decode(payload).is_err() {
+        return Err(P9xError::BadRequest("Base64 inválido.".into()));
+    }
+    Ok(trimmed.to_string())
+}
+
 async fn alerts_upload_gif(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<HashMap<String, String>>,
     bytes: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let name = q.get("name").cloned().unwrap_or_else(|| "uploaded.gif".into());
-    let b64 = BASE64.encode(&bytes);
-    let gif = state.alerts.add_gif(Some(&name), Some(&name), &b64).await?;
-    Ok(Json(serde_json::json!({ "ok": true, "gif": gif })))
+    let ct = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let looks_json = ct.contains("application/json")
+        || bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{');
+    let gif = if looks_json {
+        let body: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| P9xError::BadRequest("Payload JSON de GIF inválido.".into()))?;
+        let raw_filename = body
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .or_else(|| q.get("filename").map(String::as_str))
+            .unwrap_or("uploaded.gif");
+        let safe_filename =
+            validate_alert_upload_filename(raw_filename, &["gif", "webp", "png", "jpg", "jpeg"], "GIF")?;
+        let display_name = body
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&safe_filename);
+        let data_b64 = validate_data_base64(
+            body.get("dataBase64").and_then(|v| v.as_str()).unwrap_or(""),
+        )?;
+        state
+            .alerts
+            .add_gif(Some(display_name), Some(&safe_filename), &data_b64)
+            .await?
+    } else {
+        if bytes.is_empty() {
+            return Err(P9xError::BadRequest("Archivo GIF vacío.".into()).into());
+        }
+        let raw_name = q
+            .get("filename")
+            .or_else(|| q.get("name"))
+            .map(String::as_str)
+            .unwrap_or("uploaded.gif");
+        let safe_name =
+            validate_alert_upload_filename(raw_name, &["gif", "webp", "png", "jpg", "jpeg"], "GIF")?;
+        let b64 = BASE64.encode(&bytes);
+        state
+            .alerts
+            .add_gif(Some(&safe_name), Some(&safe_name), &b64)
+            .await?
+    };
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "gif": gif,
+        "config": state.alerts.get_config_safe(),
+    })))
 }
 
 async fn alerts_patch_gif(
@@ -132,21 +237,81 @@ async fn alerts_delete_gif(
 
 async fn alerts_upload_sound(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Query(q): Query<HashMap<String, String>>,
     bytes: Bytes,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let name = q.get("filename").cloned().unwrap_or_else(|| "alert.mp3".into());
-    let b64 = BASE64.encode(&bytes);
-    let asset = state.alerts.add_sound(&name, &b64)?;
-    Ok(Json(serde_json::json!({ "ok": true, "sound": asset })))
+    let ct = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let looks_json = ct.contains("application/json")
+        || bytes.iter().copied().find(|b| !b.is_ascii_whitespace()) == Some(b'{');
+    let asset = if looks_json {
+        let body: serde_json::Value = serde_json::from_slice(&bytes)
+            .map_err(|_| P9xError::BadRequest("Payload JSON de sonido inválido.".into()))?;
+        let raw_filename = body
+            .get("filename")
+            .and_then(|v| v.as_str())
+            .or_else(|| q.get("filename").map(String::as_str))
+            .unwrap_or("alert.mp3");
+        let safe_filename = validate_alert_upload_filename(
+            raw_filename,
+            &["mp3", "wav", "ogg", "m4a", "webm"],
+            "audio de alerta",
+        )?;
+        let data_b64 = validate_data_base64(
+            body.get("dataBase64").and_then(|v| v.as_str()).unwrap_or(""),
+        )?;
+        state.alerts.add_sound(&safe_filename, &data_b64)?
+    } else {
+        if bytes.is_empty() {
+            return Err(P9xError::BadRequest("Archivo de audio vacío.".into()).into());
+        }
+        let raw_name = q
+            .get("filename")
+            .map(String::as_str)
+            .unwrap_or("alert.mp3");
+        let safe_name = validate_alert_upload_filename(
+            raw_name,
+            &["mp3", "wav", "ogg", "m4a", "webm"],
+            "audio de alerta",
+        )?;
+        let b64 = BASE64.encode(&bytes);
+        state.alerts.add_sound(&safe_name, &b64)?
+    };
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "sound": asset,
+        "sounds": state.alerts.list_sounds(),
+        "config": state.alerts.get_config_safe(),
+    })))
 }
 
 async fn alerts_delete_sound(
     State(state): State<AppState>,
     Path(filename): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
+        return Err(P9xError::BadRequest("Nombre de archivo de audio inválido.".into()).into());
+    }
+    let candidate = state.paths.alerts_sounds_dir.join(&filename);
+    if fs::symlink_metadata(&candidate).is_ok() {
+        let _ = p9x_core::util::ensure_existing_path_within(
+            &state.paths.alerts_sounds_dir,
+            &candidate,
+        )?;
+    }
     state.alerts.delete_sound(&filename)?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "deleted": filename,
+        "sounds": state.alerts.list_sounds(),
+        "config": state.alerts.get_config_safe(),
+    })))
 }
 
 async fn alerts_create_rule(
@@ -201,6 +366,14 @@ async fn alerts_connect(
     {
         return Err(P9xError::BadRequest("Indica un usuario TikTok o un roomId válido.".into()).into());
     }
+    if key == "roblox"
+        && state
+            .roblox_chat
+            .try_lock()
+            .map_or(true, |guard| guard.is_some())
+    {
+        return Err(P9xError::Conflict("El chat de Roblox ya está conectado.".into()).into());
+    }
     let mut chats = state.manual_chats.try_lock()
         .map_err(|_| P9xError::Conflict("Ya hay una operación de chat en curso.".into()))?;
     if chats.len() >= 8 || chats.contains_key(&key)
@@ -210,9 +383,17 @@ async fn alerts_connect(
     }
     let options = WebcastConnectOptions { unique_id: target.clone(), room_id: room, cookie_header: None, sign_server_url: None };
     let connection = tokio::time::timeout(std::time::Duration::from_secs(20), connect_webcast(options)).await
-        .map_err(|_| P9xError::ServiceUnavailable("TikTok LIVE no respondió a tiempo.".into()))?
-        .map_err(|_| P9xError::BadGateway("TikTok LIVE no abrió el chat de la sala.".into()))?;
+        .map_err(|_| {
+            tracing::warn!("Chat TikTok: conexión agotó el plazo de 20 segundos");
+            P9xError::ServiceUnavailable("TikTok LIVE no respondió a tiempo.".into())
+        })?
+        .map_err(|error| {
+            let detail = error.split(" (https://").next().unwrap_or("error sin detalles");
+            tracing::warn!("Chat TikTok: {detail}");
+            P9xError::BadGateway(format!("TikTok LIVE no abrió el chat: {detail}"))
+        })?;
     let mut events = connection.subscribe();
+    let mut roblox_events = (key == "roblox").then(|| state.alerts.subscribe_live_events());
     state.alerts.register_listener(&key, &target, &connection.room_id, false, true)?;
     state.alerts.update_listener_state(&key, "connected", Some(&connection.room_id), None);
     let connection = std::sync::Arc::new(connection);
@@ -220,6 +401,24 @@ async fn alerts_connect(
     drop(chats);
     let status = state.alerts.get_status_snapshot();
     let listener = status.listeners.iter().find(|listener| listener.key == key).cloned();
+    let roblox_forwarder = if let Some(mut receiver) = roblox_events.take() {
+        let bridge = state.roblox.clone();
+        let chats = state.manual_chats.clone();
+        let active = connection.clone();
+        Some(tokio::spawn(async move {
+            while let Ok(event) = receiver.recv().await {
+                if event.stream_id == "roblox" {
+                    let guard = chats.lock().await;
+                    if !guard.get("roblox").is_some_and(|current| std::sync::Arc::ptr_eq(current, &active)) {
+                        break;
+                    }
+                    bridge.handle_tiktok_event(&event);
+                }
+            }
+        }))
+    } else {
+        None
+    };
     tokio::spawn(async move {
         let mut disconnected = false;
         while !disconnected {
@@ -237,12 +436,69 @@ async fn alerts_connect(
                         source: "tiktok_webcast".into(),
                     }, Some(&msg_id));
                 }
+                Ok(event) if key == "roblox" => {
+                    let mut live_event = p9x_interactive::TikTokLiveEvent {
+                        stream_id: key.clone(), target: target.clone(), event_type: String::new(),
+                        user: String::new(), nickname: String::new(), avatar_url: String::new(),
+                        following_count: 0, follower_count: 0, count: 0, text: String::new(),
+                        gift_id: String::new(), gift_name: String::new(), coins: 0, repeat_count: 0,
+                        source: "tiktok_webcast".into(),
+                    };
+                    let user = match event {
+                        WebcastEvent::Like { user, like_count, .. } => {
+                            live_event.event_type = "like".into();
+                            live_event.count = like_count.max(0) as u64;
+                            Some(user)
+                        }
+                        WebcastEvent::Follow { user, .. } => {
+                            live_event.event_type = "follow".into();
+                            Some(user)
+                        }
+                        WebcastEvent::Member { user, .. } => {
+                            live_event.event_type = "member".into();
+                            Some(user)
+                        }
+                        WebcastEvent::Gift { user, gift_id, gift_name, diamond_count, repeat_count, repeat_end, gift_type, .. }
+                            if gift_type != 1 || repeat_end => {
+                            live_event.event_type = "gift".into();
+                            live_event.gift_id = gift_id.to_string();
+                            live_event.gift_name = gift_name;
+                            live_event.coins = diamond_count.max(0) as u64;
+                            live_event.repeat_count = repeat_count.max(1) as u64;
+                            Some(user)
+                        }
+                        WebcastEvent::RoomUser { viewer_count, .. } => {
+                            live_event.event_type = "viewers".into();
+                            live_event.count = viewer_count.max(0) as u64;
+                            None
+                        }
+                        WebcastEvent::Disconnected { .. } | WebcastEvent::StreamEnd { .. } | WebcastEvent::Error { .. } => {
+                            disconnected = true;
+                            None
+                        }
+                        _ => None,
+                    };
+                    if let Some(user) = user {
+                        live_event.user = user.unique_id;
+                        live_event.nickname = user.nickname;
+                        live_event.avatar_url = user.profile_picture_url;
+                    }
+                    if !live_event.event_type.is_empty() {
+                        let chats = state.manual_chats.lock().await;
+                        if chats.get(&key).is_some_and(|current| std::sync::Arc::ptr_eq(current, &connection)) {
+                            state.alerts.ingest_tiktok_event(live_event, None);
+                        }
+                    }
+                }
                 Ok(WebcastEvent::Disconnected { .. } | WebcastEvent::StreamEnd { .. } | WebcastEvent::Error { .. })
                 | Err(tokio::sync::broadcast::error::RecvError::Closed) => disconnected = true,
                 _ => {}
             }
         }
         connection.disconnect();
+        if let Some(forwarder) = roblox_forwarder {
+            forwarder.abort();
+        }
         let mut chats = state.manual_chats.lock().await;
         if chats.get(&key).is_some_and(|current| std::sync::Arc::ptr_eq(current, &connection)) {
             chats.remove(&key);
@@ -263,6 +519,17 @@ async fn alerts_disconnect(
     let mut chats = state.manual_chats.lock().await;
     if let Some(connection) = chats.remove(key) {
         connection.disconnect();
+    }
+    drop(chats);
+    if key == "roblox" {
+        let mut active = state.roblox_chat.lock().await;
+        if let Some(stop) = active.take() {
+            state
+                .roblox_chat_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = stop.send(());
+        }
+        state.roblox.disconnect_streamlabs();
     }
     let disconnected = state.alerts.disconnect_chat(key);
     Json(serde_json::json!({
@@ -285,27 +552,55 @@ async fn alerts_clear(
 
 async fn roblox_poll(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(q): Query<HashMap<String, String>>,
-) -> Json<serde_json::Value> {
+) -> ApiResult<Json<serde_json::Value>> {
+    if !crate::auth::is_roblox_authorized(&state, &headers, uri.query()) {
+        return Err(ApiError(P9xError::Unauthorized(
+            "Token Roblox Bridge o sesión PIN requerida.".into(),
+        )));
+    }
     let since_seq = q.get("since").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let wait_ms = q.get("waitMs").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).min(15_000);
     if wait_ms > 0 {
         state.roblox.wait_for_poll_change(since_seq, wait_ms).await;
     }
-    Json(state.roblox.get_poll_payload(since_seq))
+    Ok(Json(state.roblox.get_poll_payload(since_seq)))
 }
 
 async fn roblox_avatar(
     State(state): State<AppState>,
+    headers: HeaderMap,
+    uri: axum::http::Uri,
     Query(q): Query<HashMap<String, String>>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let url = q.get("url").map(String::as_str).unwrap_or("");
+    if !crate::auth::is_roblox_authorized(&state, &headers, uri.query()) {
+        return Err(ApiError(P9xError::Unauthorized(
+            "Token Roblox Bridge o sesión PIN requerida.".into(),
+        )));
+    }
+    let user = q
+        .get("user")
+        .or_else(|| q.get("url"))
+        .map(String::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if user.is_empty() {
+        return Err(ApiError(P9xError::BadRequest(
+            "Falta el parámetro 'user' para el avatar.".into(),
+        )));
+    }
     let res = state
         .roblox
-        .get_avatar_rgba_base64(url)
+        .get_avatar_rgba_base64(user)
         .await
         .ok_or_else(|| ApiError(P9xError::NotFound("Avatar no disponible".into())))?;
-    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+    let mut payload = serde_json::to_value(res).unwrap_or_default();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("ok".into(), serde_json::json!(true));
+    }
+    Ok(Json(payload))
 }
 
 async fn roblox_state(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -487,39 +782,49 @@ async fn roblox_launcher_bat(
             }
         });
     let port: u16 = q.get("port").and_then(|s| s.parse().ok()).unwrap_or(19550);
-    let layout = q
-        .get("layout")
-        .map(String::as_str)
-        .unwrap_or("vertical_letterbox");
     let quality = q.get("quality").map(String::as_str).unwrap_or("720p30");
-
-    // Usar el generador exclusivo C# P9xGrab de windows_launcher.js (PrintWindow + GPU + anti-AFK + TCP 19550)
-    let launcher_js = state.paths.root.join("windows_launcher.js");
-    let bat = if launcher_js.exists() {
-        let script = "import { buildWindowsLauncherBat } from './windows_launcher.js'; \
-            const [host, port, layout, quality] = process.argv.slice(1); \
-            process.stdout.write(buildWindowsLauncherBat(host, Number(port) || 19550, '109216433193290', { layout, quality }));";
-        match tokio::process::Command::new("node")
-            .current_dir(&state.paths.root)
-            .args([
-                "--input-type=module",
-                "-e",
-                script,
-                &host,
-                &port.to_string(),
-                layout,
-                quality,
-            ])
-            .output()
-            .await
-        {
-            Ok(out) if out.status.success() && !out.stdout.is_empty() => {
-                String::from_utf8_lossy(&out.stdout).to_string()
-            }
-            _ => build_windows_launcher_bat(&host, port, "roblox", 30),
+    let script = "import { buildWindowsLauncherBat } from './windows_launcher.js'; \
+        const [host, port, quality] = process.argv.slice(1); \
+        process.stdout.write(buildWindowsLauncherBat(host, Number(port), '109216433193290', { quality }));";
+    let mut cmd = tokio::process::Command::new("node");
+    cmd.current_dir(&state.paths.root)
+        .args([
+            "--input-type=module",
+            "-e",
+            script,
+            "--",
+            &host,
+            &port.to_string(),
+            quality,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await;
+    let bat = match output {
+        Ok(Ok(out)) if out.status.success() && !out.stdout.is_empty() => Some(out.stdout),
+        Ok(Ok(out)) => {
+            tracing::warn!(
+                "Roblox launcher generation failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+            None
         }
-    } else {
-        build_windows_launcher_bat(&host, port, "roblox", 30)
+        Ok(Err(err)) => {
+            tracing::warn!("Roblox launcher generator unavailable: {err}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("Roblox launcher generator timed out after 5s");
+            None
+        }
+    };
+    let Some(bat) = bat else {
+        return ApiError(P9xError::ServiceUnavailable(
+            "No se pudo generar la capturadora de Windows.".into(),
+        ))
+        .into_response();
     };
 
     let mut resp = bat.into_response();
@@ -541,57 +846,340 @@ async fn roblox_patch_config(
 }
 
 async fn roblox_clear_shield(State(state): State<AppState>) -> Json<serde_json::Value> {
-    state.roblox.clear_current_shield();
-    Json(serde_json::json!({ "ok": true }))
+    let snap = state.roblox.clear_current_shield();
+    Json(serde_json::json!({ "ok": true, "success": true, "state": snap }))
 }
 
 async fn roblox_camera_focus(
     State(state): State<AppState>,
     Json(body): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
-    let slot = body.get("slot").or_else(|| body.get("user")).and_then(|v| v.as_str()).unwrap_or("main");
-    let sec = body.get("sec").and_then(|v| v.as_u64()).map(|n| n as u32);
-    state.roblox.trigger_camera_focus(slot, sec);
-    Json(serde_json::json!({ "ok": true }))
+    let slot = body
+        .get("slot")
+        .or_else(|| body.get("user"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("MainDonor");
+    let duration_sec = body
+        .get("durationSec")
+        .or_else(|| body.get("sec"))
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32);
+    let event = state.roblox.trigger_camera_focus(slot, duration_sec);
+    Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "event": event,
+        "state": state.roblox.get_state_snapshot(),
+    }))
 }
 
 async fn roblox_stage(
     State(state): State<AppState>,
     Json(body): Json<serde_json::Value>,
 ) -> Json<serde_json::Value> {
-    let mode = body.get("mode").and_then(|v| v.as_str()).unwrap_or("club");
-    state.roblox.trigger_stage_change(mode);
-    Json(serde_json::json!({ "ok": true, "mode": mode }))
+    let stage_id = body
+        .get("stageId")
+        .or_else(|| body.get("mode"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("next");
+    let event = state.roblox.trigger_stage_change(stage_id);
+    Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "stageId": stage_id,
+        "mode": stage_id,
+        "event": event,
+        "state": state.roblox.get_state_snapshot(),
+    }))
 }
 
-async fn roblox_connect(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
-    if state.roblox.get_public_config()["hasStreamlabsToken"].as_bool() != Some(true) {
-        return Err(P9xError::ServiceUnavailable("Configura el token de Streamlabs en Roblox.".into()).into());
+async fn roblox_connect(
+    State(state): State<AppState>,
+    Json(body): Json<serde_json::Value>,
+) -> ApiResult<Json<serde_json::Value>> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use std::process::Stdio;
+
+    let target = body.get("target").and_then(|value| value.as_str()).unwrap_or("")
+        .trim().trim_start_matches('@').to_string();
+    if target.is_empty() || target.len() > 64
+        || !target.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(P9xError::BadRequest("Indica un usuario TikTok válido.".into()).into());
     }
-    state.roblox.connect_streamlabs();
+    {
+        let chats = state
+            .manual_chats
+            .try_lock()
+            .map_err(|_| P9xError::Conflict("Ya hay una operación de chat en curso.".into()))?;
+        if chats.contains_key("roblox") {
+            return Err(P9xError::Conflict("El chat de Roblox ya está conectado.".into()).into());
+        }
+    }
+    let mut active = state.roblox_chat.try_lock()
+        .map_err(|_| P9xError::Conflict("Ya hay una operación de chat en curso.".into()))?;
+    if active.is_some() {
+        return Err(P9xError::Conflict("El chat de Roblox ya está conectado.".into()).into());
+    }
+    let mut child = tokio::process::Command::new("node")
+        .arg(state.paths.root.join("roblox_chat_listener.js"))
+        .arg(&target)
+        .current_dir(&state.paths.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|error| P9xError::ServiceUnavailable(format!("No se pudo iniciar el conector TikTok: {error}")))?;
+    let _child_stdin = child.stdin.take();
+    let mut lines = BufReader::new(child.stdout.take().expect("stdout piped")).lines();
+    let stderr = child.stderr.take().expect("stderr piped");
+    tokio::spawn(async move {
+        let mut errors = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = errors.next_line().await {
+            tracing::warn!("Conector TikTok: {}", line.chars().take(240).collect::<String>());
+        }
+    });
+    let room = loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(20), lines.next_line())
+            .await.map_err(|_| P9xError::ServiceUnavailable("TikTok LIVE no respondió a tiempo.".into()))?
+            .map_err(|error| P9xError::BadGateway(format!("Conector TikTok: {error}")))?
+            .ok_or_else(|| P9xError::BadGateway("El conector TikTok terminó antes de conectar.".into()))?;
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+        match value["type"].as_str() {
+            Some("connected") => break value["roomId"].as_str().unwrap_or("").to_string(),
+            Some("error") => {
+                let detail = value["error"].as_str().unwrap_or("Error del conector TikTok");
+                tracing::warn!("Chat TikTok: {detail}");
+                return Err(P9xError::BadGateway(format!("TikTok LIVE no abrió el chat: {detail}")).into());
+            }
+            _ => continue,
+        }
+    };
+    if room.is_empty() {
+        return Err(P9xError::BadGateway("TikTok no devolvió el identificador de sala.".into()).into());
+    }
+    state.alerts.register_listener("roblox", &target, &room, false, true)?;
+    state.alerts.update_listener_state("roblox", "connected", Some(&room), None);
+    let generation = state.roblox_chat_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    *active = Some(stop);
+    drop(active);
+    let status = state.alerts.get_status_snapshot();
+    let roblox_state = state.roblox.get_state_snapshot();
+    tokio::spawn(async move {
+        let _keep_stdin_alive = _child_stdin;
+        loop {
+            tokio::select! {
+                _ = &mut stopped => break,
+                next = lines.next_line() => {
+                    let Ok(Some(line)) = next else { break };
+                    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                    if json["type"] == "disconnected" { break; }
+                    let message_id = json["msgId"].as_str().filter(|id| !id.is_empty()).map(str::to_string);
+                    json["streamId"] = "roblox".into();
+                    json["target"] = target.clone().into();
+                    json["source"] = "tiktok_webcast".into();
+                    if let Ok(event) = serde_json::from_value::<p9x_interactive::TikTokLiveEvent>(json) {
+                        if event.event_type == "chat" {
+                            state.alerts.ingest_tiktok_event(event.clone(), message_id.as_deref());
+                        }
+                        state.roblox.handle_tiktok_event(&event);
+                    }
+                }
+            }
+        }
+        drop(_keep_stdin_alive);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let mut active = state.roblox_chat.lock().await;
+        if state.roblox_chat_generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            active.take();
+            state.alerts.disconnect_chat("roblox");
+        }
+    });
     Ok(Json(serde_json::json!({
-        "ok": true, "success": true, "state": state.roblox.get_state_snapshot(),
+        "ok": true,
+        "success": true,
+        "status": status,
+        "state": roblox_state,
     })))
 }
 
 async fn roblox_disconnect(State(state): State<AppState>) -> Json<serde_json::Value> {
+    {
+        let mut active = state.roblox_chat.lock().await;
+        if let Some(stop) = active.take() {
+            state
+                .roblox_chat_generation
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = stop.send(());
+        }
+    }
+    {
+        let mut chats = state.manual_chats.lock().await;
+        if let Some(connection) = chats.remove("roblox") {
+            connection.disconnect();
+        }
+    }
+    state.alerts.disconnect_chat("roblox");
     state.roblox.disconnect_streamlabs();
-    Json(serde_json::json!({ "ok": true }))
+    Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "status": state.alerts.get_status_snapshot(),
+        "state": state.roblox.get_state_snapshot(),
+    }))
 }
 
 async fn roblox_test(
     State(state): State<AppState>,
     Json(body): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
+) -> ApiResult<Json<serde_json::Value>> {
+    let test_type = body
+        .get("type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("gift")
+        .trim()
+        .to_ascii_lowercase();
+    let tiktok_user = body
+        .get("tiktokUser")
+        .or_else(|| body.get("user"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("viewer_demo")
+        .to_string();
+    let nickname = body
+        .get("nickname")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&tiktok_user)
+        .to_string();
+    let roblox_username = body
+        .get("robloxUsername")
+        .or_else(|| body.get("robloxUser"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+
+    if test_type == "reset" {
+        state.roblox.reset_leaderboard();
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "success": true,
+            "state": state.roblox.get_state_snapshot(),
+        })));
+    }
+    if test_type == "link" {
+        let rbx = if roblox_username.is_empty() {
+            "Roblox".to_string()
+        } else {
+            roblox_username
+        };
+        let ev = state
+            .roblox
+            .link_viewer_account(&tiktok_user, &rbx, &nickname, "")
+            .ok_or_else(|| {
+                ApiError(P9xError::BadRequest(
+                    "Usuario de Roblox inválido (3-20 caracteres alfanuméricos o _).".into(),
+                ))
+            })?;
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "success": true,
+            "event": ev,
+            "state": state.roblox.get_state_snapshot(),
+        })));
+    }
+    if test_type == "chat" {
+        let rbx = if roblox_username.is_empty() {
+            tiktok_user.clone()
+        } else {
+            roblox_username
+        };
+        let ev = state
+            .roblox
+            .switch_main_from_chat(&tiktok_user, &nickname, "", &rbx);
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "success": true,
+            "event": ev,
+            "state": state.roblox.get_state_snapshot(),
+        })));
+    }
+    if test_type == "like" {
+        let count = body
+            .get("count")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(25)
+            .max(1);
+        let ev = state
+            .roblox
+            .record_likes(&tiktok_user, &nickname, "", count);
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "success": true,
+            "event": ev,
+            "state": state.roblox.get_state_snapshot(),
+        })));
+    }
+
+    let coins = body
+        .get("coins")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(100)
+        .max(1);
+    let repeat_count = body
+        .get("repeatCount")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1)
+        .max(1);
+    let gift_name = body
+        .get("giftName")
+        .or_else(|| body.get("gift"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Galaxy")
+        .to_string();
+    let amount_text = body
+        .get("amountText")
+        .and_then(|v| v.as_str())
+        .map(String::from)
+        .unwrap_or_else(|| format!("{coins} coins"));
     let input = GiftDonationInput {
-        tiktok_user: body.get("user").and_then(|v| v.as_str()).unwrap_or("Tester").into(),
-        gift_name: body.get("gift").and_then(|v| v.as_str()).unwrap_or("Rose").into(),
-        coins: body.get("coins").and_then(|v| v.as_u64()).unwrap_or(10),
+        source: body
+            .get("source")
+            .and_then(|v| v.as_str())
+            .unwrap_or("test")
+            .to_string(),
+        tiktok_user,
+        nickname,
         avatar_url: String::new(),
-        ..Default::default()
+        gift_name,
+        coins,
+        repeat_count,
+        amount_text,
+        explicit_roblox_user: roblox_username,
+        effect_type: body
+            .get("effectType")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
     };
-    let donor = state.roblox.record_gift_donation(input);
-    Json(serde_json::json!({ "ok": true, "donor": donor }))
+    let ev = state.roblox.record_gift_donation(input);
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "event": ev,
+        "donor": ev,
+        "state": state.roblox.get_state_snapshot(),
+    })))
 }
 
 // ── TTS & Voice Studio ───────────────────────────────────────────────────────
@@ -627,42 +1215,151 @@ async fn tts_speak(
     if text.is_empty() {
         return Err(ApiError(P9xError::BadRequest("Texto vacío".into())));
     }
-    let voice = body.get("voice").and_then(|v| v.as_str()).map(String::from);
-    let wav = state
-        .tts
-        .synthesize(&TtsSynthesizeRequest {
-            text: text.to_string(),
-            voice,
-            speed: None,
-            instruct: None,
-            lang: Some("es".into()),
-        })
+    let voice = body
+        .get("voice")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let stream_id = body
+        .get("streamId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let use_ai = body
+        .get("useAi")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let rec = state
+        .tts_cohost
+        .speak_manual(text, stream_id, voice, use_ai)
         .await?;
-    let fname = format!("tts_{}.wav", chrono::Utc::now().timestamp_millis());
-    let path = state.paths.alerts_tts_dir.join(&fname);
-    atomic_write_bytes(&path, &wav, None)?;
-    let url = format!("/alerts-assets/tts/{fname}");
-    state.bus.emit_both("tts_speak", serde_json::json!({ "text": text, "audioUrl": url }));
-    Ok(Json(serde_json::json!({ "ok": true, "audioUrl": url, "bytes": wav.len() })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "audioUrl": rec.audio_url,
+        "text": rec.text,
+        "streamId": rec.stream_id,
+        "useAi": use_ai,
+        "voice": rec.voice,
+        "engine": rec.engine,
+        "duration": rec.duration,
+        "mixedCount": rec.mixed_count,
+        "record": rec,
+    })))
 }
 
 async fn voice_studio_voices(State(state): State<AppState>) -> ApiResult<Json<serde_json::Value>> {
-    Ok(Json(state.tts.list_voices().await?))
+    let health = state.tts.health_json().await;
+    match state.tts.list_voices().await {
+        Ok(mut payload) => {
+            let voices = payload
+                .get("voices")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let cloning_ready = payload
+                .get("cloningReady")
+                .or_else(|| payload.get("cloning_ready"))
+                .and_then(|v| v.as_bool())
+                .or_else(|| {
+                    health.as_ref().and_then(|h| {
+                        h.get("cloningReady")
+                            .or_else(|| h.get("cloning_ready"))
+                            .or_else(|| h.get("qwen3_tts"))
+                            .and_then(|v| v.as_bool())
+                    })
+                })
+                .unwrap_or(false);
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("ok".into(), serde_json::json!(true));
+                obj.insert("success".into(), serde_json::json!(true));
+                obj.insert("online".into(), serde_json::json!(true));
+                obj.insert("cloningReady".into(), serde_json::json!(cloning_ready));
+                obj.insert("voices".into(), serde_json::Value::Array(voices));
+            }
+            Ok(Json(payload))
+        }
+        Err(_) => Ok(Json(serde_json::json!({
+            "ok": true,
+            "success": true,
+            "online": false,
+            "cloningReady": false,
+            "voices": [],
+        }))),
+    }
 }
 
 async fn voice_studio_synthesize(
     State(state): State<AppState>,
-    Json(req): Json<TtsSynthesizeRequest>,
+    Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let wav = state.tts.synthesize(&req).await?;
+    let text = body
+        .get("text")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if text.is_empty() {
+        return Err(ApiError(P9xError::BadRequest("Texto vacío.".into())));
+    }
+    let voice = body
+        .get("voice")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let rate = body
+        .get("rate")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let language = body
+        .get("language")
+        .or_else(|| body.get("lang"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let instruct = body
+        .get("instruct")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let engine = body
+        .get("engine")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let speed = body.get("speed").and_then(|v| v.as_f64()).map(|n| n as f32);
+
+    let req = TtsSynthesizeRequest {
+        text: text.to_string(),
+        voice,
+        speed,
+        rate: rate.clone(),
+        instruct,
+        lang: language.clone(),
+        language: language.clone(),
+        engine,
+        output_path: None,
+    };
+
     let fname = format!("vs_{}.wav", chrono::Utc::now().timestamp_millis());
     let out = state.paths.voice_studio_out_dir.join(&fname);
-    atomic_write_bytes(&out, &wav, None)?;
+    let res = state.tts.synthesize_to_file(&req, &out).await?;
     Ok(Json(serde_json::json!({
         "ok": true,
+        "success": true,
         "filename": fname,
         "audioUrl": format!("/api/voice-studio/audio/{fname}"),
-        "bytes": wav.len()
+        "bytes": res.bytes,
+        "duration": res.duration,
+        "engine": res.engine,
+        "voice": res.voice,
+        "rate": rate.unwrap_or_else(|| "+0%".into()),
+        "language": language.unwrap_or_else(|| "Spanish".into()),
     })))
 }
 
@@ -727,7 +1424,8 @@ async fn voice_studio_delete_voice(
     State(state): State<AppState>,
     Path(slug): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    Ok(Json(state.tts.delete_voice(&slug).await?))
+    let safe_slug = p9x_core::util::validate_safe_slug(&slug, "voz")?;
+    Ok(Json(state.tts.delete_voice(safe_slug).await?))
 }
 
 // ── Warmup ───────────────────────────────────────────────────────────────────

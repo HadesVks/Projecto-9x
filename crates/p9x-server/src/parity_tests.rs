@@ -160,7 +160,7 @@ async fn repaired_routes_persist_state_emit_alert_events_and_report_unavailable_
         ("/api/growth/targets/missing/audit-fyp", 404),
         ("/api/vpn/reset-traffic", 503),
         ("/api/streams/fixture/live-goal", 404),
-        ("/api/roblox/connect", 503),
+        ("/api/roblox/connect", 400),
     ] {
         let (actual, error) = post(addr, route, json!({})).await;
         assert_eq!(actual, code, "{route}");
@@ -1533,6 +1533,594 @@ sys.exit(0)
     assert_eq!(up_res["ok"], true);
     assert_eq!(up_res["result"]["video_id"], "yt_oauth_vid_123");
     assert_eq!(up_res["result"]["engine"], "oauth2");
+
+    server.abort();
+    let _ = server.await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn phase2_ui_backend_contracts_and_zero_silent_stubs() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let root = std::env::temp_dir().join(p9x_core::short_id("p9x-phase2-contracts"));
+    let mut paths = AppPaths::new(&root);
+    paths.kids_shorts_base_dir = root.join("kids");
+    std::fs::create_dir_all(&paths.tiktok_logs_dir).unwrap();
+    std::fs::write(
+        &paths.rapidapi_quota_json,
+        serde_json::to_vec(&json!({
+            "limit": 5000,
+            "remaining": 4200,
+            "reset": 1_800_000_000u64,
+            "updated_at": 1_750_000_000.0,
+            "source": "test"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mut state = AppState::bootstrap(paths.clone()).unwrap();
+    state.vpn = std::sync::Arc::new(p9x_core::VpnManager::new(Some(root.join("no-daemon.sock"))));
+
+    // Minimal valid 44-byte + 80-byte PCM16 WAV (44100Hz mono 16-bit)
+    let make_wav = || -> Vec<u8> {
+        let mut wav = Vec::with_capacity(44 + 8820);
+        let data_len: u32 = 8820;
+        let riff_len: u32 = 36 + data_len;
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&riff_len.to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&44100u32.to_le_bytes());
+        wav.extend_from_slice(&88200u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        wav.extend(std::iter::repeat_n(0u8, data_len as usize));
+        wav
+    };
+    let wav_fixture = make_wav();
+    let wav_for_mock = wav_fixture.clone();
+
+    let tts_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let tts_url = format!("http://{}", tts_listener.local_addr().unwrap());
+    state.tts = p9x_core::TtsClient::new(Some(tts_url.clone()));
+    let tts_server = tokio::spawn(async move {
+        let app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(|| async {
+                    axum::Json(json!({ "status": "ok", "qwen3_tts": true, "cloning_ready": true }))
+                }),
+            )
+            .route(
+                "/voices",
+                axum::routing::get(|| async {
+                    axum::Json(json!({
+                        "status": "ok",
+                        "cloning_ready": true,
+                        "voices": [{ "id": "qwen3:ryan", "name": "Ryan" }]
+                    }))
+                }),
+            )
+            .route(
+                "/synthesize",
+                axum::routing::post(move |axum::Json(payload): axum::Json<Value>| {
+                    let bytes = wav_for_mock.clone();
+                    async move {
+                        assert_eq!(payload["rate"], "+10%");
+                        assert_eq!(payload["language"], "English");
+                        let out_path = payload["output_path"].as_str().unwrap();
+                        std::fs::write(out_path, &bytes).unwrap();
+                        axum::Json(json!({
+                            "status": "ok",
+                            "duration": 1.25,
+                            "engine": "Piper ONNX (en_US)",
+                            "voice": payload["voice"].as_str().unwrap_or("qwen3:ryan"),
+                            "output_path": out_path
+                        }))
+                    }
+                }),
+            );
+        axum::serve(tts_listener, app).await.unwrap();
+    });
+
+    // Seed a C-Drama series in cdrama queue JSON so all 6 mutations can be tested deterministically
+    let series_dir = root.join("cdrama_fixture");
+    std::fs::create_dir_all(&series_dir).unwrap();
+    let dummy_vid = series_dir.join("ep1.mp4");
+    std::fs::write(&dummy_vid, b"mp4").unwrap();
+    std::fs::write(
+        &paths.cdrama_series_queue_json,
+        serde_json::to_vec_pretty(&json!({
+            "series": [{
+                "id": "cd-test-1",
+                "title": "Serie Prueba",
+                "video_path": dummy_vid.to_string_lossy(),
+                "next_part": 1,
+                "total_parts": 10,
+                "active": false,
+                "mode": "story_arc",
+                "suspense_level": "high",
+                "render_engine": "hybrid_remotion",
+                "clip_sec": 60,
+                "speed": 1.0,
+                "target_handle": ""
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    state.cdrama = std::sync::Arc::new(p9x_content::CdramaEngine::new(
+        paths.clone(),
+        state.llm.clone(),
+    ));
+
+    // Seed a TikTok account for safety + streamlabs tests and a Facebook account for FB campaign tests
+    state
+        .store
+        .upsert_account(
+            p9x_core::Account {
+                id: "acc-sec-tt".into(),
+                name: "Canal Test".into(),
+                platform: "tiktok".into(),
+                auth_type: "cookies".into(),
+                username: "canaltest".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    state
+        .store
+        .upsert_account(
+            p9x_core::Account {
+                id: "acc-fb-1".into(),
+                name: "FB Page Test".into(),
+                platform: "facebook".into(),
+                auth_type: "token".into(),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    // Check ServerWarmupBusy detects growth_upload_lock contention (no stub `None`)
+    assert!(state.warmup.get_status().is_object());
+    let lock_guard = state.growth_upload_lock.clone().lock_owned().await;
+    // Play TTS with no active streams returns 0 (never stub 1)
+    let tmp_wav = root.join("probe_tts.wav");
+    std::fs::write(&tmp_wav, &wav_fixture).unwrap();
+    assert_eq!(state.streams.play_tts_on_stream("all", &tmp_wav, 100, 35), 0);
+    drop(lock_guard);
+
+    // Verify FacebookReelsStudio points to growth_clips (not non-existent clips_out)
+    assert_eq!(state.growth.clips_dir, paths.root.join("growth_clips"));
+
+    let state_for_assertions = state.clone();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_app(state)).await.unwrap();
+    });
+
+    // 1. Alerts JSON { filename, dataBase64 } upload + validation + delete returns sounds/config
+    let tiny_gif: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+    let (st, bad_gif) = post(
+        addr,
+        "/api/alerts/gifs",
+        json!({ "filename": "../evil.gif", "dataBase64": STANDARD.encode(tiny_gif) }),
+    )
+    .await;
+    assert_eq!(st, 400, "{bad_gif}");
+    let (st, bad_b64) = post(
+        addr,
+        "/api/alerts/gifs",
+        json!({ "filename": "ok.gif", "dataBase64": "data:image/gif;notbase64,abc" }),
+    )
+    .await;
+    assert_eq!(st, 400, "{bad_b64}");
+    let (st, ok_gif) = post(
+        addr,
+        "/api/alerts/gifs",
+        json!({
+            "name": "Hype",
+            "filename": "hype.gif",
+            "dataBase64": format!("data:image/gif;base64,{}", STANDARD.encode(tiny_gif))
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{ok_gif}");
+    assert_eq!(ok_gif["ok"], true);
+    let gif_file = ok_gif["gif"]["filename"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read(paths.alerts_gifs_dir.join(gif_file)).unwrap(),
+        tiny_gif,
+        "uploaded GIF bytes must match decoded base64, not JSON text"
+    );
+
+    let (st, ok_snd) = post(
+        addr,
+        "/api/alerts/sounds",
+        json!({
+            "filename": "ding.wav",
+            "dataBase64": format!("data:audio/wav;base64,{}", STANDARD.encode(&wav_fixture))
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{ok_snd}");
+    let snd_file = ok_snd["sound"]["filename"].as_str().unwrap();
+    assert_eq!(
+        std::fs::read(paths.alerts_sounds_dir.join(snd_file)).unwrap(),
+        wav_fixture
+    );
+    let (st, del_snd) = request(
+        addr,
+        "DELETE",
+        &format!("/api/alerts/sounds/{snd_file}"),
+        "",
+    )
+    .await;
+    assert_eq!(st, 200, "{del_snd}");
+    assert!(del_snd["sounds"].is_array());
+    assert!(del_snd["config"].is_object());
+
+    // 2. SSE overlay_init emits `config` and `active`
+    let mut sse_stream = TcpStream::connect(addr).await.unwrap();
+    sse_stream
+        .write_all(
+            format!("GET /api/overlay/events HTTP/1.1\r\nHost: {addr}\r\nAccept: text/event-stream\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut sse_buf = vec![0u8; 4096];
+    let n = timeout(Duration::from_secs(3), sse_stream.read(&mut sse_buf))
+        .await
+        .unwrap()
+        .unwrap();
+    let sse_txt = String::from_utf8_lossy(&sse_buf[..n]);
+    assert!(sse_txt.contains("event: overlay_init"), "{sse_txt}");
+    let data_line = sse_txt
+        .lines()
+        .find_map(|l| l.strip_prefix("data: "))
+        .expect("overlay_init data line");
+    let init_json: Value = serde_json::from_str(data_line).unwrap();
+    assert!(init_json["config"].is_object(), "{init_json}");
+    assert!(init_json["active"].is_object(), "{init_json}");
+    drop(sse_stream);
+
+    // 3. Voice Studio voices (`online`, `cloningReady`) and synthesize (`rate`, `language`, `duration`, `engine`)
+    let (st, vs_voices) = request(addr, "GET", "/api/voice-studio/voices", "").await;
+    assert_eq!(st, 200, "{vs_voices}");
+    assert_eq!(vs_voices["online"], true);
+    assert_eq!(vs_voices["cloningReady"], true);
+    let (st, vs_synth) = post(
+        addr,
+        "/api/voice-studio/synthesize",
+        json!({
+            "text": "Hello stream",
+            "voice": "qwen3:ryan",
+            "rate": "+10%",
+            "language": "English"
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{vs_synth}");
+    assert_eq!(vs_synth["duration"], 1.25);
+    assert_eq!(vs_synth["engine"], "Piper ONNX (en_US)");
+    assert_eq!(vs_synth["rate"], "+10%");
+    assert_eq!(vs_synth["language"], "English");
+
+    // 4. Growth: upsert targets without duplicate, patch followersAbsolute & promoEnabled, merge autopilot
+    let (st, _) = post(
+        addr,
+        "/api/growth/targets",
+        json!({
+            "id": "gt-1",
+            "handle": "canal_one",
+            "name": "One",
+            "autopilot": { "enabled": true, "status": "waiting", "legacyKeep": 42 }
+        }),
+    )
+    .await;
+    assert_eq!(st, 200);
+    // Re-POST same id updates instead of duplicating
+    let (st, upserted) = post(
+        addr,
+        "/api/growth/targets",
+        json!({
+            "id": "gt-1",
+            "handle": "canal_one",
+            "name": "One Updated",
+            "promoEnabled": true
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{upserted}");
+    assert_eq!(state_for_assertions.store.snapshot().growth_targets.len(), 1);
+    assert_eq!(upserted["target"]["autopilot"]["legacyKeep"], 42);
+
+    // PATCH target persists followersAbsolute and promoEnabled
+    let (st, patched) = request(
+        addr,
+        "PATCH",
+        "/api/growth/targets/gt-1",
+        &json!({ "followersAbsolute": 777, "promoEnabled": false }).to_string(),
+    )
+    .await;
+    assert_eq!(st, 200, "{patched}");
+    assert_eq!(patched["target"]["currentFollowers"], 777);
+    assert_eq!(patched["target"]["promoEnabled"], false);
+
+    // PATCH autopilot merges partially and rejects invalid range
+    let (st, _) = request(
+        addr,
+        "PATCH",
+        "/api/growth/targets/gt-1/autopilot",
+        &json!({ "intervalMinutes": 0 }).to_string(),
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, merged_ap) = request(
+        addr,
+        "PATCH",
+        "/api/growth/targets/gt-1/autopilot",
+        &json!({ "enabled": false, "intervalMinutes": 90 }).to_string(),
+    )
+    .await;
+    assert_eq!(st, 200, "{merged_ap}");
+    assert_eq!(merged_ap["target"]["autopilot"]["enabled"], false);
+    assert_eq!(merged_ap["target"]["autopilot"]["intervalMinutes"], 90);
+    assert_eq!(merged_ap["target"]["autopilot"]["legacyKeep"], 42);
+
+    // 5. C-Drama: nextPart validation + all mutations return `series` array
+    let (st, _) = request(
+        addr,
+        "PATCH",
+        "/api/growth/cdrama/series/cd-test-1/part",
+        &json!({ "nextPart": 0 }).to_string(),
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, cd_part) = request(
+        addr,
+        "PATCH",
+        "/api/growth/cdrama/series/cd-test-1/part",
+        &json!({ "nextPart": 5 }).to_string(),
+    )
+    .await;
+    assert_eq!(st, 200, "{cd_part}");
+    assert!(cd_part["series"].is_array());
+    assert_eq!(cd_part["series"][0]["next_part"], 5);
+    let (st, cd_assign) = request(
+        addr,
+        "PATCH",
+        "/api/growth/cdrama/series/cd-test-1/assign",
+        &json!({ "targetHandle": "canal_one" }).to_string(),
+    )
+    .await;
+    assert_eq!(st, 200, "{cd_assign}");
+    assert!(cd_assign["series"].is_array());
+    let (st, cd_act) = post(addr, "/api/growth/cdrama/series/cd-test-1/activate", json!({})).await;
+    assert_eq!(st, 200, "{cd_act}");
+    assert!(cd_act["series"].is_array());
+    let (st, cd_del) = request(addr, "DELETE", "/api/growth/cdrama/series/cd-test-1", "").await;
+    assert_eq!(st, 200, "{cd_del}");
+    assert!(cd_del["series"].is_array());
+    assert_eq!(cd_del["series"].as_array().unwrap().len(), 0);
+    let (st, _) = request(addr, "DELETE", "/api/growth/cdrama/series/missing", "").await;
+    assert_eq!(st, 404);
+
+    // 6. Facebook delete wrapped in fb_reply
+    let (st, fb_c) = post(
+        addr,
+        "/api/facebook/campaigns",
+        json!({ "name": "FB Test", "accountId": "acc-fb-1" }),
+    )
+    .await;
+    assert_eq!(st, 200, "{fb_c}");
+    let fb_id = fb_c["campaign"]["id"].as_str().expect("fb campaign id");
+    let (st, fb_d) = request(
+        addr,
+        "DELETE",
+        &format!("/api/facebook/campaigns/{fb_id}"),
+        "",
+    )
+    .await;
+    assert_eq!(st, 200, "{fb_d}");
+    assert_eq!(fb_d["ok"], true);
+    assert!(fb_d["campaigns"].is_array());
+
+    // 7. Streamlabs codeOrUrl extraction + validation
+    assert_eq!(
+        crate::routes_core::extract_streamlabs_code(
+            "https://streamlabs.com/auth/callback?state=xyz&code=SL_AUTH_999&foo=bar"
+        ),
+        "SL_AUTH_999"
+    );
+    let (st, _) = post(
+        addr,
+        "/api/accounts/streamlabs/auth-exchange",
+        json!({ "codeOrUrl": "" }),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // 8. Safety Monitor: real failure returns 502 (not fake ok: true) and persists error
+    let (st, _) = post(addr, "/api/safety/acc-sec-tt/check", json!({})).await;
+    assert_eq!(st, 502);
+    let (st, safety_get) = request(addr, "GET", "/api/safety", "").await;
+    assert_eq!(st, 200, "{safety_get}");
+    assert!(safety_get["safety"]["accounts"].is_array());
+    assert_eq!(safety_get["safety"]["accounts"][0]["status"], "error");
+
+    // 9. Bootstrap telemetry (`vpn`, `system.vaapiSupported`, `system.rapidApiQuota`, `system.network`) + DELETE /api/analytics/live
+    let (st, boot) = request(addr, "GET", "/api/bootstrap", "").await;
+    assert_eq!(st, 200, "{boot}");
+    assert!(boot["vpn"].is_object(), "bootstrap missing vpn");
+    assert!(boot["system"]["vaapiSupported"].is_boolean());
+    assert_eq!(boot["system"]["rapidApiQuota"]["remaining"], 4200);
+    assert!(boot["system"]["network"]["rxBps"].is_number());
+    let (st, ana_del) = request(addr, "DELETE", "/api/analytics/live", "").await;
+    assert_eq!(st, 200, "{ana_del}");
+    assert!(ana_del["analytics"].is_object());
+
+    server.abort();
+    tts_server.abort();
+    let _ = server.await;
+    let _ = tts_server.await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn phase3_roblox_auth_contracts_and_chat_sync() {
+    let root = std::env::temp_dir().join(p9x_core::short_id("p9x-phase3-roblox"));
+    let mut paths = AppPaths::new(&root);
+    paths.kids_shorts_base_dir = root.join("kids");
+    let state = AppState::bootstrap(paths.clone()).unwrap();
+    let bridge_key = state.roblox_bridge_key();
+    assert_eq!(bridge_key.len(), 28);
+
+    // Seed an active roblox_chat oneshot so we can verify alerts_disconnect("roblox") clears it cleanly
+    let (tx_stop, mut rx_stop) = tokio::sync::oneshot::channel::<()>();
+    *state.roblox_chat.lock().await = Some(tx_stop);
+    let state_ref = state.clone();
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_app(state)).await.unwrap();
+    });
+
+    // 1. /api/roblox/poll and /api/roblox/avatar MUST reject unauthenticated requests even when PIN is off
+    let (st, _) = request(addr, "GET", "/api/roblox/poll", "").await;
+    assert_eq!(st, 401, "/api/roblox/poll must reject missing credentials");
+    let (st, _) = request(addr, "GET", "/api/roblox/avatar?user=demo", "").await;
+    assert_eq!(st, 401, "/api/roblox/avatar must reject missing credentials");
+    let (st, _) = request(addr, "GET", "/api/roblox/poll?key=wrongkey", "").await;
+    assert_eq!(st, 401, "/api/roblox/poll must reject invalid bridge key");
+
+    // 2. Valid Bridge key via ?key= authorizes poll & avatar
+    let (st, poll_ok) = request(
+        addr,
+        "GET",
+        &format!("/api/roblox/poll?key={bridge_key}&since=0"),
+        "",
+    )
+    .await;
+    assert_eq!(st, 200, "{poll_ok}");
+    assert!(poll_ok["seq"].is_number());
+    // Avatar with valid key & empty user returns 400; with unknown user returns 404 (not 401)
+    let (st, _) = request(addr, "GET", &format!("/api/roblox/avatar?key={bridge_key}"), "").await;
+    assert_eq!(st, 400);
+    let (st, _) = request(
+        addr,
+        "GET",
+        &format!("/api/roblox/avatar?key={bridge_key}&user=unknown_demo"),
+        "",
+    )
+    .await;
+    assert_eq!(st, 404);
+
+    // 3. Valid Bridge key via x-roblox-key header also works
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let req_hdr = format!(
+        "GET /api/roblox/poll HTTP/1.1\r\nHost: {addr}\r\nx-roblox-key: {bridge_key}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(req_hdr.as_bytes()).await.unwrap();
+    let mut resp_hdr = String::new();
+    stream.read_to_string(&mut resp_hdr).await.unwrap();
+    assert!(resp_hdr.starts_with("HTTP/1.1 200"), "{resp_hdr}");
+
+    // 4. Contracts: /stage (`stageId`), /camera-focus (`durationSec`), /test (`type`, `tiktokUser`, `giftName`)
+    let (st, stage_res) = post(addr, "/api/roblox/stage", json!({ "stageId": "cyber_street" })).await;
+    assert_eq!(st, 200, "{stage_res}");
+    assert_eq!(stage_res["stageId"], "cyber_street");
+    assert_eq!(stage_res["event"]["stageId"], "cyber_street");
+    assert_eq!(stage_res["state"]["config"]["stageMode"], "cyber_street");
+
+    let (st, cam_res) = post(
+        addr,
+        "/api/roblox/camera-focus",
+        json!({ "slot": "GoldenStatue", "durationSec": 7 }),
+    )
+    .await;
+    assert_eq!(st, 200, "{cam_res}");
+    assert_eq!(cam_res["event"]["slot"], "GoldenStatue");
+    assert_eq!(cam_res["event"]["durationSec"], 7);
+
+    // /test gift with tiktokUser + giftName
+    let (st, gift_res) = post(
+        addr,
+        "/api/roblox/test",
+        json!({
+            "type": "gift",
+            "tiktokUser": "vip_tester",
+            "robloxUsername": "Builderman",
+            "giftName": "Galaxy",
+            "coins": 120
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{gift_res}");
+    assert_eq!(gift_res["event"]["tiktokUser"], "vip_tester");
+    assert_eq!(gift_res["event"]["giftName"], "Galaxy");
+
+    // /test link invalid username -> 400; valid -> 200
+    let (st, _) = post(
+        addr,
+        "/api/roblox/test",
+        json!({ "type": "link", "tiktokUser": "vip_tester", "robloxUsername": "!" }),
+    )
+    .await;
+    assert_eq!(st, 400);
+    let (st, link_res) = post(
+        addr,
+        "/api/roblox/test",
+        json!({ "type": "link", "tiktokUser": "vip_tester", "robloxUsername": "Player_123" }),
+    )
+    .await;
+    assert_eq!(st, 200, "{link_res}");
+
+    // /test like + chat + reset
+    let (st, like_res) = post(
+        addr,
+        "/api/roblox/test",
+        json!({ "type": "like", "tiktokUser": "liker1", "count": 50 }),
+    )
+    .await;
+    assert_eq!(st, 200, "{like_res}");
+    let (st, chat_res) = post(
+        addr,
+        "/api/roblox/test",
+        json!({ "type": "chat", "tiktokUser": "chatter1", "robloxUsername": "Roblox" }),
+    )
+    .await;
+    assert_eq!(st, 200, "{chat_res}");
+    let (st, reset_res) = post(addr, "/api/roblox/test", json!({ "type": "reset" })).await;
+    assert_eq!(st, 200, "{reset_res}");
+    assert!(reset_res["state"]["mainDonor"].is_null());
+
+    // 5. Synchronization: alerts_disconnect("roblox") stops state.roblox_chat too
+    let (st, disc_res) = post(addr, "/api/alerts/disconnect", json!({ "key": "roblox" })).await;
+    assert_eq!(st, 200, "{disc_res}");
+    assert!(rx_stop.try_recv().is_ok(), "alerts_disconnect('roblox') must signal roblox_chat stop");
+    assert!(state_ref.roblox_chat.lock().await.is_none());
+
+    // 6. When PIN is enabled, a valid PIN session cookie also authorizes /api/roblox/poll
+    let (st, _) = post(addr, "/api/auth/pin", json!({ "pin": "4321" })).await;
+    assert_eq!(st, 200);
+    // Unauthenticated still 401
+    let (st, _) = request(addr, "GET", "/api/roblox/poll", "").await;
+    assert_eq!(st, 401);
+    // Bridge key still 200 even with PIN enabled
+    let (st, _) = request(addr, "GET", &format!("/api/roblox/poll?key={bridge_key}"), "").await;
+    assert_eq!(st, 200);
 
     server.abort();
     let _ = server.await;

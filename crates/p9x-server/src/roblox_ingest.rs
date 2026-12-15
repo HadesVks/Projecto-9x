@@ -14,9 +14,133 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::process::Command;
 use tokio::sync::{broadcast, oneshot};
+use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 const DEFAULT_INGEST_READ_TIMEOUT: Duration = Duration::from_secs(12);
+const MPEG_TS_PACKET_SIZE: usize = 188;
+const MPEG_TS_SYNC: u8 = 0x47;
+const MAX_GLOBAL_PROBES: usize = 32;
+const MAX_CONCURRENT_PROBES_PER_IP: usize = 4;
+const MAX_PROBES_PER_IP_WINDOW: usize = 20;
+const PROBE_RATE_WINDOW: Duration = Duration::from_secs(10);
+const CROSS_IP_SUPERSEDE_GRACE: Duration = Duration::from_secs(2);
+const LAG_WARN_THROTTLE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IngestPacketStep {
+    Write(Vec<u8>),
+    Resync(u64),
+    LaggedContinue(u64),
+    Stop,
+}
+
+fn classify_ingest_recv(
+    pkt: Result<IngestPacket, broadcast::error::RecvError>,
+) -> IngestPacketStep {
+    match pkt {
+        Ok(IngestPacket::Data(bytes)) => IngestPacketStep::Write(bytes),
+        Ok(IngestPacket::Reset { generation }) => IngestPacketStep::Resync(generation),
+        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+            IngestPacketStep::LaggedContinue(skipped)
+        }
+        Err(broadcast::error::RecvError::Closed) => IngestPacketStep::Stop,
+    }
+}
+
+pub(crate) fn is_default_allowed_ingest_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64) // Tailscale CGNAT 100.64.0.0/10
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_default_allowed_ingest_ip(std::net::IpAddr::V4(v4)))
+        }
+    }
+}
+
+pub(crate) fn ip_matches_cidr(ip: std::net::IpAddr, spec: &str) -> bool {
+    let trimmed = spec.trim();
+    if trimmed.eq_ignore_ascii_case("any") || trimmed == "*" {
+        return true;
+    }
+    if let Ok(exact) = trimmed.parse::<std::net::IpAddr>() {
+        return ip == exact;
+    }
+    let Some((net_str, prefix_str)) = trimmed.split_once('/') else {
+        return false;
+    };
+    let (Ok(net), Ok(prefix)) = (net_str.parse::<std::net::IpAddr>(), prefix_str.parse::<u32>()) else {
+        return false;
+    };
+    match (ip, net) {
+        (std::net::IpAddr::V4(ip4), std::net::IpAddr::V4(net4)) if prefix <= 32 => {
+            let mask = if prefix == 0 { 0u32 } else { u32::MAX << (32 - prefix) };
+            (u32::from(ip4) & mask) == (u32::from(net4) & mask)
+        }
+        (std::net::IpAddr::V6(ip6), std::net::IpAddr::V6(net6)) if prefix <= 128 => {
+            let mask = if prefix == 0 { 0u128 } else { u128::MAX << (128 - prefix) };
+            (u128::from(ip6) & mask) == (u128::from(net6) & mask)
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn is_allowed_ingest_ip(ip: std::net::IpAddr, custom_allowlist: Option<&str>) -> bool {
+    if let Some(raw) = custom_allowlist
+        && !raw.trim().is_empty()
+    {
+        return raw.split(',').any(|spec| ip_matches_cidr(ip, spec));
+    }
+    is_default_allowed_ingest_ip(ip)
+}
+
+#[derive(Default)]
+struct PerIpProbeTracker {
+    concurrent: std::collections::HashMap<std::net::IpAddr, usize>,
+    window: std::collections::HashMap<std::net::IpAddr, std::collections::VecDeque<Instant>>,
+}
+
+impl PerIpProbeTracker {
+    fn try_admit(&mut self, ip: std::net::IpAddr, now: Instant) -> bool {
+        let cur = self.concurrent.get(&ip).copied().unwrap_or(0);
+        if cur >= MAX_CONCURRENT_PROBES_PER_IP {
+            return false;
+        }
+        let hist = self.window.entry(ip).or_default();
+        while hist
+            .front()
+            .is_some_and(|ts| now.saturating_duration_since(*ts) > PROBE_RATE_WINDOW)
+        {
+            hist.pop_front();
+        }
+        if hist.len() >= MAX_PROBES_PER_IP_WINDOW {
+            return false;
+        }
+        hist.push_back(now);
+        *self.concurrent.entry(ip).or_insert(0) += 1;
+        if self.window.len() > 256 {
+            self.window.retain(|_, q| !q.is_empty());
+        }
+        true
+    }
+
+    fn release(&mut self, ip: std::net::IpAddr) {
+        if let Some(cnt) = self.concurrent.get_mut(&ip) {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.concurrent.remove(&ip);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 enum IngestPacket {
@@ -31,6 +155,7 @@ struct IngestSnapshot {
     remote_ip: String,
     port: u16,
     conn_generation: u64,
+    last_data_at: Option<Instant>,
     live: bool,
     account_name: String,
     last_error: String,
@@ -71,6 +196,19 @@ pub struct RobloxGoLiveRequest {
     pub use_vpn: Option<bool>,
 }
 
+fn output_profile(layout: &str, quality: &str) -> (u32, u32, &'static str, &'static str) {
+    let is_horizontal = layout == "horizontal";
+    match (is_horizontal, quality) {
+        (true, "1080p30") => (1920, 1080, "4500k", "9000k"),
+        (true, "480p30") => (854, 480, "1500k", "3000k"),
+        (true, _) => (1280, 720, "2800k", "5600k"),
+        (false, "1080p30") => (1080, 1920, "4200k", "8400k"),
+        (false, "480p30") => (480, 854, "1400k", "2800k"),
+        (false, _) => (720, 1280, "2600k", "5200k"),
+    }
+
+}
+
 /// Builds FFmpeg CLI arguments for Roblox MPEG-TS ingest -> RTMP/RTMPS (single or `tee` multistream),
 /// supporting Intel VAAPI (`h264_vaapi`), `libx264` fallback, and `audioMode == "roblox_game"` (`0:a:0`).
 #[allow(clippy::too_many_arguments)]
@@ -84,30 +222,23 @@ pub fn build_roblox_ffmpeg_args(
     music_volume_pct: u32,
     use_vaapi: bool,
 ) -> Vec<String> {
-    let is_horizontal = layout == "horizontal";
-    let (w, h, bitrate, bufsize) = match (is_horizontal, quality) {
-        (true, "1080p30") => (1920, 1080, "4500k", "9000k"),
-        (true, "480p30") => (854, 480, "1500k", "3000k"),
-        (true, _) => (1280, 720, "2800k", "5600k"),
-        (false, "1080p30") => (1080, 1920, "4200k", "8400k"),
-        (false, "480p30") => (480, 854, "1400k", "2800k"),
-        (false, _) => (720, 1280, "2600k", "5200k"),
-    };
+    let (w, h, bitrate, bufsize) = output_profile(layout, quality);
+    let fit = format!("scale={w}:{h}:force_original_aspect_ratio=decrease:force_divisible_by=2");
 
     let base_vf = match layout {
         "vertical_crop" => format!(
-            "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}"
+            "crop=w='trunc(min(iw,ih*{w}/{h})/2)*2':h='trunc(min(ih,iw*{h}/{w})/2)*2',scale={w}:{h}"
         ),
-        "vertical_blur" => format!(
-            "split[bg][fg];[bg]scale=180:320:force_original_aspect_ratio=increase,crop=180:320,boxblur=6:2,scale={w}:{h}[bgs];[fg]scale={w}:-2:force_original_aspect_ratio=decrease[fgs];[bgs][fgs]overlay=(W-w)/2:(H-h)/2"
-        ),
-        "horizontal" => format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
-        ),
-        _ => format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x0b0d17"
-        ),
+        "vertical_blur" => format!("{fit},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=0x0a0d1c"),
+        "horizontal" => format!("{fit},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"),
+        _ => {
+            let box_h = ((f64::from(h) * 0.53 / 2.0).round() as u32) * 2;
+            format!(
+                "crop=w='trunc(min(iw,ih*1.06)/2)*2':h=ih,scale={w}:{box_h}:force_original_aspect_ratio=decrease:force_divisible_by=2,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
+            )
+        }
     };
+    let base_vf = format!("{base_vf},setsar=1");
 
     let mut ff_args: Vec<String> = vec![
         "-hide_banner".into(),
@@ -274,6 +405,7 @@ impl RobloxIngestHub {
                 remote_ip: String::new(),
                 port,
                 conn_generation: 0,
+                last_data_at: None,
                 live: false,
                 account_name: String::new(),
                 last_error: String::new(),
@@ -334,32 +466,98 @@ impl RobloxIngestHub {
     pub async fn run_accept_loop(self: Arc<Self>, listener: TcpListener) {
         let mut active_cancel: Option<oneshot::Sender<()>> = None;
         let mut generation: u64 = 0;
+        let mut probes = JoinSet::new();
+        let mut ip_tracker = PerIpProbeTracker::default();
+        let custom_allowlist = std::env::var("P9X_ROBLOX_INGEST_ALLOWLIST")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let expected_token = std::env::var("P9X_ROBLOX_INGEST_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         loop {
-            let Ok((mut socket, peer)) = listener.accept().await else {
-                continue;
+            let (mut socket, peer, my_gen, header) = tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((mut socket, peer)) = accepted else { continue };
+                    let peer_ip = peer.ip();
+                    if !is_allowed_ingest_ip(peer_ip, custom_allowlist.as_deref()) {
+                        tracing::warn!("Roblox ingest rechazado desde IP fuera de allowlist: {peer_ip}");
+                        drop(socket);
+                        continue;
+                    }
+                    if probes.len() >= MAX_GLOBAL_PROBES || !ip_tracker.try_admit(peer_ip, Instant::now()) {
+                        tracing::warn!("Roblox ingest rate-limit/cuota de probes alcanzada para {peer_ip}");
+                        drop(socket);
+                        continue;
+                    }
+                    generation += 1;
+                    let accepted_generation = generation;
+                    let read_timeout = self.read_timeout;
+                    let expected_tok = expected_token.clone();
+                    probes.spawn(async move {
+                        if let Some(tok) = expected_tok {
+                            let expected_prefix = format!("P9X1:{tok}\n");
+                            let mut prefix_buf = vec![0u8; expected_prefix.len()];
+                            if !matches!(
+                                tokio::time::timeout(read_timeout, socket.read_exact(&mut prefix_buf)).await,
+                                Ok(Ok(_))
+                            ) || !p9x_core::util::constant_time_eq(&prefix_buf, expected_prefix.as_bytes()) {
+                                return (peer_ip, None);
+                            }
+                        }
+                        // A connectivity probe or a wrong protocol must not replace a live capture.
+                        let mut header = vec![0; MPEG_TS_PACKET_SIZE + 1];
+                        if !matches!(
+                            tokio::time::timeout(read_timeout, socket.read_exact(&mut header)).await,
+                            Ok(Ok(_))
+                        ) || header[0] != MPEG_TS_SYNC || header[MPEG_TS_PACKET_SIZE] != MPEG_TS_SYNC {
+                            return (peer_ip, None);
+                        }
+                        (peer_ip, Some((socket, peer, accepted_generation, header)))
+                    });
+                    continue;
+                }
+                ready = probes.join_next(), if !probes.is_empty() => {
+                    let Some(Ok((peer_ip, maybe_conn))) = ready else { continue };
+                    ip_tracker.release(peer_ip);
+                    let Some(connection) = maybe_conn else { continue };
+                    connection
+                }
             };
             let _ = socket.set_nodelay(true);
-            generation = generation.wrapping_add(1);
-            let my_gen = generation;
-
-            // Immediately supersede any previous/stale PC connection so reconnections never block.
+            let remote_ip = peer.ip().to_string();
+            {
+                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if my_gen <= s.conn_generation {
+                    continue;
+                }
+                // Protect an active capture from cross-IP hijacking while data is actively flowing.
+                if s.connected
+                    && !s.remote_ip.is_empty()
+                    && s.remote_ip != remote_ip
+                    && s.last_data_at
+                        .is_some_and(|ts| ts.elapsed() < CROSS_IP_SUPERSEDE_GRACE)
+                {
+                    tracing::warn!(
+                        "Roblox ingest bloqueó supersede desde otra IP ({remote_ip}) mientras {} transmite",
+                        s.remote_ip
+                    );
+                    continue;
+                }
+                s.connected = true;
+                s.kbps = 0;
+                s.remote_ip = remote_ip.clone();
+                s.last_data_at = Some(Instant::now());
+                s.conn_generation = my_gen;
+                let _ = self.tx.send(IngestPacket::Reset { generation: my_gen });
+                let _ = self.tx.send(IngestPacket::Data(header));
+            }
             if let Some(prev_cancel) = active_cancel.take() {
                 let _ = prev_cancel.send(());
             }
             let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
             active_cancel = Some(cancel_tx);
-
-            let remote_ip = peer.ip().to_string();
-            {
-                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                s.connected = true;
-                s.kbps = 0;
-                s.remote_ip = remote_ip.clone();
-                s.conn_generation = my_gen;
-            }
-            // Notify any running FFmpeg pipeline to cleanly resync MPEG-TS/H.264 headers on new TCP session.
-            let _ = self.tx.send(IngestPacket::Reset { generation: my_gen });
             self.emit_status();
             tracing::info!("Roblox PC capture connected from {remote_ip} (gen={my_gen})");
 
@@ -380,7 +578,14 @@ impl RobloxIngestHub {
                             match read_res {
                                 Ok(Ok(0)) => break,
                                 Ok(Ok(n)) => {
-                                    let _ = hub.tx.send(IngestPacket::Data(buf[..n].to_vec()));
+                                    {
+                                        let mut s = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+                                        if s.conn_generation != my_gen {
+                                            break;
+                                        }
+                                        s.last_data_at = Some(Instant::now());
+                                        let _ = hub.tx.send(IngestPacket::Data(buf[..n].to_vec()));
+                                    }
                                     window_bytes += n as u64;
                                     let elapsed = last_tick.elapsed().as_secs_f64();
                                     if elapsed >= 1.0 {
@@ -421,13 +626,13 @@ impl RobloxIngestHub {
                         s.connected = false;
                         s.kbps = 0;
                         s.remote_ip.clear();
+                        let _ = hub.tx.send(IngestPacket::Reset { generation: my_gen });
                         true
                     } else {
                         false
                     }
                 };
                 if was_current {
-                    let _ = hub.tx.send(IngestPacket::Reset { generation: my_gen });
                     hub.emit_status();
                     tracing::info!("Roblox PC capture disconnected ({remote_ip}, gen={my_gen})");
                 }
@@ -455,15 +660,7 @@ impl RobloxIngestHub {
         self.stop_live(Arc::clone(&tiktok), Arc::clone(&vpn), global_use_vpn)
             .await;
 
-        let is_horizontal = req.layout == "horizontal";
-        let (w, h) = match (is_horizontal, req.quality.as_str()) {
-            (true, "1080p30") => (1920, 1080),
-            (true, "480p30") => (854, 480),
-            (true, _) => (1280, 720),
-            (false, "1080p30") => (1080, 1920),
-            (false, "480p30") => (480, 854),
-            (false, _) => (720, 1280),
-        };
+        let (w, h, _, _) = output_profile(&req.layout, &req.quality);
 
         let session_id = p9x_core::short_id("rbx");
         let clean_title = if req.title.trim().is_empty() {
@@ -690,6 +887,8 @@ impl RobloxIngestHub {
                 let run_started = Instant::now();
                 let mut resync_requested = false;
                 let mut stopped_manually = false;
+                let mut last_lag_warn: Option<Instant> = None;
+                let mut lag_skipped_accum: u64 = 0;
 
                 if let Some(first) = pending_first_chunk.take()
                     && stdin.write_all(&first).await.is_err()
@@ -703,21 +902,31 @@ impl RobloxIngestHub {
                                 break;
                             }
                             pkt = rx.recv() => {
-                                match pkt {
-                                    Ok(IngestPacket::Data(bytes)) => {
+                                match classify_ingest_recv(pkt) {
+                                    IngestPacketStep::Write(bytes) => {
                                         if stdin.write_all(&bytes).await.is_err() {
                                             break;
                                         }
                                     }
-                                    Ok(IngestPacket::Reset { generation }) => {
+                                    IngestPacketStep::Resync(generation) => {
                                         tracing::info!(
                                             "Roblox ingest TCP cut/reconnected (gen={generation}); resyncing FFmpeg pipeline"
                                         );
                                         resync_requested = true;
                                         break;
                                     }
-                                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                                    Err(broadcast::error::RecvError::Closed) => {
+                                    IngestPacketStep::LaggedContinue(skipped) => {
+                                        lag_skipped_accum = lag_skipped_accum.saturating_add(skipped);
+                                        if last_lag_warn.is_none_or(|ts| ts.elapsed() >= LAG_WARN_THROTTLE) {
+                                            tracing::warn!(
+                                                "Roblox ingest atrasado: {lag_skipped_accum} fragmentos descartados; continuando FFmpeg sin cortar el directo"
+                                            );
+                                            lag_skipped_accum = 0;
+                                            last_lag_warn = Some(Instant::now());
+                                        }
+                                        continue;
+                                    }
+                                    IngestPacketStep::Stop => {
                                         stopped_manually = true;
                                         break;
                                     }
@@ -899,9 +1108,21 @@ mod tests {
 
         let accept_task = tokio::spawn(Arc::clone(&hub).run_accept_loop(listener));
 
-        // 1. First PC connects and sends bytes, then stalls silently.
+        let mut ts1 = vec![0; MPEG_TS_PACKET_SIZE + 1];
+        ts1[0] = MPEG_TS_SYNC;
+        ts1[MPEG_TS_PACKET_SIZE] = MPEG_TS_SYNC;
+        let mut ts2 = ts1.clone();
+        ts2[1] = 1;
+
+        let probe = TcpStream::connect(addr).await.expect("route probe");
+        drop(probe);
+        assert!(tokio::time::timeout(Duration::from_millis(40), rx.recv()).await.is_err());
+        assert_eq!(hub.status_json()["connected"], false);
+
         let mut pc1 = TcpStream::connect(addr).await.expect("pc1 connect");
-        pc1.write_all(b"TS_PKT_1").await.expect("pc1 write");
+        pc1.write_all(&ts1[..100]).await.expect("partial header");
+        assert!(tokio::time::timeout(Duration::from_millis(40), rx.recv()).await.is_err());
+        pc1.write_all(&ts1[100..]).await.expect("complete header");
 
         let mut saw_reset1 = false;
         let mut saw_data1 = false;
@@ -911,8 +1132,8 @@ mod tests {
                 .expect("recv1")
                 .expect("pkt1");
             match pkt {
-                IngestPacket::Reset { generation: 1 } => saw_reset1 = true,
-                IngestPacket::Data(b) if b == b"TS_PKT_1" => {
+                IngestPacket::Reset { generation: 2 } => saw_reset1 = true,
+                IngestPacket::Data(b) if b == ts1 => {
                     saw_data1 = true;
                     break;
                 }
@@ -922,9 +1143,15 @@ mod tests {
         assert!(saw_reset1 && saw_data1);
         assert_eq!(hub.status_json()["connected"], true);
 
-        // 2. Second PC connects IMMEDIATELY while pc1 is still open -> must replace pc1 cleanly!
+        // A wrong protocol leaves the current capture intact.
+        let mut invalid = TcpStream::connect(addr).await.expect("invalid connection");
+        invalid.write_all(&[0; MPEG_TS_PACKET_SIZE + 1]).await.expect("invalid header");
+        assert!(tokio::time::timeout(Duration::from_millis(40), rx.recv()).await.is_err());
+        assert_eq!(hub.status_json()["connected"], true);
+
+        // A second MPEG-TS connection replaces pc1 while it is still connected.
         let mut pc2 = TcpStream::connect(addr).await.expect("pc2 connect");
-        pc2.write_all(b"TS_PKT_2").await.expect("pc2 write");
+        pc2.write_all(&ts2).await.expect("pc2 write");
 
         let mut saw_reset2 = false;
         let mut saw_data2 = false;
@@ -934,8 +1161,8 @@ mod tests {
                 .expect("recv2")
                 .expect("pkt2");
             match pkt {
-                IngestPacket::Reset { generation: 2 } => saw_reset2 = true,
-                IngestPacket::Data(b) if b == b"TS_PKT_2" => {
+                IngestPacket::Reset { generation: 4 } => saw_reset2 = true,
+                IngestPacket::Data(b) if b == ts2 => {
                     saw_data2 = true;
                     break;
                 }
@@ -943,7 +1170,7 @@ mod tests {
             }
         }
         assert!(saw_reset2 && saw_data2, "new PC connection must replace old and emit Reset");
-        // Drop old pc1; hub must remain connected because gen=2 is active!
+        // Drop old pc1; hub must remain connected because pc2 is active.
         drop(pc1);
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(hub.status_json()["connected"], true);
@@ -954,5 +1181,67 @@ mod tests {
 
         drop(pc2);
         accept_task.abort();
+    }
+
+    #[test]
+    fn ingest_allowlist_rate_limit_and_lagged_recovery_do_not_kill_ffmpeg() {
+        use std::net::IpAddr;
+
+        // Default allowlist permits loopback, LAN (10.0.0.0/24), and Tailscale (100.64.0.0/10)
+        for ok_ip in [
+            "127.0.0.1",
+            "::1",
+            "10.0.0.8",
+            "10.0.0.42",
+            "192.168.1.50",
+            "100.109.45.25",
+            "::ffff:10.0.0.8",
+            "::ffff:100.109.45.25",
+        ] {
+            let ip: IpAddr = ok_ip.parse().unwrap();
+            assert!(is_allowed_ingest_ip(ip, None), "should allow {ok_ip}");
+        }
+        // Public external IPs are rejected by default
+        for bad_ip in ["8.8.8.8", "1.1.1.1", "203.0.113.10", "2001:db8::1"] {
+            let ip: IpAddr = bad_ip.parse().unwrap();
+            assert!(!is_allowed_ingest_ip(ip, None), "should reject {bad_ip}");
+        }
+        // Custom CIDR override works
+        assert!(is_allowed_ingest_ip(
+            "203.0.113.42".parse().unwrap(),
+            Some("127.0.0.1,203.0.113.0/24")
+        ));
+        assert!(!is_allowed_ingest_ip(
+            "198.51.100.5".parse().unwrap(),
+            Some("127.0.0.1,203.0.113.0/24")
+        ));
+
+        // Per-IP concurrent probe limit protects global pool from single-IP DoS
+        let mut tracker = PerIpProbeTracker::default();
+        let now = Instant::now();
+        let noisy_ip: IpAddr = "10.0.0.99".parse().unwrap();
+        let pc_ip: IpAddr = "10.0.0.15".parse().unwrap();
+        for _ in 0..MAX_CONCURRENT_PROBES_PER_IP {
+            assert!(tracker.try_admit(noisy_ip, now));
+        }
+        assert!(!tracker.try_admit(noisy_ip, now));
+        // Another legitimate LAN IP is still admitted unaffected
+        assert!(tracker.try_admit(pc_ip, now));
+        tracker.release(noisy_ip);
+        assert!(tracker.try_admit(noisy_ip, now));
+
+        // RecvError::Lagged must classify as LaggedContinue (NOT Resync / Stop)
+        assert_eq!(
+            classify_ingest_recv(Err(broadcast::error::RecvError::Lagged(17))),
+            IngestPacketStep::LaggedContinue(17)
+        );
+        assert_eq!(
+            classify_ingest_recv(Ok(IngestPacket::Reset { generation: 3 })),
+            IngestPacketStep::Resync(3)
+        );
+        assert_eq!(
+            classify_ingest_recv(Err(broadcast::error::RecvError::Closed)),
+            IngestPacketStep::Stop
+        );
     }
 }

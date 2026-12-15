@@ -5,6 +5,8 @@ use futures_util::stream::{self, Stream, StreamExt};
 use p9x_core::is_within_schedule_window;
 use std::convert::Infallible;
 use std::fs;
+use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio_stream::wrappers::BroadcastStream;
@@ -12,26 +14,201 @@ use tokio_stream::wrappers::BroadcastStream;
 static PREV_IDLE: AtomicU64 = AtomicU64::new(0);
 static PREV_TOTAL: AtomicU64 = AtomicU64::new(0);
 
-/// Reads real Linux CPU %, RAM MB, Swap MB, temperature °C, and uptime from `/proc` & `/sys`.
+#[derive(Default)]
+struct NetSampleState {
+    started_at: String,
+    session_base_rx: Option<u64>,
+    session_base_tx: Option<u64>,
+    prev_rx: u64,
+    prev_tx: u64,
+    prev_ts_ms: u64,
+    peak_rx_bps: f64,
+    peak_tx_bps: f64,
+}
+
+fn net_state() -> &'static Mutex<NetSampleState> {
+    static NET: OnceLock<Mutex<NetSampleState>> = OnceLock::new();
+    NET.get_or_init(|| {
+        Mutex::new(NetSampleState {
+            started_at: chrono::Utc::now().to_rfc3339(),
+            ..Default::default()
+        })
+    })
+}
+
+fn detect_vaapi_supported() -> bool {
+    static VAAPI: OnceLock<bool> = OnceLock::new();
+    *VAAPI.get_or_init(|| {
+        Path::new("/dev/dri/renderD128").exists()
+            && fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/dri/renderD128")
+                .is_ok()
+    })
+}
+
+fn read_proc_net_bytes() -> (u64, u64) {
+    let Ok(raw) = fs::read_to_string("/proc/net/dev") else {
+        return (0, 0);
+    };
+    let mut tun_pair: Option<(u64, u64)> = None;
+    let mut sum_rx = 0u64;
+    let mut sum_tx = 0u64;
+    for line in raw.lines().skip(2) {
+        let Some((iface, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let iface = iface.trim();
+        if iface == "lo" {
+            continue;
+        }
+        let cols: Vec<u64> = rest
+            .split_whitespace()
+            .filter_map(|v| v.parse::<u64>().ok())
+            .collect();
+        if cols.len() >= 9 {
+            if iface == "tun-p9x" {
+                tun_pair = Some((cols[0], cols[8]));
+            }
+            sum_rx = sum_rx.saturating_add(cols[0]);
+            sum_tx = sum_tx.saturating_add(cols[8]);
+        }
+    }
+    tun_pair.unwrap_or((sum_rx, sum_tx))
+}
+
+fn read_network_metrics(active_streams_kbps: f64) -> serde_json::Value {
+    let (raw_rx, raw_tx) = read_proc_net_bytes();
+    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let Ok(mut st) = net_state().lock() else {
+        return serde_json::json!({
+            "rxBps": 0, "txBps": 0, "peakRxBps": 0, "peakTxBps": 0,
+            "rxBytes": 0, "txBytes": 0, "totalBytes": 0,
+            "ifaceTotalBytes": raw_rx.saturating_add(raw_tx),
+            "activeStreamsKbps": active_streams_kbps,
+        });
+    };
+    let base_rx = *st.session_base_rx.get_or_insert(raw_rx);
+    let base_tx = *st.session_base_tx.get_or_insert(raw_tx);
+    let dt_ms = now_ms.saturating_sub(st.prev_ts_ms);
+    let (rx_bps, tx_bps) = if st.prev_ts_ms > 0 && dt_ms >= 250 {
+        let dt_sec = dt_ms as f64 / 1000.0;
+        let drx = raw_rx.saturating_sub(st.prev_rx) as f64 / dt_sec;
+        let dtx = raw_tx.saturating_sub(st.prev_tx) as f64 / dt_sec;
+        (drx, dtx)
+    } else {
+        (0.0, 0.0)
+    };
+    if rx_bps > st.peak_rx_bps {
+        st.peak_rx_bps = rx_bps;
+    }
+    if tx_bps > st.peak_tx_bps {
+        st.peak_tx_bps = tx_bps;
+    }
+    st.prev_rx = raw_rx;
+    st.prev_tx = raw_tx;
+    st.prev_ts_ms = now_ms;
+
+    let rx_bytes = raw_rx.saturating_sub(base_rx);
+    let tx_bytes = raw_tx.saturating_sub(base_tx);
+    serde_json::json!({
+        "rxBps": rx_bps.round(),
+        "txBps": tx_bps.round(),
+        "peakRxBps": st.peak_rx_bps.round(),
+        "peakTxBps": st.peak_tx_bps.round(),
+        "rxBytes": rx_bytes,
+        "txBytes": tx_bytes,
+        "totalBytes": rx_bytes.saturating_add(tx_bytes),
+        "ifaceTotalBytes": raw_rx.saturating_add(raw_tx),
+        "activeStreamsKbps": active_streams_kbps.round(),
+        "sessionStartedAt": st.started_at,
+    })
+}
+
+fn read_rapidapi_quota_json(quota_path: &Path) -> Option<serde_json::Value> {
+    let snap = p9x_core::RapidApiQuotaStore::new(quota_path.to_path_buf()).snapshot();
+    let (Some(limit), Some(remaining)) = (snap.limit, snap.remaining) else {
+        return None;
+    };
+    let used = limit.saturating_sub(remaining);
+    let pct_left = if limit > 0 {
+        ((remaining as f64 / limit as f64) * 100.0).round()
+    } else {
+        0.0
+    };
+    let eco_mode = remaining < 1500;
+    let updated = snap.updated_at.and_then(|ts| {
+        chrono::DateTime::<chrono::Utc>::from_timestamp(ts as i64, 0).map(|dt| dt.to_rfc3339())
+    });
+    Some(serde_json::json!({
+        "limit": limit,
+        "remaining": remaining,
+        "used": used,
+        "pctLeft": pct_left,
+        "resetEpoch": snap.reset,
+        "updated": updated,
+        "source": snap.source,
+        "ecoMode": eco_mode,
+    }))
+}
+
+/// Reads real Linux CPU %, RAM MB, Swap MB, temperature °C, VAAPI, network, and uptime from `/proc` & `/sys`.
 pub fn read_system_telemetry() -> serde_json::Value {
-    let cpu_pct = read_cpu_percent();
+    let cpu_pct = (read_cpu_percent() * 10.0).round() / 10.0;
     let (mem_total_mb, mem_used_mb, swap_used_mb) = read_mem_info();
     let temp_c = read_thermal_c();
     let uptime_sec = fs::read_to_string("/proc/uptime")
         .ok()
         .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
         .unwrap_or(0.0) as u64;
+    let ram_used_gb = ((mem_used_mb as f64 / 1024.0) * 10.0).round() / 10.0;
+    let ram_total_gb = ((mem_total_mb as f64 / 1024.0) * 10.0).round() / 10.0;
 
     serde_json::json!({
-        "cpuPct": (cpu_pct * 10.0).round() / 10.0,
+        "cpuPct": cpu_pct,
+        "cpuApproxPct": cpu_pct,
         "memTotalMb": mem_total_mb,
         "memUsedMb": mem_used_mb,
+        "ramUsedGb": ram_used_gb,
+        "ramTotalGb": ram_total_gb,
         "memPct": if mem_total_mb > 0 { ((mem_used_mb as f64 / mem_total_mb as f64) * 1000.0).round() / 10.0 } else { 0.0 },
         "swapUsedMb": swap_used_mb,
         "tempC": temp_c,
         "uptimeSec": uptime_sec,
+        "vaapiSupported": detect_vaapi_supported(),
+        "rapidApiQuota": serde_json::Value::Null,
+        "network": read_network_metrics(0.0),
         "runtime": "rust",
     })
+}
+
+/// Enriched telemetry payload including `vaapiSupported`, `rapidApiQuota`, `network`,
+/// `activeStreams`, and cached `vpn` status for SSE `system` and `/api/bootstrap`.
+pub fn read_system_telemetry_for_state(state: &AppState) -> serde_json::Value {
+    let streams = state.streams.list_streams();
+    let active_streams: Vec<_> = streams
+        .iter()
+        .filter(|s| matches!(s.status.as_str(), "running" | "starting" | "checking" | "reconnecting"))
+        .collect();
+    let active_kbps: f64 = active_streams
+        .iter()
+        .map(|s| s.stats.bitrate_kbps as f64)
+        .sum();
+    let mut payload = read_system_telemetry();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("activeStreams".into(), serde_json::json!(active_streams.len()));
+        obj.insert(
+            "rapidApiQuota".into(),
+            read_rapidapi_quota_json(&state.paths.rapidapi_quota_json)
+                .unwrap_or(serde_json::Value::Null),
+        );
+        obj.insert("network".into(), read_network_metrics(active_kbps));
+        if let Ok(vpn_snap) = state.vpn_status_cache.read() {
+            obj.insert("vpn".into(), vpn_snap.clone());
+        }
+    }
+    payload
 }
 
 fn read_cpu_percent() -> f64 {
@@ -104,7 +281,7 @@ fn read_thermal_c() -> Option<f64> {
 pub async fn sse_main(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let init_payload = state.build_bootstrap_payload();
+    let init_payload = state.build_bootstrap_payload_async().await;
     let init_ev = Event::default()
         .event("init")
         .data(serde_json::to_string(&init_payload).unwrap_or_else(|_| "{}".into()));
@@ -134,9 +311,13 @@ pub async fn sse_main(
 pub async fn sse_overlay(
     State(state): State<AppState>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let overlay_config = state.alerts.get_overlay_public_config();
+    let status = state.alerts.get_status_snapshot();
     let init_payload = serde_json::json!({
         "ok": true,
-        "overlayConfig": state.alerts.get_overlay_public_config(),
+        "config": overlay_config,
+        "overlayConfig": overlay_config,
+        "active": status.active,
     });
     let init_ev = Event::default()
         .event("overlay_init")
@@ -352,13 +533,27 @@ pub async fn evaluate_vpn_watchdog_once(state: &AppState) -> serde_json::Value {
 
 /// Spawns all background Tokio schedulers (system telemetry, schedules, analytics flush, warmup/growth/facebook/kids-shorts).
 pub fn spawn_background_tasks(state: AppState) {
-    // 1. System telemetry tick every 3s
+    // 1. System telemetry & active stream_stats tick every 3s
     let st_sys = state.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         loop {
             tick.tick().await;
-            st_sys.bus.emit("system", read_system_telemetry());
+            st_sys
+                .bus
+                .emit("system", read_system_telemetry_for_state(&st_sys));
+            for stream in st_sys.streams.list_streams() {
+                if matches!(stream.status.as_str(), "starting" | "running" | "reconnecting") {
+                    st_sys.bus.emit(
+                        "stream_stats",
+                        serde_json::json!({
+                            "id": stream.id,
+                            "stats": stream.stats,
+                            "monetization": stream.monetization,
+                        }),
+                    );
+                }
+            }
         }
     });
 
@@ -401,6 +596,7 @@ pub fn spawn_background_tasks(state: AppState) {
     // 5. VPN status & watchdog tick (honoring configured check_interval_sec)
     let st_vpn = state.clone();
     tokio::spawn(async move {
+        let _ = st_vpn.refresh_vpn_status_cache().await;
         loop {
             let interval_sec = st_vpn
                 .store
@@ -409,6 +605,7 @@ pub fn spawn_background_tasks(state: AppState) {
                 .check_interval_sec
                 .clamp(20, 300);
             tokio::time::sleep(Duration::from_secs(interval_sec)).await;
+            let _ = st_vpn.refresh_vpn_status_cache().await;
             let _ = evaluate_vpn_watchdog_once(&st_vpn).await;
         }
     });

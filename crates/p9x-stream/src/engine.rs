@@ -711,23 +711,47 @@ pub fn build_dance_ffmpeg_args_for_targets(
     args
 }
 
+fn build_ytdlp_resolve_args(source_url: &str) -> Vec<String> {
+    vec![
+        "--ignore-config".into(),
+        "--no-warnings".into(),
+        "--no-playlist".into(),
+        "--socket-timeout".into(),
+        "10".into(),
+        "-g".into(),
+        "-f".into(),
+        "best[height<=1080][protocol^=http]/best[height<=1080]/best".into(),
+        "--".into(),
+        source_url.to_string(),
+    ]
+}
+
 async fn resolve_restream_input(root: &Path, source_url: &str) -> P9xResult<String> {
     let trimmed = source_url.trim();
     if trimmed.is_empty() {
         return Err(P9xError::BadRequest(
-            "Falta URL fuente (YouTube/Twitch/RTMP/archivo) para el stream.".into(),
+            "Falta URL fuente (YouTube/Twitch/RTMP) para el stream.".into(),
         ));
     }
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("rtmp://")
         || lower.starts_with("rtmps://")
         || lower.starts_with("rtsp://")
-        || Path::new(trimmed).exists()
-        || (lower.starts_with("http")
-            && (lower.ends_with(".m3u8")
-                || lower.ends_with(".mp4")
-                || lower.ends_with(".flv")
-                || lower.ends_with(".ts")))
+    {
+        p9x_core::util::assert_safe_url_with_schemes(trimmed, &["rtmp", "rtmps", "rtsp"])?;
+        return Ok(trimmed.to_string());
+    }
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(P9xError::BadRequest(
+            "Solo se permiten URLs remotas http(s)/rtmp(s)/rtsp válidas (rutas locales prohibidas)."
+                .into(),
+        ));
+    }
+    p9x_core::assert_safe_media_source_url(trimmed)?;
+    if lower.ends_with(".m3u8")
+        || lower.ends_with(".mp4")
+        || lower.ends_with(".flv")
+        || lower.ends_with(".ts")
     {
         return Ok(trimmed.to_string());
     }
@@ -739,17 +763,9 @@ async fn resolve_restream_input(root: &Path, source_url: &str) -> P9xResult<Stri
         "yt-dlp".to_string()
     };
 
+    let ytdlp_args = build_ytdlp_resolve_args(trimmed);
     let mut cmd = Command::new(&bin);
-    cmd.args([
-        "--no-warnings",
-        "--no-playlist",
-        "--socket-timeout",
-        "10",
-        "-g",
-        "-f",
-        "best[height<=1080][protocol^=http]/best[height<=1080]/best",
-        trimmed,
-    ])
+    cmd.args(&ytdlp_args)
     .stdin(Stdio::null())
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
@@ -790,6 +806,7 @@ async fn resolve_restream_input(root: &Path, source_url: &str) -> P9xResult<Stri
             "yt-dlp no devolvió URL de stream reproducible.".into(),
         ));
     }
+    p9x_core::util::assert_safe_url_with_schemes(&resolved, &["http", "https", "rtmp", "rtmps", "rtsp"])?;
     Ok(resolved)
 }
 
@@ -897,6 +914,7 @@ struct SlotEntry {
     stop_requested: Arc<AtomicBool>,
     remote_ended: Arc<AtomicBool>,
     dance_feed: Option<Arc<dyn DanceFeedControl>>,
+    audio_mixer: Option<Arc<crate::audio_mixer::LiveAudioMixer>>,
     donation_file: Option<PathBuf>,
 }
 
@@ -934,6 +952,99 @@ impl StreamManager {
             .read()
             .ok()
             .and_then(|g| g.get(id).map(|s| s.summary.clone()))
+    }
+
+    pub fn attach_audio_mixer(
+        &self,
+        id: &str,
+        mixer: Arc<crate::audio_mixer::LiveAudioMixer>,
+    ) -> bool {
+        if let Ok(mut g) = self.slots.write()
+            && let Some(slot) = g.get_mut(id)
+        {
+            slot.audio_mixer = Some(mixer);
+            return true;
+        }
+        false
+    }
+
+    /// Injects synthesized TTS WAV audio into matching active streams (`stream_id` or `"all"`).
+    /// Returns the exact count of streams that actually received audio or TTS playback commands.
+    pub fn play_tts_on_stream(
+        &self,
+        stream_id: &str,
+        file_path: &Path,
+        volume_pct: u32,
+        duck_music_pct: u32,
+    ) -> usize {
+        if !file_path.is_file() {
+            return 0;
+        }
+        let pcm_opt = crate::audio_mixer::read_wav_pcm16(file_path).map(|mut raw| {
+            let gain = (volume_pct as f32 / 100.0).clamp(0.0, 2.0);
+            if (gain - 1.0).abs() > 0.01 {
+                for chunk in raw.as_chunks_mut::<2>().0 {
+                    let s = i16::from_le_bytes(*chunk) as f32 * gain;
+                    let clamped = s.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                    *chunk = clamped.to_le_bytes();
+                }
+            }
+            raw
+        });
+
+        struct TtsTarget {
+            mixer: Option<Arc<crate::audio_mixer::LiveAudioMixer>>,
+            feed: Option<Arc<dyn DanceFeedControl>>,
+        }
+
+        let targets: Vec<TtsTarget> = {
+            let Ok(g) = self.slots.read() else {
+                return 0;
+            };
+            g.iter()
+                .filter(|(id, slot)| {
+                    let active = matches!(
+                        slot.summary.status.as_str(),
+                        "starting" | "running"
+                    );
+                    active && (stream_id.is_empty() || stream_id == "all" || id.as_str() == stream_id)
+                })
+                .map(|(_id, slot)| TtsTarget {
+                    mixer: slot.audio_mixer.clone(),
+                    feed: slot.dance_feed.clone(),
+                })
+                .collect()
+        };
+
+        let mut delivered = 0usize;
+        for target in targets {
+            let mut sent_this = false;
+            if let (Some(mixer), Some(pcm)) = (target.mixer, pcm_opt.as_ref()) {
+                mixer.push_tts_pcm(pcm);
+                sent_this = true;
+            }
+            if let Some(feed) = target.feed
+                && feed.send_json_command(&serde_json::json!({
+                    "type": "tts_audio",
+                    "path": file_path.to_string_lossy(),
+                    "volumePct": volume_pct,
+                    "duckMusicPct": duck_music_pct,
+                }))
+            {
+                sent_this = true;
+            }
+            if sent_this {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
+    pub fn get_stream_config(&self, id: &str) -> Option<StreamConfig> {
+        self.slots
+            .read()
+            .ok()
+            .and_then(|g| g.get(id).map(|s| s.config.clone()))
     }
 
     pub fn is_slot_using_vpn(&self, id: &str) -> Option<bool> {
@@ -1082,6 +1193,7 @@ impl StreamManager {
                     stop_requested: Arc::clone(&stop_requested),
                     remote_ended: Arc::clone(&remote_ended),
                     dance_feed: None,
+                    audio_mixer: None,
                     donation_file: donation_file.clone(),
                 },
             );
@@ -1535,6 +1647,14 @@ impl StreamManager {
                                 if parse_ffmpeg_stats_line(trimmed, &mut slot.summary.stats) {
                                     let snap = slot.summary.clone();
                                     drop(g);
+                                    mgr_log.bus.emit(
+                                        "stream_stats",
+                                        serde_json::json!({
+                                            "id": snap.id,
+                                            "stats": snap.stats,
+                                            "monetization": snap.monetization,
+                                        }),
+                                    );
                                     if let Ok(v) = serde_json::to_value(&snap) {
                                         mgr_log.bus.emit("stream_status", v);
                                     }
@@ -2016,8 +2136,12 @@ impl StreamManager {
             return Err(P9xError::BadRequest("No se puede eliminar esta pista.".into()));
         }
         let target: PathBuf = self.store.paths().dance_music_dir.join(filename);
-        if target.exists() {
-            fs::remove_file(target)?;
+        if fs::symlink_metadata(&target).is_ok() {
+            let verified = p9x_core::util::ensure_existing_path_within(
+                &self.store.paths().dance_music_dir,
+                &target,
+            )?;
+            fs::remove_file(verified)?;
             Ok(true)
         } else {
             Ok(false)
@@ -2173,5 +2297,33 @@ mod startup_tests {
         assert!(check_frozen_frame(0, 35, 35, 20).is_some());
         assert_eq!(check_frozen_frame(120, 19, 35, 20), None);
         assert!(check_frozen_frame(120, 20, 35, 20).is_some());
+    }
+
+    #[tokio::test]
+    async fn restream_input_blocks_local_files_ssrf_and_hardens_ytdlp_args() {
+        let args = build_ytdlp_resolve_args("https://example.com/watch?v=1");
+        assert!(args.iter().any(|a| a == "--ignore-config"));
+        let sep_pos = args.iter().position(|a| a == "--").expect("missing --");
+        assert_eq!(args.get(sep_pos + 1).map(String::as_str), Some("https://example.com/watch?v=1"));
+
+        let root = std::env::temp_dir();
+        for bad in [
+            "/etc/passwd",
+            "file:///etc/passwd",
+            "--exec=id",
+            "http://[::1]:9090/live.m3u8",
+            "http://[::ffff:127.0.0.1]/live.m3u8",
+            "http://127.0.0.1:9090/live.m3u8",
+            "rtmp://127.0.0.1/live/test",
+            "rtsp://[::1]:8554/stream",
+        ] {
+            let res = resolve_restream_input(&root, bad).await;
+            assert!(res.is_err(), "resolve_restream_input should reject {bad}");
+        }
+
+        let ok = resolve_restream_input(&root, "https://example.com/stream.m3u8")
+            .await
+            .unwrap();
+        assert_eq!(ok, "https://example.com/stream.m3u8");
     }
 }

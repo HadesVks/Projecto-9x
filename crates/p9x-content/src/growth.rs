@@ -807,14 +807,12 @@ pub fn build_vertical_clip_filtergraph(
     }
 
     let mut cur_label = "base".to_string();
-    let clean_hook = strip_non_bmp_for_drawtext(hook_text)
-        .replace('\'', "")
-        .replace(':', "\\:");
+    let clean_hook = escape_drawtext_text(hook_text);
     if !clean_hook.is_empty() {
         let fs = if width <= 720 { 38 } else { 54 };
         let y_pos = if width <= 720 { 130 } else { 190 };
         chain.push(format!(
-            "[{cur_label}]drawtext=fontfile='{FONT_PATH}':text='{clean_hook}':fontsize={fs}:fontcolor=white:borderw=4:bordercolor=black:x=(w-text_w)/2:y={y_pos}[hooked]"
+            "[{cur_label}]drawtext=fontfile='{FONT_PATH}':expansion=none:text='{clean_hook}':fontsize={fs}:fontcolor=white:borderw=4:bordercolor=black:x=(w-text_w)/2:y={y_pos}[hooked]"
         ));
         cur_label = "hooked".to_string();
     }
@@ -839,6 +837,31 @@ pub fn build_vertical_clip_filtergraph(
     }
 
     chain.join(";")
+}
+
+/// Escapes user text for FFmpeg `drawtext` inside single quotes with `expansion=none`,
+/// neutralizing filtergraph delimiters (`\`, `/`, `:`, `;`, `,`, `[`, `]`, `%`, quotes, control chars).
+pub fn escape_drawtext_text(raw: &str) -> String {
+    let cleaned: String = strip_non_bmp_for_drawtext(raw)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut out = String::with_capacity(cleaned.len() + 16);
+    for ch in cleaned.trim().chars() {
+        match ch {
+            '\'' | '"' => {}
+            '\\' => out.push_str("\\\\"),
+            '/' => out.push_str("\\/"),
+            ':' => out.push_str("\\:"),
+            ';' => out.push_str("\\;"),
+            ',' => out.push_str("\\,"),
+            '[' => out.push_str("\\["),
+            ']' => out.push_str("\\]"),
+            '%' => out.push_str("%%"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Optional async trait for video clip discovery (wired by `p9x-server` to `p9x-stream`).
@@ -1107,7 +1130,12 @@ impl GrowthStudio {
             rem.filename
         };
         if !filename.is_empty() {
-            let _ = std::fs::remove_file(self.clips_dir.join(filename));
+            let candidate = self.clips_dir.join(&filename);
+            if let Ok(verified) =
+                p9x_core::util::ensure_existing_path_within(&self.clips_dir, &candidate)
+            {
+                let _ = std::fs::remove_file(verified);
+            }
         }
         self.emit_state();
         Ok(true)
@@ -1629,8 +1657,23 @@ mod tests {
         );
         assert!(fg.contains("boxblur=24:4"));
         assert!(fg.contains("drawtext="));
+        assert!(fg.contains("expansion=none"));
         assert!(fg.contains("drawbox="));
         assert!(fg.contains("[vout]"));
+    }
+
+    #[test]
+    fn drawtext_escape_neutralizes_filtergraph_delimiters() {
+        let escaped = escape_drawtext_text("100% A:B; [0:v]null\\/'\"c");
+        assert!(!escaped.contains('\''));
+        assert!(!escaped.contains('"'));
+        assert!(escaped.contains("%%"));
+        assert!(escaped.contains("\\:"));
+        assert!(escaped.contains("\\;"));
+        assert!(escaped.contains("\\\\"));
+        assert!(escaped.contains("\\/"));
+        assert!(escaped.contains("\\["));
+        assert!(escaped.contains("\\]"));
     }
 
     #[test]

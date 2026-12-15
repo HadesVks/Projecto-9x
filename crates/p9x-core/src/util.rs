@@ -12,8 +12,8 @@ use std::io::Write;
 use std::net::IpAddr;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use url::Url;
+use std::path::{Component, Path, PathBuf};
+use url::{Host, Url};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -142,28 +142,131 @@ pub fn short_id(prefix: &str) -> String {
     format!("{prefix}-{}", &u[..10])
 }
 
+/// Validates a strict identifier slug (`^[a-zA-Z0-9_-]{1,64}$`).
+pub fn validate_safe_slug<'a>(raw: &'a str, label: &str) -> P9xResult<&'a str> {
+    if raw.is_empty()
+        || raw.len() > 64
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(P9xError::BadRequest(format!(
+            "Identificador de {label} inválido."
+        )));
+    }
+    Ok(raw)
+}
+
+/// Ensures an existing filesystem entry (following symlinks) resides strictly within `base_dir`.
+pub fn ensure_existing_path_within(base_dir: &Path, candidate: &Path) -> P9xResult<PathBuf> {
+    let canon_base = fs::canonicalize(base_dir).map_err(|_| {
+        P9xError::BadRequest("Directorio base inválido o inaccesible.".into())
+    })?;
+    let canon_target = fs::canonicalize(candidate).map_err(|_| {
+        P9xError::BadRequest("Ruta objetivo inválida o fuera del directorio permitido.".into())
+    })?;
+    if !canon_target.starts_with(&canon_base) || canon_target == canon_base {
+        return Err(P9xError::BadRequest(
+            "Ruta fuera del directorio permitido.".into(),
+        ));
+    }
+    Ok(canon_target)
+}
+
+/// Ensures a target path (which may not exist yet) stays within `base_dir` without `..` or
+/// symlink escapes through any existing ancestor.
+pub fn ensure_path_within_for_write(base_dir: &Path, candidate: &Path) -> P9xResult<PathBuf> {
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(P9xError::BadRequest(
+            "Ruta inválida: no se permiten segmentos '..'.".into(),
+        ));
+    }
+    fs::create_dir_all(base_dir)?;
+    let canon_base = fs::canonicalize(base_dir)?;
+
+    if fs::symlink_metadata(candidate).is_ok() {
+        return ensure_existing_path_within(&canon_base, candidate);
+    }
+
+    let mut tail_parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = candidate;
+    while fs::symlink_metadata(cur).is_err() {
+        let name = cur.file_name().ok_or_else(|| {
+            P9xError::BadRequest("Ruta fuera del directorio permitido.".into())
+        })?;
+        tail_parts.push(name.to_os_string());
+        cur = cur.parent().ok_or_else(|| {
+            P9xError::BadRequest("Ruta fuera del directorio permitido.".into())
+        })?;
+    }
+    let canon_ancestor = fs::canonicalize(cur).map_err(|_| {
+        P9xError::BadRequest("Directorio padre inválido.".into())
+    })?;
+    if !canon_ancestor.starts_with(&canon_base) {
+        return Err(P9xError::BadRequest(
+            "Ruta fuera del directorio permitido.".into(),
+        ));
+    }
+    let mut resolved = canon_ancestor;
+    for part in tail_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+    if !resolved.starts_with(&canon_base) || resolved == canon_base {
+        return Err(P9xError::BadRequest(
+            "Ruta fuera del directorio permitido.".into(),
+        ));
+    }
+    Ok(resolved)
+}
+
 /// SSRF guard rejecting private/loopback/link-local hosts for remote media imports.
 pub fn assert_safe_media_source_url(raw_url: &str) -> P9xResult<Url> {
+    assert_safe_url_with_schemes(raw_url, &["http", "https"])
+}
+
+/// SSRF guard for URLs restricted to an explicit scheme allowlist (e.g. `http`/`https`/`rtmp`).
+pub fn assert_safe_url_with_schemes(raw_url: &str, allowed_schemes: &[&str]) -> P9xResult<Url> {
     let parsed = Url::parse(raw_url.trim())?;
-    match parsed.scheme() {
-        "http" | "https" => {}
-        s => {
-            return Err(P9xError::BadRequest(format!(
-                "Esquema de URL no permitido: {s}"
-            )));
+    if !allowed_schemes.contains(&parsed.scheme()) {
+        return Err(P9xError::BadRequest(format!(
+            "Esquema de URL no permitido: {}",
+            parsed.scheme()
+        )));
+    }
+    match parsed.host() {
+        Some(Host::Ipv4(v4)) => {
+            if is_non_public_ip(IpAddr::V4(v4)) {
+                return Err(P9xError::BadRequest("IP privada/local no permitida".into()));
+            }
         }
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| P9xError::BadRequest("URL sin host válido".into()))?
-        .to_ascii_lowercase();
-    if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
-        return Err(P9xError::BadRequest("Host local no permitido".into()));
-    }
-    if let Ok(ip) = host.parse::<IpAddr>()
-        && is_non_public_ip(ip)
-    {
-        return Err(P9xError::BadRequest("IP privada/local no permitida".into()));
+        Some(Host::Ipv6(v6)) => {
+            if is_non_public_ip(IpAddr::V6(v6)) {
+                return Err(P9xError::BadRequest("IP privada/local no permitida".into()));
+            }
+        }
+        Some(Host::Domain(raw_dom)) => {
+            let host = raw_dom.trim_end_matches('.').to_ascii_lowercase();
+            if host.is_empty()
+                || host == "localhost"
+                || host.ends_with(".localhost")
+                || host.ends_with(".local")
+                || host.ends_with(".internal")
+            {
+                return Err(P9xError::BadRequest("Host local no permitido".into()));
+            }
+            let unbracketed = host.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = unbracketed.parse::<IpAddr>()
+                && is_non_public_ip(ip)
+            {
+                return Err(P9xError::BadRequest("IP privada/local no permitida".into()));
+            }
+        }
+        None => {
+            return Err(P9xError::BadRequest("URL sin host válido".into()));
+        }
     }
     Ok(parsed)
 }
@@ -185,6 +288,12 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
                 || v6.is_multicast()
                 || (v6.segments()[0] & 0xfe00) == 0xfc00
                 || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
+                || v6
+                    .to_ipv4()
+                    .is_some_and(|v4| is_non_public_ip(IpAddr::V4(v4)))
         }
     }
 }
@@ -411,6 +520,9 @@ pub fn verify_pin_scrypt(pin: &str, salt: &str, expected_hash_hex: &str) -> bool
     constant_time_eq(computed.as_bytes(), expected_hash_hex.as_bytes())
 }
 
+pub const SESSION_TTL_SECS: i64 = 7 * 24 * 3600;
+const SESSION_FUTURE_SKEW_SECS: i64 = 300;
+
 pub fn sign_session_token(secret: &str, payload: &str) -> P9xResult<String> {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
         .map_err(|e| P9xError::Internal(format!("hmac init: {e}")))?;
@@ -429,6 +541,35 @@ pub fn verify_session_token(secret: &str, token: &str) -> Option<String> {
     }
 }
 
+/// Parses issued-at unix timestamp from `admin:<iat>` or `admin:<iat>:<nonce>`.
+pub fn parse_session_issued_at(payload: &str) -> Option<i64> {
+    let mut parts = payload.split(':');
+    let subject = parts.next()?;
+    if subject != "admin" {
+        return None;
+    }
+    let iat_raw = parts.next()?;
+    iat_raw.parse::<i64>().ok()
+}
+
+/// Verifies HMAC signature and enforces TTL expiration (`now_ts - iat <= ttl_secs`).
+pub fn verify_session_token_with_expiry(
+    secret: &str,
+    token: &str,
+    now_ts: i64,
+    ttl_secs: i64,
+) -> Option<(String, i64)> {
+    let payload = verify_session_token(secret, token)?;
+    let iat = parse_session_issued_at(&payload)?;
+    if iat > now_ts + SESSION_FUTURE_SKEW_SECS {
+        return None;
+    }
+    if now_ts.saturating_sub(iat) > ttl_secs {
+        return None;
+    }
+    Some((payload, iat))
+}
+
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -443,7 +584,10 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 #[cfg(test)]
 mod netscape_tests {
-    use super::parse_cookies_input;
+    use super::{
+        SESSION_TTL_SECS, assert_safe_media_source_url, parse_cookies_input, sign_session_token,
+        verify_session_token_with_expiry,
+    };
 
     #[test]
     fn preserves_http_only_netscape_domains() {
@@ -452,5 +596,45 @@ mod netscape_tests {
         assert_eq!(cookies.len(), 1);
         assert_eq!(cookies[0].domain, ".example.test");
         assert!(cookies[0].http_only && cookies[0].secure);
+    }
+
+    #[test]
+    fn ssrf_guard_blocks_ipv6_loopback_mapped_link_local_and_ula() {
+        for bad in [
+            "http://[::1]:9090/api/bootstrap",
+            "http://[::ffff:127.0.0.1]/secret",
+            "http://[::ffff:10.0.0.8]/internal",
+            "http://[::ffff:169.254.169.254]/latest/meta-data",
+            "http://[fe80::1]/",
+            "http://[fc00::1]/",
+            "http://[fd12:3456::1]/",
+            "http://[::]/",
+            "http://localhost./api",
+            "http://foo.localhost/api",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                assert_safe_media_source_url(bad).is_err(),
+                "SSRF guard should block {bad}"
+            );
+        }
+        assert!(assert_safe_media_source_url("https://example.com/live.m3u8").is_ok());
+    }
+
+    #[test]
+    fn session_token_enforces_expiry_and_future_skew() {
+        let now = 1_750_000_000i64;
+        let fresh = sign_session_token("sec", &format!("admin:{now}:abc")).unwrap();
+        assert!(verify_session_token_with_expiry("sec", &fresh, now + 60, SESSION_TTL_SECS).is_some());
+
+        let expired = sign_session_token(
+            "sec",
+            &format!("admin:{}:abc", now - SESSION_TTL_SECS - 10),
+        )
+        .unwrap();
+        assert!(verify_session_token_with_expiry("sec", &expired, now, SESSION_TTL_SECS).is_none());
+
+        let future = sign_session_token("sec", &format!("admin:{}:abc", now + 3600)).unwrap();
+        assert!(verify_session_token_with_expiry("sec", &future, now, SESSION_TTL_SECS).is_none());
     }
 }

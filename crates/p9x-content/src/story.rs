@@ -527,6 +527,7 @@ pub async fn render_story_video(
             speed: Some(1.04),
             instruct: None,
             lang: Some("es".to_string()),
+            ..Default::default()
         })
         .await?;
     std::fs::write(&voice_wav, &tts_bytes)?;

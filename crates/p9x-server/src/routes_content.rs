@@ -192,6 +192,24 @@ async fn cdrama_list_parts(
     Ok(Json(serde_json::json!({ "ok": true, "id": id, "parts": parts })))
 }
 
+fn cdrama_series_reply(state: &AppState, item: Option<serde_json::Value>) -> Json<serde_json::Value> {
+    let ingesting = state
+        .cdrama_ingest
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| serde_json::json!({ "running": false }));
+    let mut payload = serde_json::json!({
+        "ok": true,
+        "success": true,
+        "series": state.cdrama.list_series(),
+        "ingesting": ingesting,
+    });
+    if let Some(val) = item {
+        payload["item"] = val;
+    }
+    Json(payload)
+}
+
 async fn cdrama_reanalyze(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -201,8 +219,8 @@ async fn cdrama_reanalyze(
         .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
     let mode = body.get("mode").and_then(|v| v.as_str());
     let suspense = body.get("suspenseLevel").and_then(|v| v.as_str());
-    let series = state.cdrama.reanalyze_series(&id, mode, suspense).await?;
-    Ok(Json(serde_json::json!({ "ok": true, "series": series })))
+    let updated = state.cdrama.reanalyze_series(&id, mode, suspense).await?;
+    Ok(cdrama_series_reply(&state, serde_json::to_value(updated).ok()))
 }
 
 async fn cdrama_settings(
@@ -218,10 +236,10 @@ async fn cdrama_settings(
     let suspense = body.get("suspenseLevel").and_then(|v| v.as_str());
     let engine = body.get("renderEngine").and_then(|v| v.as_str());
     let burn_subs = body.get("burnSubs").and_then(|v| v.as_bool());
-    let series = state
+    let updated = state
         .cdrama
         .update_settings(&id, clip_sec, speed, mode, suspense, engine, burn_subs)?;
-    Ok(Json(serde_json::json!({ "ok": true, "series": series })))
+    Ok(cdrama_series_reply(&state, serde_json::to_value(updated).ok()))
 }
 
 async fn cdrama_assign(
@@ -232,8 +250,8 @@ async fn cdrama_assign(
     let _guard = state.cdrama_operation.try_lock()
         .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
     let handle = body.get("targetHandle").and_then(|v| v.as_str()).unwrap_or("");
-    let series = state.cdrama.assign_series(&id, handle)?;
-    Ok(Json(serde_json::json!({ "ok": true, "series": series })))
+    let updated = state.cdrama.assign_series(&id, handle)?;
+    Ok(cdrama_series_reply(&state, serde_json::to_value(updated).ok()))
 }
 
 async fn cdrama_set_part(
@@ -243,9 +261,18 @@ async fn cdrama_set_part(
 ) -> ApiResult<Json<serde_json::Value>> {
     let _guard = state.cdrama_operation.try_lock()
         .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
-    let part = body.get("part").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
-    let series = state.cdrama.set_next_part(&id, part)?;
-    Ok(Json(serde_json::json!({ "ok": true, "series": series })))
+    let raw_part = body.get("nextPart").or_else(|| body.get("part"));
+    let part = match raw_part {
+        Some(v) => v
+            .as_u64()
+            .filter(|n| *n >= 1)
+            .ok_or_else(|| P9xError::BadRequest("El número de episodio 'nextPart' debe ser un entero >= 1.".into()))?,
+        None => {
+            return Err(P9xError::BadRequest("Falta el parámetro 'nextPart' (>= 1).".into()).into());
+        }
+    } as usize;
+    let updated = state.cdrama.set_next_part(&id, part)?;
+    Ok(cdrama_series_reply(&state, serde_json::to_value(updated).ok()))
 }
 
 async fn cdrama_preview(
@@ -290,8 +317,8 @@ async fn cdrama_activate(
 ) -> ApiResult<Json<serde_json::Value>> {
     let _guard = state.cdrama_operation.try_lock()
         .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
-    let series = state.cdrama.activate_series(&id)?;
-    Ok(Json(serde_json::json!({ "ok": true, "series": series })))
+    let updated = state.cdrama.activate_series(&id)?;
+    Ok(cdrama_series_reply(&state, serde_json::to_value(updated).ok()))
 }
 
 async fn cdrama_delete(
@@ -300,8 +327,10 @@ async fn cdrama_delete(
 ) -> ApiResult<Json<serde_json::Value>> {
     let _guard = state.cdrama_operation.try_lock()
         .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
-    state.cdrama.delete_series(&id)?;
-    Ok(Json(serde_json::json!({ "ok": true })))
+    if !state.cdrama.delete_series(&id)? {
+        return Err(P9xError::NotFound("Serie C-Drama no encontrada.".into()).into());
+    }
+    Ok(cdrama_series_reply(&state, None))
 }
 
 async fn growth_global_pause(
@@ -330,16 +359,45 @@ async fn growth_add_target(
     State(state): State<AppState>,
     Json(mut target): Json<GrowthTarget>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    if target.id.is_empty() {
+    if target.id.trim().is_empty() {
         target.id = short_id("gt");
+    } else {
+        target.id = target.id.trim().to_string();
     }
-    let saved = target.clone();
-    state.store.update_config(|cfg| {
-        cfg.growth_targets.push(target);
-        Ok(())
+    if let Some(promo) = target.extra.get("promoEnabled").and_then(|v| v.as_bool()) {
+        target
+            .extra
+            .insert("promoteInLive".into(), serde_json::json!(promo));
+    }
+    let saved = state.store.update_config(|cfg| {
+        if let Some(existing) = cfg.growth_targets.iter_mut().find(|x| x.id == target.id) {
+            // Merge autopilot keys when updating an existing campaign so cooldown/status aren't lost
+            if let (Some(dst), Some(src)) = (
+                existing.autopilot.as_object().cloned(),
+                target.autopilot.as_object(),
+            ) {
+                let mut merged = dst;
+                for (k, v) in src {
+                    merged.insert(k.clone(), v.clone());
+                }
+                target.autopilot = serde_json::Value::Object(merged);
+            } else if target.autopilot.is_null() && !existing.autopilot.is_null() {
+                target.autopilot = existing.autopilot.clone();
+            }
+            *existing = target.clone();
+            Ok(existing.clone())
+        } else {
+            cfg.growth_targets.push(target.clone());
+            Ok(target)
+        }
     })?;
     state.growth.emit_state();
-    Ok(Json(serde_json::json!({ "ok": true, "target": saved })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "target": saved,
+        "targets": state.growth.get_state_snapshot()["targets"],
+    })))
 }
 
 async fn growth_patch_target(
@@ -347,25 +405,64 @@ async fn growth_patch_target(
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let obj = body
+        .as_object()
+        .ok_or_else(|| P9xError::BadRequest("El payload debe ser un objeto JSON.".into()))?;
+    if let Some(v) = obj.get("followersAbsolute")
+        && v.as_u64().is_none()
+    {
+        return Err(
+            P9xError::BadRequest("'followersAbsolute' debe ser un entero >= 0.".into()).into(),
+        );
+    }
+    if let Some(v) = obj.get("promoEnabled")
+        && !v.is_boolean()
+    {
+        return Err(P9xError::BadRequest("'promoEnabled' debe ser booleano.".into()).into());
+    }
     let updated = state.store.update_config(|cfg| {
         let t = cfg
             .growth_targets
             .iter_mut()
             .find(|x| x.id == id)
             .ok_or_else(|| P9xError::NotFound("Target no encontrado".into()))?;
-        if let Some(n) = body.get("name").and_then(|v| v.as_str()) {
+        if let Some(n) = obj.get("name").and_then(|v| v.as_str()) {
             t.name = n.into();
         }
-        if let Some(n) = body.get("niche").and_then(|v| v.as_str()) {
+        if let Some(h) = obj.get("handle").and_then(|v| v.as_str()) {
+            t.handle = h.into();
+        }
+        if let Some(a) = obj.get("accountId").and_then(|v| v.as_str()) {
+            t.account_id = a.into();
+        }
+        if let Some(n) = obj.get("niche").and_then(|v| v.as_str()) {
             t.niche = n.into();
         }
-        if let Some(g) = body.get("goalFollowers").and_then(|v| v.as_u64()) {
+        if let Some(g) = obj.get("goalFollowers").and_then(|v| v.as_u64()) {
             t.goal_followers = g;
+        }
+        if let Some(abs_f) = obj
+            .get("followersAbsolute")
+            .or_else(|| obj.get("currentFollowers"))
+            .and_then(|v| v.as_u64())
+        {
+            t.current_followers = abs_f;
+        }
+        if let Some(promo) = obj.get("promoEnabled").and_then(|v| v.as_bool()) {
+            t.extra
+                .insert("promoEnabled".into(), serde_json::json!(promo));
+            t.extra
+                .insert("promoteInLive".into(), serde_json::json!(promo));
         }
         Ok(t.clone())
     })?;
     state.growth.emit_state();
-    Ok(Json(serde_json::json!({ "ok": true, "target": updated })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "target": updated,
+        "targets": state.growth.get_state_snapshot()["targets"],
+    })))
 }
 
 async fn growth_delete_target(
@@ -471,17 +568,53 @@ async fn growth_patch_autopilot(
     Path(id): Path<String>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    let patch = body
+        .as_object()
+        .ok_or_else(|| P9xError::BadRequest("El payload de autopilot debe ser un objeto JSON.".into()))?;
+    for (key, min_val) in [("intervalMinutes", 1u64), ("maxPerDay", 1u64), ("intervalHours", 1u64)] {
+        if let Some(val) = patch.get(key)
+            && !val.is_null()
+            && val.as_u64().is_none_or(|n| n < min_val)
+        {
+            return Err(P9xError::BadRequest(format!(
+                "El campo '{key}' de autopilot debe ser un entero >= {min_val}."
+            ))
+            .into());
+        }
+    }
+    for bool_key in ["enabled", "autoUpload", "reviewOnly"] {
+        if let Some(val) = patch.get(bool_key)
+            && !val.is_boolean()
+        {
+            return Err(P9xError::BadRequest(format!(
+                "El campo '{bool_key}' de autopilot debe ser booleano."
+            ))
+            .into());
+        }
+    }
     let updated = state.store.update_config(|cfg| {
         let t = cfg
             .growth_targets
             .iter_mut()
             .find(|x| x.id == id)
             .ok_or_else(|| P9xError::NotFound("Target no encontrado".into()))?;
-        t.autopilot = body.clone();
+        if !t.autopilot.is_object() {
+            t.autopilot = serde_json::json!({});
+        }
+        if let Some(dst) = t.autopilot.as_object_mut() {
+            for (k, v) in patch {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
         Ok(t.clone())
     })?;
     state.growth.emit_state();
-    Ok(Json(serde_json::json!({ "ok": true, "target": updated })))
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "success": true,
+        "target": updated,
+        "targets": state.growth.get_state_snapshot()["targets"],
+    })))
 }
 
 async fn growth_run_now(
@@ -1455,7 +1588,7 @@ async fn fb_delete_campaign(
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let deleted = state.facebook.delete_campaign(&id)?;
-    Ok(Json(serde_json::json!({ "ok": true, "deleted": deleted })))
+    Ok(fb_reply(&state, "deleted", serde_json::json!(deleted)))
 }
 
 async fn fb_run_campaign(
@@ -1470,7 +1603,7 @@ async fn fb_sync_followers(
     Path(id): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let res = state.facebook.sync_page_followers(&id).await?;
-    Ok(Json(serde_json::to_value(res).unwrap_or_default()))
+    Ok(fb_reply(&state, "sync", serde_json::to_value(res).unwrap_or_default()))
 }
 
 async fn fb_upload_clip(

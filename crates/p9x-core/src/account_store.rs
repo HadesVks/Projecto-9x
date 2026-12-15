@@ -641,15 +641,63 @@ impl AccountStore {
         Ok(res)
     }
 
-    pub fn account_cookies_abs_path(&self, account: &Account) -> PathBuf {
-        if !account.cookies_file.trim().is_empty() {
-            let p = PathBuf::from(&account.cookies_file);
-            if p.is_absolute() {
-                return p;
-            }
-            return self.paths.root.join(p);
+    fn validate_account_id(id: &str) -> P9xResult<&str> {
+        let trimmed = id.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 64
+            || trimmed.starts_with('.')
+            || trimmed.contains("..")
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return Err(P9xError::BadRequest(
+                "ID de cuenta inválido (no se permiten rutas ni '..').".into(),
+            ));
         }
-        self.paths.account_cookies_path(&account.id)
+        Ok(trimmed)
+    }
+
+    fn sanitize_id_fallback(id: &str) -> String {
+        let s: String = id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .take(48)
+            .collect();
+        if s.is_empty() { "invalid".into() } else { s }
+    }
+
+    fn resolve_scoped_tiktok_path(&self, raw: &str, label: &str) -> P9xResult<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(P9xError::BadRequest(format!("Ruta de {label} inválida.")));
+        }
+        let p = PathBuf::from(trimmed);
+        if p.components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(P9xError::BadRequest(format!(
+                "Ruta de {label} inválida: no se permite '..'."
+            )));
+        }
+        let candidate = if p.is_absolute() {
+            p
+        } else {
+            self.paths.root.join(p)
+        };
+        crate::util::ensure_path_within_for_write(&self.paths.tiktok_dir, &candidate)
+    }
+
+    pub fn account_cookies_abs_path(&self, account: &Account) -> PathBuf {
+        if !account.cookies_file.trim().is_empty()
+            && let Ok(safe) = self.resolve_scoped_tiktok_path(&account.cookies_file, "cookies")
+        {
+            return safe;
+        }
+        let safe_id = Self::validate_account_id(&account.id)
+            .map(str::to_owned)
+            .unwrap_or_else(|_| Self::sanitize_id_fallback(&account.id));
+        self.paths.account_cookies_path(&safe_id)
     }
 
     pub fn account_streamlabs_abs_path(&self, account: &Account) -> PathBuf {
@@ -659,24 +707,40 @@ impl AccountStore {
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
+            && let Ok(safe) = self.resolve_scoped_tiktok_path(rel, "streamlabsFile")
         {
-            let p = PathBuf::from(rel);
-            if p.is_absolute() {
-                return p;
-            }
-            return self.paths.root.join(p);
+            return safe;
         }
+        let safe_id = Self::validate_account_id(&account.id)
+            .map(str::to_owned)
+            .unwrap_or_else(|_| Self::sanitize_id_fallback(&account.id));
         self.paths
             .tiktok_accounts_dir
-            .join(&account.id)
+            .join(safe_id)
             .join("streamlabs.json")
     }
 
     /// Ensures a `0600` `tiktok/accounts/{id}/streamlabs.json` file exists for `p9x-vpnd`
     /// (`--token-file`) when the account holds a Streamlabs OAuth token.
     pub fn ensure_streamlabs_token_file(&self, account: &Account) -> P9xResult<Option<PathBuf>> {
+        let safe_id = Self::validate_account_id(&account.id)?;
+        let abs_path = if let Some(rel) = account
+            .extra
+            .get("streamlabsFile")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            self.resolve_scoped_tiktok_path(rel, "streamlabsFile")?
+        } else {
+            let default_path = self
+                .paths
+                .tiktok_accounts_dir
+                .join(safe_id)
+                .join("streamlabs.json");
+            crate::util::ensure_path_within_for_write(&self.paths.tiktok_dir, &default_path)?
+        };
         let token = account.streamlabs_token.trim();
-        let abs_path = self.account_streamlabs_abs_path(account);
         if !token.is_empty() {
             let payload = serde_json::json!({ "oauth_token": token });
             atomic_write_json(&abs_path, &payload, Some(0o600))?;
@@ -733,17 +797,33 @@ impl AccountStore {
             };
             acc.id = short_id(&format!("acc-{plat}"));
         }
+        acc.id = Self::validate_account_id(&acc.id)?.to_string();
+        if !acc.cookies_file.trim().is_empty() {
+            let _ = self.resolve_scoped_tiktok_path(&acc.cookies_file, "cookiesFile")?;
+        }
+        if let Some(rel) = acc
+            .extra
+            .get("streamlabsFile")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = self.resolve_scoped_tiktok_path(rel, "streamlabsFile")?;
+        }
         if let Some(raw) = cookies_raw
             && !raw.trim().is_empty()
         {
             let parsed = parse_cookies_input(raw, ".tiktok.com")?;
-            let abs_path = self.paths.account_cookies_path(&acc.id);
+            let abs_path = crate::util::ensure_path_within_for_write(
+                &self.paths.tiktok_dir,
+                &self.paths.account_cookies_path(&acc.id),
+            )?;
             atomic_write_json(&abs_path, &parsed, Some(0o600))?;
             acc.cookies_file = format!("tiktok/accounts/{}/cookies.json", acc.id);
         }
         if !acc.streamlabs_token.trim().is_empty() {
             let rel = format!("tiktok/accounts/{}/streamlabs.json", acc.id);
-            let abs_path = self.paths.root.join(&rel);
+            let abs_path = self.resolve_scoped_tiktok_path(&rel, "streamlabsFile")?;
             let payload = serde_json::json!({ "oauth_token": acc.streamlabs_token.trim() });
             atomic_write_json(&abs_path, &payload, Some(0o600))?;
             acc.extra
@@ -946,9 +1026,27 @@ impl AccountStore {
     }
 
     pub fn export_config_json(&self) -> serde_json::Value {
+        let mut safe_cfg = self.snapshot();
+        safe_cfg.security.pin_salt.clear();
+        safe_cfg.security.pin_hash.clear();
+        safe_cfg.security.session_secret.clear();
+        redact_secret_map(&mut safe_cfg.security.extra);
+
+        safe_cfg.alerts_config.euler_sign_api_key.clear();
+        redact_secret_map(&mut safe_cfg.alerts_config.extra);
+
+        for acc in &mut safe_cfg.accounts {
+            acc.stream_key.clear();
+            acc.streamlabs_token.clear();
+            redact_secret_map(&mut acc.extra);
+        }
+        redact_secret_map(&mut safe_cfg.last_config);
+        redact_secret_map(&mut safe_cfg.extra);
+
         serde_json::json!({
             "exportedAt": Utc::now().to_rfc3339(),
-            "config": self.snapshot(),
+            "redacted": true,
+            "config": safe_cfg,
         })
     }
 
@@ -957,6 +1055,51 @@ impl AccountStore {
             *cfg = incoming;
             Ok(())
         })
+    }
+}
+
+fn is_sensitive_export_key(key: &str) -> bool {
+    let low = key.to_ascii_lowercase();
+    low.contains("secret")
+        || low.contains("token")
+        || low.contains("password")
+        || low.contains("apikey")
+        || low.contains("api_key")
+        || low.contains("streamkey")
+        || low.contains("stream_key")
+        || low.contains("pinhash")
+        || low.contains("pinsalt")
+        || low.contains("cookie")
+        || low.contains("authorization")
+}
+
+fn redact_secret_value(val: &mut serde_json::Value) {
+    match val {
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_sensitive_export_key(k) {
+                    *v = serde_json::Value::String(String::new());
+                } else {
+                    redact_secret_value(v);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_secret_value(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn redact_secret_map(map: &mut HashMap<String, serde_json::Value>) {
+    for (k, v) in map.iter_mut() {
+        if is_sensitive_export_key(k) {
+            *v = serde_json::Value::String(String::new());
+        } else {
+            redact_secret_value(v);
+        }
     }
 }
 
@@ -1220,5 +1363,79 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(tts_vec.blocked_words, vec!["uno", "dos"]);
+    }
+
+    #[test]
+    fn account_store_blocks_path_traversal_and_redacts_config_export() {
+        let root = std::env::temp_dir().join(short_id("p9x-acc-sec"));
+        let paths = AppPaths::new(&root);
+        let store = AccountStore::load(paths).unwrap();
+
+        // 1. Traversal in id
+        let bad_id = Account {
+            id: "../outside".into(),
+            name: "Bad".into(),
+            platform: "tiktok".into(),
+            ..Default::default()
+        };
+        assert!(store.upsert_account(bad_id, None).is_err());
+
+        // 2. Traversal in cookiesFile
+        let bad_cookies = Account {
+            id: "acc-ok-1".into(),
+            cookies_file: "../../etc/passwd".into(),
+            ..Default::default()
+        };
+        assert!(store.upsert_account(bad_cookies, None).is_err());
+
+        // 3. External absolute path in streamlabsFile
+        let mut bad_sl = Account {
+            id: "acc-ok-2".into(),
+            streamlabs_token: "tok-secret".into(),
+            ..Default::default()
+        };
+        bad_sl
+            .extra
+            .insert("streamlabsFile".into(), json!("/tmp/evil_streamlabs.json"));
+        assert!(store.upsert_account(bad_sl.clone(), None).is_err());
+        assert!(store.ensure_streamlabs_token_file(&bad_sl).is_err());
+        assert!(!std::path::Path::new("/tmp/evil_streamlabs.json").exists());
+
+        // 4. Redaction in export_config_json
+        store.set_pin(Some("9876")).unwrap();
+        let _ = store.session_secret().unwrap();
+        let mut acc = Account {
+            id: "acc-safe".into(),
+            name: "Safe".into(),
+            platform: "tiktok".into(),
+            stream_key: "live_super_secret_key".into(),
+            streamlabs_token: "sl_oauth_secret".into(),
+            ..Default::default()
+        };
+        acc.extra
+            .insert("fbAccessToken".into(), json!("fb_token_secret"));
+        store.upsert_account(acc, None).unwrap();
+        store
+            .update_config(|cfg| {
+                cfg.alerts_config.euler_sign_api_key = "euler_secret_key".into();
+                Ok(())
+            })
+            .unwrap();
+
+        let exported = store.export_config_json();
+        let dumped = exported.to_string();
+        for leaked in [
+            "live_super_secret_key",
+            "sl_oauth_secret",
+            "fb_token_secret",
+            "euler_secret_key",
+        ] {
+            assert!(!dumped.contains(leaked), "export leaked secret: {leaked}");
+        }
+        assert_eq!(exported["config"]["security"]["pinHash"], "");
+        assert_eq!(exported["config"]["security"]["pinSalt"], "");
+        assert_eq!(exported["config"]["security"]["sessionSecret"], "");
+
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -517,34 +517,51 @@ describe('Refactor & Bugfix Regressions', () => {
         mixer.stop();
       }
 
-      // Verifica generador .bat Windows con --crop916, GPU fallback, límite de línea cmd.exe y decode C# válido
+      // Verifica generador .bat Windows con captura completa, GPU fallback, límite de línea cmd.exe y decode C# válido
       const batCrop = buildWindowsLauncherBat('10.0.0.3', 19550, '109216433193290', { layout: 'vertical_crop', quality: '720p30' });
       const batLines = batCrop.split('\r\n');
       assert.ok(batLines.every((l) => l.length <= 2048), 'Todas las líneas del .bat deben ser <= 2048 chars para evitar error CS2001 en cmd.exe');
       const b64Joined = batLines
-        .map((l) => l.match(/^[>]{1,2}\s+"%GRAB_DIR%\\p9x_grab_v5\.b64"\s+echo\((.+)$/))
+        .map((l) => l.match(/^[>]{1,2}\s+"%GRAB_DIR%\\p9x_grab_v8\.b64"\s+echo\((.+)$/))
         .filter(Boolean)
         .map((m) => m[1])
         .join('');
       const decodedCs = Buffer.from(b64Joined, 'base64').toString('utf8');
       assert.match(decodedCs, /public class P9xGrab/);
-      assert.match(decodedCs, /--crop916/);
+      assert.match(decodedCs, /EnumWindows\(/);
+      assert.match(decodedCs, /HasImage\(buf\)/);
+      assert.match(decodedCs, /ShowWindowAsync\(hwnd, 4\)/);
       assert.match(decodedCs, /GetProcessesByName\("RobloxPlayerBeta"\)/);
       assert.doesNotMatch(decodedCs, /GetProcessesByName\("RobloxStudioBeta"\)/);
       assert.match(decodedCs, /SendAntiAfkPulse/);
       assert.match(decodedCs, /SendInput/);
       assert.match(decodedCs, /SetThreadExecutionState/);
       assert.match(decodedCs, /0x7E/);
-      assert.match(batCrop, /p9x_grab_v5\.exe/);
-      assert.match(batCrop, /--probe --crop916 720 1280/);
+      assert.match(batCrop, /p9x_grab_v8\.exe/);
+      assert.match(batCrop, /--probe %CAP_EDGE%/);
+      assert.match(batCrop, /CAP_EDGE=1280/);
+      assert.match(batCrop, /CAP_RATE=3500k/);
       assert.match(batCrop, /h264_nvenc/);
       assert.match(batCrop, /:check_probe/);
       assert.match(batCrop, /Cambiando encoder/);
       assert.match(batCrop, /-mpegts_flags \+resend_headers -muxdelay 0 -f mpegts/);
-      assert.match(batCrop, /\?tcp_nodelay=1/);
+      assert.match(batCrop, /HADES_LAN=10\.0\.0\.8/);
+      assert.match(batCrop, /HADES_TAILSCALE=100\.109\.45\.25/);
+      assert.match(batCrop, /--route %HADES_PORT% %HADES_LAN% %HADES_TAILSCALE%/);
+      assert.match(batCrop, /CAP_RATE_RECOVERY=2500k/);
+      assert.match(batCrop, /ROUTE_RETRY=tailscale/);
+      assert.match(batCrop, /if not defined ROUTE_RETRY goto route_ready/);
+      assert.match(batCrop, /-rw_timeout 4500000/);
+      assert.match(batCrop, /\?tcp_nodelay=1&timeout=4500000/);
 
       const batWide = buildWindowsLauncherBat('10.0.0.3', 19550, '109216433193290', { layout: 'horizontal', quality: '720p30' });
-      assert.doesNotMatch(batWide, /--probe --crop916/);
+      assert.equal(batWide, batCrop, 'El encuadre se decide al iniciar el directo en el panel');
+      const bat1080 = buildWindowsLauncherBat('10.0.0.3', 19550, '109216433193290', { quality: '1080p30' });
+      assert.match(bat1080, /CAP_EDGE=1920/);
+      assert.match(bat1080, /CAP_RATE=6000k/);
+      const bat480 = buildWindowsLauncherBat('10.0.0.3', 19550, '109216433193290', { quality: '480p30' });
+      assert.match(bat480, /CAP_EDGE=854/);
+      assert.match(bat480, /CAP_RATE=2000k/);
 
       await rlPass.destroy();
       await rlInst.destroy();

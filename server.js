@@ -1823,7 +1823,6 @@ app.get('/api/roblox/launcher.bat', (req, res) => {
   const reqHost = String(req.headers.host || '').split(':')[0];
   const hostIp = reqHost && !['localhost', '127.0.0.1'].includes(reqHost) ? reqHost : '10.0.0.3';
   const bat = buildWindowsLauncherBat(hostIp, 19550, '109216433193290', {
-    layout: req.query?.layout,
     quality: req.query?.quality
   });
   res.setHeader('Content-Type', 'application/octet-stream');

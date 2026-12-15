@@ -181,33 +181,59 @@ impl VtuberStore {
         }
         let dir = self.profile_dir(&clean_id);
         if dir.exists() {
-            fs::remove_dir_all(&dir)?;
+            let canon = crate::util::ensure_existing_path_within(
+                &self.paths.vtuber_profiles_dir,
+                &dir,
+            )?;
+            fs::remove_dir_all(canon)?;
         }
         Ok(())
     }
 
-    pub fn save_clip(&self, id: &str, state: &str, bytes: &[u8]) -> P9xResult<PathBuf> {
-        let clean_id = sanitize_vtuber_profile_id(id);
-        let base_state = state.split('_').next().unwrap_or(state);
+    fn validate_clip_state(state: &str) -> P9xResult<&str> {
+        let clean = crate::util::validate_safe_slug(state, "estado de clip VTuber")?;
+        let base_state = clean.split('_').next().unwrap_or(clean);
         if !VTUBER_CLIP_STATES.contains(&base_state) {
             return Err(P9xError::BadRequest(format!(
                 "Estado de clip VTuber inválido: {state}"
             )));
         }
+        Ok(clean)
+    }
+
+    pub fn save_clip(&self, id: &str, state: &str, bytes: &[u8]) -> P9xResult<PathBuf> {
+        let clean_id = sanitize_vtuber_profile_id(id);
+        let clean_state = Self::validate_clip_state(state)?;
         let dir = self.profile_dir(&clean_id);
         fs::create_dir_all(&dir)?;
-        let out_path = dir.join(format!("{state}.mp4"));
+        let canon_dir = crate::util::ensure_existing_path_within(
+            &self.paths.vtuber_profiles_dir,
+            &dir,
+        )?;
+        let out_path = crate::util::ensure_path_within_for_write(
+            &canon_dir,
+            &canon_dir.join(format!("{clean_state}.mp4")),
+        )?;
         crate::util::atomic_write_bytes(&out_path, bytes, None)?;
         Ok(out_path)
     }
 
     pub fn delete_clip(&self, id: &str, state: &str) -> P9xResult<()> {
         let clean_id = sanitize_vtuber_profile_id(id);
+        let clean_state = Self::validate_clip_state(state)?;
         let dir = self.profile_dir(&clean_id);
+        if !dir.exists() {
+            return Ok(());
+        }
+        let canon_dir = crate::util::ensure_existing_path_within(
+            &self.paths.vtuber_profiles_dir,
+            &dir,
+        )?;
         for ext in ["mp4", "webm"] {
-            let p = dir.join(format!("{state}.{ext}"));
-            if p.exists() {
-                fs::remove_file(p)?;
+            let p = canon_dir.join(format!("{clean_state}.{ext}"));
+            if fs::symlink_metadata(&p).is_ok() {
+                let verified = crate::util::ensure_existing_path_within(&canon_dir, &p)?;
+                fs::remove_file(verified)?;
             }
         }
         Ok(())
@@ -236,5 +262,36 @@ impl VtuberStore {
                 "listen": format!("{subj}, attentive nod reading chat comments thoughtfully, {st}")
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use crate::paths::AppPaths;
+
+    #[test]
+    fn save_and_delete_clip_reject_traversal_and_invalid_states() {
+        let root = std::env::temp_dir().join(crate::util::short_id("p9x-vtuber-sec"));
+        let paths = AppPaths::new(&root);
+        let store = VtuberStore::new(paths);
+
+        for bad in ["idle_../../evil", "../idle", "idle/../../x", "idle\\foo", "evil", ""] {
+            assert!(
+                store.save_clip("default", bad, b"mp4").is_err(),
+                "save_clip should reject {bad}"
+            );
+            assert!(
+                store.delete_clip("default", bad).is_err(),
+                "delete_clip should reject {bad}"
+            );
+        }
+
+        let saved = store.save_clip("default", "idle_01", b"mp4bytes").unwrap();
+        assert!(saved.is_file());
+        store.delete_clip("default", "idle_01").unwrap();
+        assert!(!saved.exists());
+
+        let _ = fs::remove_dir_all(root);
     }
 }

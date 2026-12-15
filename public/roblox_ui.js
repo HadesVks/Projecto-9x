@@ -130,9 +130,8 @@
   function updateBatDownloadLink() {
     const link = el('rbxDownloadBatBtn');
     if (!link) return;
-    const layout = encodeURIComponent(el('rbxLiveLayoutSelect')?.value || 'vertical_letterbox');
     const quality = encodeURIComponent(el('rbxLiveQualitySelect')?.value || '720p30');
-    link.href = `/api/roblox/launcher.bat?layout=${layout}&quality=${quality}`;
+    link.href = `/api/roblox/launcher.bat?quality=${quality}`;
   }
 
   const el = (id) => document.getElementById(id);
@@ -1074,7 +1073,6 @@
         deps.notify(`No se pudo aplicar volumen en vivo: ${err.message}`, true);
       }
     });
-    el('rbxLiveLayoutSelect')?.addEventListener('change', updateBatDownloadLink);
     el('rbxLiveQualitySelect')?.addEventListener('change', updateBatDownloadLink);
 
     el('rbxCameraPresetSelect')?.addEventListener('change', async (e) => {

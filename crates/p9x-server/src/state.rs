@@ -703,39 +703,85 @@ struct ServerStreamContext {
     streams: Arc<StreamManager>,
 }
 
+fn normalize_stream_lang(raw: &str) -> Option<String> {
+    let low = raw.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return None;
+    }
+    if low == "en" || low.starts_with("en-") || low.starts_with("en_") || low == "english" {
+        return Some("en".to_string());
+    }
+    if low == "es" || low.starts_with("es-") || low.starts_with("es_") || low == "spanish" || low == "español" {
+        return Some("es".to_string());
+    }
+    Some(low)
+}
+
 impl StreamContextProvider for ServerStreamContext {
     fn resolve_stream_lang(&self, stream_id: &str) -> Option<String> {
-        self.streams
-            .list_streams()
-            .into_iter()
-            .find(|s| s.id == stream_id)
-            .map(|_| "es".to_string())
+        let cfg = self.streams.get_stream_config(stream_id)?;
+        let from_dance = cfg
+            .dance_party
+            .as_ref()
+            .and_then(|v| v.get("lang").or_else(|| v.get("language")))
+            .and_then(|v| v.as_str())
+            .and_then(normalize_stream_lang);
+        if from_dance.is_some() {
+            return from_dance;
+        }
+        let from_extra = cfg
+            .extra
+            .get("lang")
+            .or_else(|| cfg.extra.get("language"))
+            .and_then(|v| v.as_str())
+            .and_then(normalize_stream_lang);
+        Some(from_extra.unwrap_or_else(|| "es".to_string()))
     }
 
     fn is_goku_live_stream(&self, stream_id: &str) -> bool {
         self.streams
-            .list_streams()
-            .into_iter()
-            .find(|s| s.id == stream_id)
+            .get_stream(stream_id)
             .is_some_and(|s| s.mode == "goku_host")
     }
 
     fn vtuber_profile_id(&self, stream_id: &str) -> Option<String> {
-        self.streams
-            .list_streams()
-            .into_iter()
-            .find(|s| s.id == stream_id && s.mode == "vtuber_live")
-            .map(|_| "default".to_string())
+        let summary = self.streams.get_stream(stream_id)?;
+        if summary.mode != "vtuber_live" {
+            return None;
+        }
+        let from_dance = summary
+            .config
+            .dance_party
+            .as_ref()
+            .and_then(|v| v.get("vtuberProfileId").or_else(|| v.get("vtuber_profile_id")))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if from_dance.is_some() {
+            return from_dance;
+        }
+        let from_extra = summary
+            .config
+            .extra
+            .get("vtuberProfileId")
+            .or_else(|| summary.config.extra.get("vtuber_profile_id"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        Some(from_extra.unwrap_or_else(|| "default".to_string()))
     }
 
     fn play_tts_on_stream(
         &self,
-        _stream_id: &str,
-        _file_path: &Path,
-        _volume_pct: u32,
-        _duck_music_pct: u32,
+        stream_id: &str,
+        file_path: &Path,
+        volume_pct: u32,
+        duck_music_pct: u32,
     ) -> usize {
-        1
+        self.streams
+            .play_tts_on_stream(stream_id, file_path, volume_pct, duck_music_pct)
     }
 }
 
@@ -789,10 +835,24 @@ impl WarmupRunner for ServerWarmupRunner {
 
 struct ServerWarmupBusy {
     streams: Arc<StreamManager>,
+    growth_upload_lock: Arc<tokio::sync::Mutex<()>>,
+    cdrama_operation: Arc<tokio::sync::Mutex<()>>,
+    cdrama_ingest: Arc<std::sync::Mutex<serde_json::Value>>,
 }
 
 impl WarmupBusyChecker for ServerWarmupBusy {
     fn check_growth_busy(&self) -> Option<String> {
+        if self.growth_upload_lock.try_lock().is_err() {
+            return Some("Growth Studio está ejecutando o subiendo un clip.".into());
+        }
+        if self.cdrama_operation.try_lock().is_err() {
+            return Some("C-Drama Studio tiene una operación activa.".into());
+        }
+        if let Ok(ingest) = self.cdrama_ingest.lock()
+            && ingest.get("running").and_then(|v| v.as_bool()) == Some(true)
+        {
+            return Some("C-Drama Studio está analizando una serie.".into());
+        }
         None
     }
 
@@ -933,6 +993,7 @@ pub struct AppState {
     pub safety: Arc<SafetyMonitor>,
     pub vtuber: Arc<VtuberStore>,
     pub vpn: Arc<VpnManager>,
+    pub vpn_status_cache: Arc<std::sync::RwLock<serde_json::Value>>,
     pub vpn_watchdog_runtime: Arc<std::sync::Mutex<WatchdogRuntimeState>>,
     pub llm: LlmClient,
     pub tts: TtsClient,
@@ -944,6 +1005,8 @@ pub struct AppState {
     pub yt_analytics: Arc<YouTubeAnalyticsStore>,
     pub alerts: Arc<AlertEngine>,
     pub manual_chats: Arc<tokio::sync::Mutex<std::collections::HashMap<String, Arc<p9x_tiktok::WebcastConnection>>>>,
+    pub roblox_chat: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    pub roblox_chat_generation: Arc<std::sync::atomic::AtomicU64>,
     pub roblox: Arc<RobloxBridge>,
     pub roblox_ingest: Arc<RobloxIngestHub>,
     pub tts_cohost: Arc<LiveTtsCoHost>,
@@ -1021,12 +1084,18 @@ impl AppState {
             Some(stream_ctx),
         );
         tts_cohost.wire_alert_engine(&alerts);
+        let growth_upload_lock = Arc::new(tokio::sync::Mutex::new(()));
+        let cdrama_operation = Arc::new(tokio::sync::Mutex::new(()));
+        let cdrama_ingest = Arc::new(std::sync::Mutex::new(serde_json::json!({ "running": false })));
         let warmup = WarmupEngine::load(
             store.clone(),
             Some(vpn.clone()),
             Some(Arc::new(ServerWarmupRunner)),
             Some(Arc::new(ServerWarmupBusy {
                 streams: streams.clone(),
+                growth_upload_lock: growth_upload_lock.clone(),
+                cdrama_operation: cdrama_operation.clone(),
+                cdrama_ingest: cdrama_ingest.clone(),
             })),
             bus.clone(),
         );
@@ -1049,7 +1118,7 @@ impl AppState {
             store.clone(),
             bus.clone(),
             paths.data_dir.join("facebook_reels_state.json"),
-            paths.clips_out_dir.clone(),
+            growth.clips_dir.clone(),
         ));
         let kids_shorts = Arc::new(
             KidsShortsBridge::new(
@@ -1080,6 +1149,13 @@ impl AppState {
             safety,
             vtuber,
             vpn,
+            vpn_status_cache: Arc::new(std::sync::RwLock::new(serde_json::json!({
+                "serviceActive": false,
+                "serviceState": "unknown",
+                "tunUp": false,
+                "profiles": [],
+                "useTikTokVpn": use_vpn,
+            }))),
             vpn_watchdog_runtime: Arc::new(std::sync::Mutex::new(WatchdogRuntimeState {
                 last_result: "idle".into(),
                 ..Default::default()
@@ -1094,6 +1170,8 @@ impl AppState {
             yt_analytics,
             alerts,
             manual_chats: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+            roblox_chat: Arc::new(tokio::sync::Mutex::new(None)),
+            roblox_chat_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             roblox,
             roblox_ingest,
             tts_cohost,
@@ -1101,11 +1179,11 @@ impl AppState {
             growth,
             live_goal_lock: Arc::new(tokio::sync::Mutex::new(())),
             schedule_tick: Arc::new(tokio::sync::Mutex::new(())),
-            growth_upload_lock: Arc::new(tokio::sync::Mutex::new(())),
+            growth_upload_lock,
             yt_analytics_lock: Arc::new(tokio::sync::Mutex::new(())),
             cdrama,
-            cdrama_operation: Arc::new(tokio::sync::Mutex::new(())),
-            cdrama_ingest: Arc::new(std::sync::Mutex::new(serde_json::json!({ "running": false }))),
+            cdrama_operation,
+            cdrama_ingest,
             facebook,
             kids_shorts,
             remotion,
@@ -1174,6 +1252,102 @@ impl AppState {
         accounts
     }
 
+    pub fn roblox_bridge_key(&self) -> String {
+        let secret = self.store.session_secret().unwrap_or_default();
+        p9x_core::sign_session_token(&secret, "p9x-roblox-bridge")
+            .ok()
+            .and_then(|signed| signed.rsplit_once('.').map(|(_, sig)| sig.to_string()))
+            .map(|sig| sig.chars().take(28).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn build_safety_snapshot_json(&self) -> serde_json::Value {
+        let raw = self.safety.snapshot();
+        let all_accounts = self.store.list_accounts_safe();
+        let mut accounts_out = Vec::new();
+        let mut total_active_violations: usize = 0;
+        let mut primary_score: Option<f64> = None;
+
+        for acc in all_accounts.into_iter().filter(|a| a.platform == "tiktok") {
+            let entry = raw.by_account.get(&acc.id).cloned().unwrap_or_default();
+            total_active_violations = total_active_violations.saturating_add(entry.active_count);
+            if primary_score.is_none() && entry.score_available && entry.score.is_some() {
+                primary_score = entry.score;
+            }
+            let status = if !entry.status.is_empty() {
+                entry.status.clone()
+            } else if entry.active_count > 0 {
+                "active_violation".into()
+            } else if !entry.checked_at.is_empty() {
+                "clean".into()
+            } else {
+                "unchecked".into()
+            };
+            accounts_out.push(serde_json::json!({
+                "accountId": acc.id,
+                "name": acc.name,
+                "username": acc.username,
+                "ok": entry.ok,
+                "status": status,
+                "checkedAt": entry.checked_at,
+                "score": entry.score,
+                "scoreMax": entry.score_max.unwrap_or(100.0),
+                "scoreAvailable": entry.score_available,
+                "scoreTier": entry.score_tier,
+                "alarmType": entry.alarm_type,
+                "alarmEndTime": entry.alarm_end_time,
+                "latestUpdatedTime": entry.latest_updated_time,
+                "revokedPermissions": entry.revoked_permissions,
+                "activeCount": entry.active_count,
+                "historyCount": entry.history_count,
+                "activeViolations": entry.active_violations,
+                "historyViolations": entry.history_violations,
+                "transactionsTotal": entry.transactions_total,
+                "scoreTransactions": entry.score_transactions,
+                "roomFlags": entry.room_flags,
+                "errors": entry.errors,
+                "error": entry.error,
+                "lastErrorAt": entry.last_error_at,
+            }));
+        }
+
+        serde_json::json!({
+            "updatedAt": raw.updated_at,
+            "totalActiveViolations": total_active_violations,
+            "primaryScore": primary_score,
+            "accounts": accounts_out,
+            "byAccount": raw.by_account,
+            "alertsLog": raw.alerts_log,
+        })
+    }
+
+    pub async fn refresh_vpn_status_cache(&self) -> serde_json::Value {
+        if let Ok(mut st) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            self.vpn.get_status(),
+        )
+        .await
+        .unwrap_or_else(|_| Err(P9xError::ServiceUnavailable("timeout".into())))
+        {
+            if let Some(obj) = st.as_object_mut() {
+                obj.insert("useTikTokVpn".into(), serde_json::json!(self.use_vpn));
+            }
+            if let Ok(mut g) = self.vpn_status_cache.write() {
+                *g = st.clone();
+            }
+            return st;
+        }
+        self.vpn_status_cache
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| serde_json::json!({ "tunUp": false, "serviceActive": false, "profiles": [] }))
+    }
+
+    pub async fn build_bootstrap_payload_async(&self) -> serde_json::Value {
+        let _ = self.refresh_vpn_status_cache().await;
+        self.build_bootstrap_payload()
+    }
+
     #[cfg_attr(feature = "hotpath", hotpath::measure)]
     pub fn build_bootstrap_payload(&self) -> serde_json::Value {
         let cfg = self.store.snapshot();
@@ -1181,6 +1355,11 @@ impl AppState {
             serde_json::from_str(include_str!("bootstrap_catalog.json"))
                 .expect("valid bootstrap catalog")
         });
+        let vpn_snap = self
+            .vpn_status_cache
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| serde_json::json!({ "tunUp": false, "serviceActive": false, "profiles": [] }));
         serde_json::json!({
             "qualityProfiles": CATALOG["qualityProfiles"],
             "donationStyles": CATALOG["donationStyles"],
@@ -1198,7 +1377,7 @@ impl AppState {
             "radar": cfg.radar_creators,
             "schedules": cfg.live_schedules,
             "liveSchedules": cfg.live_schedules,
-            "safety": self.safety.snapshot(),
+            "safety": self.build_safety_snapshot_json(),
             "analytics": self.analytics.summary_json(),
             "alerts": self.alerts.get_status_snapshot(),
             "alertsStatus": self.alerts.get_status_snapshot(),
@@ -1207,6 +1386,7 @@ impl AppState {
             "danceMusic": self.streams.dance_music_catalog(),
             "roblox": self.roblox.get_state_snapshot(),
             "robloxState": self.roblox.get_state_snapshot(),
+            "robloxBridgeKey": self.roblox_bridge_key(),
             "robloxIngest": self.roblox_ingest.status_json(),
             "tts": self.tts_cohost.get_state_snapshot(),
             "warmup": self.warmup.get_status(),
@@ -1214,11 +1394,12 @@ impl AppState {
             "facebook": self.facebook.get_state_snapshot(),
             "kidsShorts": self.kids_shorts.get_state_snapshot(),
             "remotion": self.remotion.get_state(),
+            "vpn": vpn_snap,
             "vpnWatchdog": self.vpn_watchdog_snapshot(),
             "lastConfig": cfg.last_config,
             "pinEnabled": self.store.is_pin_enabled(),
             "useTikTokVpn": self.use_vpn,
-            "system": crate::sse::read_system_telemetry(),
+            "system": crate::sse::read_system_telemetry_for_state(self),
         })
     }
 }
