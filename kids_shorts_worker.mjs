@@ -1,4 +1,19 @@
+import fs from 'node:fs';
 import { KidsShortsBridge } from './kids_shorts_bridge.js';
+
+const DEFAULT_TOOLCHAIN = {
+  P9X_NODE_BIN: process.execPath || '/usr/bin/node',
+  P9X_FFMPEG_BIN: '/usr/bin/ffmpeg',
+  P9X_FFPROBE_BIN: '/usr/bin/ffprobe',
+  P9X_PYTHON_BIN: '/home/hades/Proyectos/Projecto-9x/venv/bin/python3',
+  P9X_CHROME_BIN: '/home/hades/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome',
+};
+
+for (const [key, fallback] of Object.entries(DEFAULT_TOOLCHAIN)) {
+  if (!process.env[key] && fs.existsSync(fallback)) {
+    process.env[key] = fallback;
+  }
+}
 
 const [, , operation, baseDir, zendriverDataDir] = process.argv;
 const chunks = [];
@@ -18,6 +33,11 @@ const emitLog = (entry) => {
     );
   } catch {}
 };
+
+emitLog({
+  level: 'info',
+  message: `Toolchain worker: node=${process.execPath} (${process.version}) ffmpeg=${process.env.P9X_FFMPEG_BIN || 'missing'} python=${process.env.P9X_PYTHON_BIN || 'missing'}`
+});
 
 bridge.on('kids_shorts_log', emitLog);
 

@@ -4,7 +4,11 @@
 //! Port of `clip_dub_sfx_engine.py`.
 
 use hound::{SampleFormat, WavSpec, WavWriter};
-use p9x_core::{ChatMessage, LlmClient, P9xError, P9xResult, TtsClient, TtsSynthesizeRequest};
+use p9x_core::{
+    ChatMessage, IsolatedCommandSpec, LlmClient, P9xError, P9xResult, TtsClient,
+    TtsSynthesizeRequest, WorkerStage, resolve_ffmpeg_bin, resolve_ffprobe_bin,
+    run_isolated_command,
+};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use regex::Regex;
@@ -13,7 +17,6 @@ use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use tokio::process::Command;
 
 pub const DEFAULT_DUB_VOICE: &str = "qwen3:ryan";
 
@@ -433,24 +436,27 @@ pub fn build_final_audio_mix_filtergraph(
 }
 
 pub async fn ffprobe_duration(path: &Path) -> f64 {
-    let Ok(Ok(out)) = tokio::time::timeout(
+    let Ok(ffprobe_bin) = resolve_ffprobe_bin() else {
+        return 0.0;
+    };
+    let mut spec = IsolatedCommandSpec::new(
+        ffprobe_bin,
+        vec![
+            "-v".into(),
+            "error".into(),
+            "-show_entries".into(),
+            "format=duration".into(),
+            "-of".into(),
+            "default=noprint_wrappers=1:nokey=1".into(),
+            path.to_string_lossy().to_string(),
+        ],
+        WorkerStage::Transcription,
+        "clip_dub_sfx.ffprobe_duration",
         std::time::Duration::from_secs(20),
-        Command::new("ffprobe")
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::null())
-            .args([
-                "-v",
-                "error",
-                "-show_entries",
-                "format=duration",
-                "-of",
-                "default=noprint_wrappers=1:nokey=1",
-                &path.to_string_lossy(),
-            ])
-            .output(),
-    )
-    .await
-    else {
+    );
+    spec.heavy_render = false;
+    spec.capture_output = true;
+    let Ok(out) = run_isolated_command(spec).await else {
         return 0.0;
     };
     String::from_utf8_lossy(&out.stdout)
@@ -594,30 +600,32 @@ pub async fn build_dubbed_voice_track(
         if tts_dur > slot && slot > 0.4 {
             let tempo = (tts_dur / slot).clamp(1.02, 1.38);
             let fit_wav = tmpdir.join(format!("tts_fit_{idx:03}.wav"));
-            let status = tokio::time::timeout(
-                std::time::Duration::from_secs(60),
-                Command::new("ffmpeg")
-                    .kill_on_drop(true)
-                    .stdin(std::process::Stdio::null())
-                    .args([
-                        "-y",
-                        "-v",
-                        "error",
-                        "-i",
-                        &raw_wav.to_string_lossy(),
-                        "-af",
-                        &format!("atempo={tempo:.4},aresample=48000"),
-                        "-ar",
-                        "48000",
-                        "-ac",
-                        "2",
-                        &fit_wav.to_string_lossy(),
-                    ])
-                    .status(),
-            )
-            .await
-            .ok()
-            .and_then(|r| r.ok());
+            let status = if let Ok(ffmpeg_bin) = resolve_ffmpeg_bin() {
+                let mut fit_spec = IsolatedCommandSpec::new(
+                    ffmpeg_bin,
+                    vec![
+                        "-y".into(),
+                        "-v".into(),
+                        "error".into(),
+                        "-i".into(),
+                        raw_wav.to_string_lossy().to_string(),
+                        "-af".into(),
+                        format!("atempo={tempo:.4},aresample=48000"),
+                        "-ar".into(),
+                        "48000".into(),
+                        "-ac".into(),
+                        "2".into(),
+                        fit_wav.to_string_lossy().to_string(),
+                    ],
+                    WorkerStage::Tts,
+                    "clip_dub_sfx.tts_fit",
+                    std::time::Duration::from_secs(60),
+                );
+                fit_spec.heavy_render = false;
+                run_isolated_command(fit_spec).await.ok().map(|r| r.status)
+            } else {
+                None
+            };
             if let Some(s) = status
                 && s.success()
                 && fit_wav.exists()
@@ -682,18 +690,19 @@ pub async fn build_dubbed_voice_track(
         out_dub_wav.to_string_lossy().to_string(),
     ]);
 
-    let status = tokio::time::timeout(
+    let ffmpeg_bin = resolve_ffmpeg_bin()?;
+    let mut mix_spec = IsolatedCommandSpec::new(
+        ffmpeg_bin,
+        args,
+        WorkerStage::Tts,
+        "clip_dub_sfx.ffmpeg_dub_mix",
         std::time::Duration::from_secs(180),
-        Command::new("ffmpeg")
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::null())
-            .args(&args)
-            .status(),
-    )
-    .await
-    .map_err(|_| P9xError::Internal("ffmpeg dub mix timeout (180s)".into()))?
-    .map_err(|e| P9xError::Internal(format!("ffmpeg dub mix failed: {e}")))?;
-    if !status.success() {
+    );
+    mix_spec.heavy_render = false;
+    let mix_res = run_isolated_command(mix_spec)
+        .await
+        .map_err(|e| P9xError::Internal(format!("ffmpeg dub mix failed: {e}")))?;
+    if !mix_res.status.success() {
         return Err(P9xError::Internal("ffmpeg dub mix exited non-zero".into()));
     }
 
@@ -831,19 +840,20 @@ pub async fn process_clip(
         out_audio_wav.to_string_lossy().to_string(),
     ]);
 
-    let status = tokio::time::timeout(
+    let ffmpeg_bin = resolve_ffmpeg_bin()?;
+    let mut final_spec = IsolatedCommandSpec::new(
+        ffmpeg_bin,
+        args,
+        WorkerStage::Render,
+        "clip_dub_sfx.ffmpeg_final_audio_mix",
         std::time::Duration::from_secs(180),
-        Command::new("ffmpeg")
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::null())
-            .args(&args)
-            .status(),
-    )
-    .await
-    .map_err(|_| P9xError::Internal("ffmpeg final audio mix timeout (180s)".into()))?
-    .map_err(|e| P9xError::Internal(format!("ffmpeg final audio mix failed: {e}")))?;
+    );
+    final_spec.heavy_render = false;
+    let final_res = run_isolated_command(final_spec)
+        .await
+        .map_err(|e| P9xError::Internal(format!("ffmpeg final audio mix failed: {e}")))?;
     let _ = std::fs::remove_dir_all(&tmpdir);
-    if !status.success() {
+    if !final_res.status.success() {
         return Err(P9xError::Internal(
             "ffmpeg final audio mix exited non-zero".into(),
         ));

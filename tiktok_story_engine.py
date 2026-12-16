@@ -28,6 +28,18 @@ from PIL import Image, ImageDraw, ImageFont
 PROJECT_DIR = Path(__file__).resolve().parent
 DATA_DIR = PROJECT_DIR / "data"
 HISTORY_FILE = DATA_DIR / "tiktok_stories_history.json"
+
+
+def _ffmpeg_bin() -> str:
+    env_bin = os.environ.get("P9X_FFMPEG_BIN", "").strip()
+    if env_bin:
+        if Path(env_bin).is_file() and os.access(env_bin, os.X_OK):
+            return env_bin
+        raise FileNotFoundError(f"P9X_FFMPEG_BIN no existe o no es ejecutable: {env_bin}")
+    for candidate in ("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"):
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise FileNotFoundError("FFmpeg no encontrado en /usr/bin/ffmpeg ni /usr/local/bin/ffmpeg")
 MUSIC_DIR = PROJECT_DIR / "dance_party" / "music"
 
 VOICE_SERVER_URL = os.getenv("P9X_VOICE_SERVER_URL", "http://127.0.0.1:5002/synthesize")
@@ -408,7 +420,7 @@ def render_story_video(story: dict, out_mp4: Path) -> dict:
         use_vaapi = os.path.exists("/dev/dri/renderD128")
         if use_vaapi:
             ff_cmd = [
-                "ffmpeg", "-y", "-v", "error",
+                _ffmpeg_bin(), "-y", "-v", "error",
                 "-f", "rawvideo", "-vcodec", "rawvideo",
                 "-pix_fmt", "rgb24", "-s", f"{WIDTH}x{HEIGHT}", "-r", str(FPS),
                 "-i", "pipe:0",
@@ -420,7 +432,7 @@ def render_story_video(story: dict, out_mp4: Path) -> dict:
             ]
         else:
             ff_cmd = [
-                "ffmpeg", "-y", "-v", "error",
+                _ffmpeg_bin(), "-y", "-v", "error",
                 "-f", "rawvideo", "-vcodec", "rawvideo",
                 "-pix_fmt", "rgb24", "-s", f"{WIDTH}x{HEIGHT}", "-r", str(FPS),
                 "-i", "pipe:0",
@@ -577,7 +589,7 @@ def render_story_video(story: dict, out_mp4: Path) -> dict:
         out_mp4.parent.mkdir(parents=True, exist_ok=True)
         if music_path:
             mix_cmd = [
-                "ffmpeg", "-y", "-v", "error",
+                _ffmpeg_bin(), "-y", "-v", "error",
                 "-i", str(raw_video),
                 "-i", str(voice_wav),
                 "-stream_loop", "-1", "-i", str(music_path),
@@ -592,7 +604,7 @@ def render_story_video(story: dict, out_mp4: Path) -> dict:
             ]
         else:
             mix_cmd = [
-                "ffmpeg", "-y", "-v", "error",
+                _ffmpeg_bin(), "-y", "-v", "error",
                 "-i", str(raw_video),
                 "-i", str(voice_wav),
                 "-map", "0:v:0", "-map", "1:a:0",

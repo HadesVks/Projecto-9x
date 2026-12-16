@@ -14,6 +14,10 @@ pub struct MonitorRuntime {
     pub last_message: String,
     pub active_stream_id: Option<String>,
     pub last_title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub discovery_source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
 }
 
 impl MonitorRuntime {
@@ -32,6 +36,8 @@ impl Default for MonitorRuntime {
             last_message: "En espera de comprobación".to_string(),
             active_stream_id: None,
             last_title: String::new(),
+            discovery_source: String::new(),
+            channel_id: None,
         }
     }
 }
@@ -132,32 +138,42 @@ impl ChannelMonitor {
             return Ok(rt);
         }
 
-        match self.discovery.lookup_target(&mon.channel_url).await {
-            Ok(Some(item)) if item.is_live => {
-                rt.last_title = item.title.clone();
-                if self.manager.is_account_in_use(&mon.account_id) {
-                    rt.state = "live".to_string();
-                    rt.last_message = "Directo detectado; cuenta ya en emisión".to_string();
-                } else if let Some(account) = self.store.get_account_raw(&mon.account_id) {
-                    let cfg = monitor_stream_config(&mon, &item, &account, self.store.snapshot().donation_defaults);
-                    match self.manager.create_and_start_stream(cfg, account).await {
-                        Ok(summary) => {
-                            rt.state = "streaming".to_string();
-                            rt.active_stream_id = Some(summary.id);
-                            rt.last_message = format!("Auto-restream iniciado: {}", item.title);
+        match self.discovery.check_channel_lightweight(&mon.channel_url, false).await {
+            Ok(outcome) => {
+                rt.discovery_source = outcome.source;
+                if outcome.channel_id.is_some() {
+                    rt.channel_id = outcome.channel_id;
+                }
+                if outcome.skipped_backoff {
+                    rt.state = "idle".to_string();
+                    rt.last_message = "Canal estable offline (backoff adaptativo)".to_string();
+                } else if let Some(item) = outcome.item
+                    && item.is_live
+                {
+                    rt.last_title = item.title.clone();
+                    if self.manager.is_account_in_use(&mon.account_id) {
+                        rt.state = "live".to_string();
+                        rt.last_message = "Directo detectado; cuenta ya en emisión".to_string();
+                    } else if let Some(account) = self.store.get_account_raw(&mon.account_id) {
+                        let cfg = monitor_stream_config(&mon, &item, &account, self.store.snapshot().donation_defaults);
+                        match self.manager.create_and_start_stream(cfg, account).await {
+                            Ok(summary) => {
+                                rt.state = "streaming".to_string();
+                                rt.active_stream_id = Some(summary.id);
+                                rt.last_message = format!("Auto-restream iniciado: {}", item.title);
+                            }
+                            Err(e) => {
+                                rt.state = "error".to_string();
+                                rt.last_message = format!("Error iniciando stream: {e}");
+                            }
                         }
-                        Err(e) => {
-                            rt.state = "error".to_string();
-                            rt.last_message = format!("Error iniciando stream: {e}");
-                        }
+                    } else {
+                        rt.missing_target();
                     }
                 } else {
-                    rt.missing_target();
+                    rt.state = "idle".to_string();
+                    rt.last_message = "Canal fuera de línea".to_string();
                 }
-            }
-            Ok(_) => {
-                rt.state = "idle".to_string();
-                rt.last_message = "Canal fuera de línea".to_string();
             }
             Err(e) => {
                 rt.state = "error".to_string();

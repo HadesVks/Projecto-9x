@@ -3,14 +3,16 @@
 //! Faithful port of `tiktok/Libs/signers.py`, `XArgus.py`, `XLadon.py`, and Passport helpers in `tiktok_headless.py`.
 
 use md5::{Digest, Md5};
-use p9x_core::{AppPaths, RapidApiQuotaStore};
+use p9x_core::{
+    AppPaths, RapidApiBudgetPolicy, RapidApiQuotaStore, SignerOperation, SignerPriority,
+};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
@@ -22,6 +24,8 @@ pub const PASSPORT_APP_KEY: &str = "884c28a44b61b78f9d837fc8b0967178";
 
 const SIGNATURES_RETRIES: usize = 2;
 const SIGNATURES_RETRY_DELAYS_MS: [u64; 2] = [1500, 3500];
+const DEFAULT_SIGN_CACHE_TTL_SECS: u64 = 15;
+const MAX_SIGN_CACHE_ENTRIES: usize = 256;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SignatureHeaders {
@@ -226,9 +230,22 @@ pub fn normalize_signature_headers(value: &serde_json::Value) -> Result<Signatur
     Ok(headers)
 }
 
+#[derive(Debug, Clone)]
+pub struct SignBatchItem {
+    pub timestamp: Option<i64>,
+    pub aid: String,
+    pub params: serde_json::Value,
+    pub x_ss_stub: Option<String>,
+    pub device_id: Option<String>,
+    pub local_id: u64,
+}
+
 #[derive(Clone)]
 pub struct TikTokSigners {
     pub config: SignerConfig,
+    pub policy: RapidApiBudgetPolicy,
+    cache_ttl: Duration,
+    cache: Arc<Mutex<HashMap<String, (SignatureHeaders, Instant)>>>,
     client: reqwest::Client,
 }
 
@@ -236,12 +253,64 @@ impl TikTokSigners {
     pub fn new(config: SignerConfig) -> Self {
         Self {
             config,
+            policy: RapidApiBudgetPolicy::default(),
+            cache_ttl: Duration::from_secs(DEFAULT_SIGN_CACHE_TTL_SECS),
+            cache: Arc::new(Mutex::new(HashMap::new())),
             client: reqwest::Client::new(),
         }
     }
 
+    pub fn with_policy(mut self, policy: RapidApiBudgetPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn with_cache_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = ttl;
+        self
+    }
+
     pub fn from_paths(paths: &AppPaths) -> Self {
         Self::new(SignerConfig::from_paths(paths))
+    }
+
+    fn cache_key(payload: &serde_json::Value) -> String {
+        let mut hasher = Md5::new();
+        hasher.update(payload.to_string().as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    fn get_cached(&self, key: &str) -> Option<SignatureHeaders> {
+        if self.cache_ttl.is_zero() {
+            return None;
+        }
+        let mut guard = self.cache.lock().ok()?;
+        let now = Instant::now();
+        if let Some((hdrs, expires)) = guard.get(key) {
+            if *expires > now {
+                return Some(hdrs.clone());
+            }
+            guard.remove(key);
+        }
+        None
+    }
+
+    fn put_cached(&self, key: String, headers: SignatureHeaders) {
+        if self.cache_ttl.is_zero() {
+            return;
+        }
+        if let Ok(mut guard) = self.cache.lock() {
+            let now = Instant::now();
+            if guard.len() >= MAX_SIGN_CACHE_ENTRIES {
+                guard.retain(|_, (_, exp)| *exp > now);
+                if guard.len() >= MAX_SIGN_CACHE_ENTRIES
+                    && let Some(first_key) = guard.keys().next().cloned()
+                {
+                    guard.remove(&first_key);
+                }
+            }
+            guard.insert(key, (headers, now + self.cache_ttl));
+        }
     }
 
     async fn post_signatures(
@@ -249,18 +318,17 @@ impl TikTokSigners {
         payload: &serde_json::Value,
         timeout_secs: u64,
         retries: usize,
+        op: SignerOperation,
+        priority: SignerPriority,
     ) -> Result<SignatureHeaders, String> {
         let endpoint = format!("{}signatures", self.config.api_base_url);
         let body = serde_json::to_string(payload).map_err(|e| e.to_string())?;
         let mut attempt = 0usize;
 
         loop {
-            let wait = self.config.quota.rate_limit_wait_seconds();
-            if wait > 0.0 {
-                return Err(format!(
-                    "RapidAPI signer rate-limited; pausing requests for {}s",
-                    (wait as u64) + 1
-                ));
+            if let Err(denied) = self.config.quota.check_admission(priority, &self.policy) {
+                self.config.quota.record_operation(op, 0, false);
+                return Err(denied.to_string());
             }
 
             let started = Instant::now();
@@ -272,7 +340,7 @@ impl TikTokSigners {
                 .timeout(Duration::from_secs(timeout_secs))
                 .send()
                 .await;
-            let elapsed_ms = started.elapsed().as_millis();
+            let elapsed_ms = started.elapsed().as_millis() as u64;
 
             let resp = match resp_res {
                 Ok(r) => r,
@@ -280,7 +348,8 @@ impl TikTokSigners {
                     append_log(
                         &self.config.log_path,
                         &format!(
-                            "path=/signatures status=network elapsed_ms={elapsed_ms} attempt={} error={}",
+                            "path=/signatures op={} status=network elapsed_ms={elapsed_ms} attempt={} error={}",
+                            op.as_str(),
                             attempt + 1,
                             err
                         ),
@@ -292,6 +361,7 @@ impl TikTokSigners {
                         attempt += 1;
                         continue;
                     }
+                    self.config.quota.record_operation(op, elapsed_ms, false);
                     return Err(format!(
                         "RapidAPI signer network error after {} attempt(s): {err}",
                         attempt + 1
@@ -300,14 +370,34 @@ impl TikTokSigners {
             };
 
             let status = resp.status().as_u16();
+            let retry_after = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<f64>().ok());
+            self.config
+                .quota
+                .update_from_headers(resp.headers(), op.as_str());
             if status == 429 {
-                self.config.quota.note_rate_limited(None);
+                let backoff = self
+                    .config
+                    .quota
+                    .note_rate_limited_backoff(retry_after, &self.policy);
+                append_log(
+                    &self.config.log_path,
+                    &format!(
+                        "path=/signatures op={} status=429 elapsed_ms={elapsed_ms} backoff_s={backoff:.1}",
+                        op.as_str()
+                    ),
+                );
+                self.config.quota.record_operation(op, elapsed_ms, false);
+                return Err(format!(
+                    "RapidAPI signer HTTP 429: rate limited; coordinated backoff {:.0}s",
+                    backoff
+                ));
             } else if status < 400 {
                 self.config.quota.clear_rate_limit();
             }
-            self.config
-                .quota
-                .update_from_headers(resp.headers(), "signatures");
 
             let resp_text = resp.text().await.unwrap_or_default();
             let data: serde_json::Value = serde_json::from_str(&resp_text).unwrap_or_else(|_| {
@@ -326,7 +416,8 @@ impl TikTokSigners {
                 append_log(
                     &self.config.log_path,
                     &format!(
-                        "path=/signatures status={status} elapsed_ms={elapsed_ms} attempt={} retry error={detail}",
+                        "path=/signatures op={} status={status} elapsed_ms={elapsed_ms} attempt={} retry error={detail}",
+                        op.as_str(),
                         attempt + 1
                     ),
                 );
@@ -348,8 +439,12 @@ impl TikTokSigners {
                     .unwrap_or_else(|| resp_text.trim());
                 append_log(
                     &self.config.log_path,
-                    &format!("path=/signatures status={status} elapsed_ms={elapsed_ms} error={detail}"),
+                    &format!(
+                        "path=/signatures op={} status={status} elapsed_ms={elapsed_ms} error={detail}",
+                        op.as_str()
+                    ),
                 );
+                self.config.quota.record_operation(op, elapsed_ms, false);
                 return Err(format!(
                     "RapidAPI signer HTTP {status}: {}",
                     if detail.is_empty() {
@@ -366,14 +461,17 @@ impl TikTokSigners {
                     .and_then(|v| v.as_str())
                     .map(ToString::to_string)
                     .unwrap_or_else(|| data.to_string());
+                self.config.quota.record_operation(op, elapsed_ms, false);
                 return Err(msg);
             }
 
             let headers = normalize_signature_headers(&data)?;
+            self.config.quota.record_operation(op, elapsed_ms, true);
             append_log(
                 &self.config.log_path,
                 &format!(
-                    "path=/signatures status={status} elapsed_ms={elapsed_ms} khronos={} ladon_len={} argus_len={}",
+                    "path=/signatures op={} status={status} elapsed_ms={elapsed_ms} khronos={} ladon_len={} argus_len={}",
+                    op.as_str(),
                     headers.x_khronos,
                     headers.x_ladon.len(),
                     headers.x_argus.len()
@@ -392,6 +490,31 @@ impl TikTokSigners {
         device_id: Option<&str>,
         local_id: u64,
     ) -> Result<SignatureHeaders, String> {
+        self.signature_headers_with_context(
+            timestamp,
+            aid,
+            params,
+            x_ss_stub,
+            device_id,
+            local_id,
+            SignerOperation::SignSingle,
+            SignerPriority::ActiveRoom,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn signature_headers_with_context(
+        &self,
+        timestamp: Option<i64>,
+        aid: &str,
+        params: serde_json::Value,
+        x_ss_stub: Option<&str>,
+        device_id: Option<&str>,
+        local_id: u64,
+        op: SignerOperation,
+        priority: SignerPriority,
+    ) -> Result<SignatureHeaders, String> {
         let ts = timestamp.unwrap_or_else(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -403,6 +526,7 @@ impl TikTokSigners {
                 &self.config.log_path,
                 "missing RapidAPI key; refusing to send blank signature headers",
             );
+            self.config.quota.record_operation(op, 0, false);
             return Err("RapidAPI signer key is required for request signing".to_string());
         }
 
@@ -415,8 +539,16 @@ impl TikTokSigners {
             "stub": x_ss_stub.unwrap_or(""),
         });
 
+        let cache_key = Self::cache_key(&payload);
+        if let Some(cached) = self.get_cached(&cache_key) {
+            self.config
+                .quota
+                .record_operation(SignerOperation::CacheHit, 0, true);
+            return Ok(cached);
+        }
+
         let mut headers = self
-            .post_signatures(&payload, 20, SIGNATURES_RETRIES)
+            .post_signatures(&payload, 20, SIGNATURES_RETRIES, op, priority)
             .await
             .map_err(|e| {
                 append_log(
@@ -428,7 +560,33 @@ impl TikTokSigners {
         if headers.x_khronos.is_empty() {
             headers.x_khronos = ts.to_string();
         }
+        self.put_cached(cache_key, headers.clone());
         Ok(headers)
+    }
+
+    /// Sign multiple requests under `SignerOperation::SignBatch`, reusing cache hits first.
+    pub async fn sign_batch_with_context(
+        &self,
+        items: Vec<SignBatchItem>,
+        priority: SignerPriority,
+    ) -> Result<Vec<SignatureHeaders>, String> {
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            let hdrs = self
+                .signature_headers_with_context(
+                    item.timestamp,
+                    &item.aid,
+                    item.params,
+                    item.x_ss_stub.as_deref(),
+                    item.device_id.as_deref(),
+                    item.local_id,
+                    SignerOperation::SignBatch,
+                    priority,
+                )
+                .await?;
+            out.push(hdrs);
+        }
+        Ok(out)
     }
 
     pub async fn make_ladon(
@@ -610,5 +768,233 @@ mod tests {
             "test-key-12345"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    async fn spawn_mock_signer_server(
+        mode: Arc<std::sync::atomic::AtomicU8>,
+        hits: Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock signer");
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mode = mode.clone();
+                let hits = hits.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let cur_mode = mode.load(std::sync::atomic::Ordering::SeqCst);
+                    let resp = match cur_mode {
+                        // Mode 0: OK with healthy remaining quota (100)
+                        0 => {
+                            let body = r#"{"headers":{"x-khronos":"1700000001","x-ladon":"ladon_ok","x-argus":"argus_ok"}}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-ratelimit-requests-limit: 1000\r\nx-ratelimit-requests-remaining: 100\r\nx-ratelimit-requests-reset: 3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                        // Mode 1: OK with low remaining quota (10 <= reserve 25)
+                        1 => {
+                            let body = r#"{"headers":{"x-khronos":"1700000002","x-ladon":"ladon_low","x-argus":"argus_low"}}"#;
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nx-ratelimit-requests-limit: 1000\r\nx-ratelimit-requests-remaining: 10\r\nx-ratelimit-requests-reset: 3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                        // Mode 2: HTTP 429 rate limited
+                        _ => {
+                            let body = r#"{"error":"rate limit exceeded"}"#;
+                            format!(
+                                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 45\r\nx-ratelimit-requests-limit: 1000\r\nx-ratelimit-requests-remaining: 5\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            )
+                        }
+                    };
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}/"), handle)
+    }
+
+    #[tokio::test]
+    async fn signer_records_operations_cache_hits_and_protects_active_room_reserve() {
+        let tmp = std::env::temp_dir().join(format!("p9x-signer-budget-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (base_url, srv) = spawn_mock_signer_server(mode.clone(), hits.clone()).await;
+
+        let quota = Arc::new(RapidApiQuotaStore::new(tmp.join("rapidapi_quota.json")));
+        let signer = TikTokSigners::new(SignerConfig {
+            api_base_url: base_url,
+            rapidapi_key: "mock-key".into(),
+            log_path: tmp.join("sig.log"),
+            quota: quota.clone(),
+        })
+        .with_policy(RapidApiBudgetPolicy {
+            active_room_reserve: 25,
+            base_429_backoff_secs: 30.0,
+            max_429_backoff_secs: 120.0,
+        });
+
+        // 1) First call hits mock HTTP server (Start, NewRoom).
+        let h1 = signer
+            .signature_headers_with_context(
+                Some(1700000001),
+                "8311",
+                serde_json::json!({"a": 1}),
+                None,
+                Some("dev1"),
+                LADON_LOCAL_ID,
+                SignerOperation::Start,
+                SignerPriority::NewRoom,
+            )
+            .await
+            .expect("first sign ok");
+        assert_eq!(h1.x_ladon, "ladon_ok");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 2) Identical request hits in-memory cache -> 0 additional HTTP calls.
+        let h2 = signer
+            .signature_headers_with_context(
+                Some(1700000001),
+                "8311",
+                serde_json::json!({"a": 1}),
+                None,
+                Some("dev1"),
+                LADON_LOCAL_ID,
+                SignerOperation::Start,
+                SignerPriority::NewRoom,
+            )
+            .await
+            .expect("cache hit ok");
+        assert_eq!(h2, h1);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // 3) Server reports low remaining quota (10 <= reserve 25) on ActiveRoom heartbeat.
+        mode.store(1, std::sync::atomic::Ordering::SeqCst);
+        let hb = signer
+            .signature_headers_with_context(
+                Some(1700000002),
+                "8311",
+                serde_json::json!({"room_id": "999"}),
+                None,
+                Some("dev1"),
+                LADON_LOCAL_ID,
+                SignerOperation::Heartbeat,
+                SignerPriority::ActiveRoom,
+            )
+            .await
+            .expect("active room heartbeat ok");
+        assert_eq!(hb.x_ladon, "ladon_low");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 4) New room launch is now deferred to protect active LIVE rooms (0 HTTP calls).
+        let deferred = signer
+            .signature_headers_with_context(
+                Some(1700000003),
+                "8311",
+                serde_json::json!({"new_room": true}),
+                None,
+                Some("dev1"),
+                LADON_LOCAL_ID,
+                SignerOperation::Start,
+                SignerPriority::NewRoom,
+            )
+            .await;
+        assert!(deferred.is_err());
+        assert!(deferred.unwrap_err().contains("reserve active"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 5) ActiveRoom reconnect still succeeds using the protected reserve.
+        let rec = signer
+            .signature_headers_with_context(
+                Some(1700000004),
+                "8311",
+                serde_json::json!({"room_id": "999", "reconnect": 1}),
+                None,
+                Some("dev1"),
+                LADON_LOCAL_ID,
+                SignerOperation::Reconnect,
+                SignerPriority::ActiveRoom,
+            )
+            .await
+            .expect("active room reconnect allowed under reserve");
+        assert_eq!(rec.x_ladon, "ladon_low");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+        let snap = quota.snapshot();
+        assert_eq!(snap.deferred_new_rooms, 1);
+        assert_eq!(snap.operations["cache_hit"].count, 1);
+        assert_eq!(snap.operations["heartbeat"].count, 1);
+        assert_eq!(snap.operations["reconnect"].count, 1);
+        assert_eq!(snap.operations["start"].count, 2);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn signer_429_triggers_coordinated_backoff_blocking_retry_burst() {
+        let tmp = std::env::temp_dir().join(format!("p9x-signer-429-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let mode = Arc::new(std::sync::atomic::AtomicU8::new(2));
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (base_url, srv) = spawn_mock_signer_server(mode, hits.clone()).await;
+
+        let quota = Arc::new(RapidApiQuotaStore::new(tmp.join("rapidapi_quota.json")));
+        let signer = TikTokSigners::new(SignerConfig {
+            api_base_url: base_url,
+            rapidapi_key: "mock-key".into(),
+            log_path: tmp.join("sig.log"),
+            quota: quota.clone(),
+        });
+
+        let err1 = signer
+            .signature_headers_with_context(
+                Some(1700000010),
+                "8311",
+                serde_json::json!({"b": 1}),
+                None,
+                Some("dev1"),
+                LADON_LOCAL_ID,
+                SignerOperation::SignSingle,
+                SignerPriority::ActiveRoom,
+            )
+            .await
+            .unwrap_err();
+        assert!(err1.contains("429"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Immediate follow-up call from another worker/request is blocked locally (0 extra HTTP hits).
+        let err2 = signer
+            .signature_headers_with_context(
+                Some(1700000011),
+                "8311",
+                serde_json::json!({"b": 2}),
+                None,
+                Some("dev1"),
+                LADON_LOCAL_ID,
+                SignerOperation::SignSingle,
+                SignerPriority::ActiveRoom,
+            )
+            .await
+            .unwrap_err();
+        assert!(err2.contains("429 backoff"));
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(quota.rate_limit_wait_seconds() > 30.0);
+        assert_eq!(quota.snapshot().operations["rate_limited_429"].count, 1);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

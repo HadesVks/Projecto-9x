@@ -69,6 +69,11 @@ pub fn router() -> Router<AppState> {
         .route("/api/discovery/lookup", get(discovery_lookup))
         .route("/api/discovery/radar", get(discovery_radar).post(add_radar))
         .route("/api/discovery/radar/{handle}", patch(patch_radar).delete(delete_radar))
+        .route("/api/system/discovery-metrics", get(discovery_metrics))
+        .route(
+            "/api/youtube/websub/callback",
+            get(youtube_websub_verify).post(youtube_websub_notify),
+        )
         // VPN
         .route("/api/vpn/status", get(vpn_status))
         .route("/api/vpn/toggle", post(vpn_toggle))
@@ -1211,6 +1216,36 @@ async fn vtuber_flow_prompts(
 }
 
 // ── Monitors & Discovery ─────────────────────────────────────────────────────
+
+async fn discovery_metrics(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::to_value(state.discovery.metrics_snapshot()).unwrap_or_default())
+}
+
+async fn youtube_websub_verify(
+    Query(q): Query<HashMap<String, String>>,
+) -> Result<String, ApiError> {
+    let mode = q.get("hub.mode").map(String::as_str).unwrap_or("");
+    let challenge = q.get("hub.challenge").map(String::as_str).unwrap_or("");
+    if !matches!(mode, "subscribe" | "unsubscribe") || challenge.is_empty() || challenge.len() > 256 {
+        return Err(P9xError::BadRequest("Parámetros WebSub inválidos.".into()).into());
+    }
+    Ok(challenge.to_string())
+}
+
+async fn youtube_websub_notify(
+    State(state): State<AppState>,
+    body: String,
+) -> Json<serde_json::Value> {
+    let accepted = state.discovery.ingest_websub_atom(&body);
+    Json(serde_json::json!({
+        "ok": true,
+        "accepted": accepted.len(),
+        "entries": accepted.into_iter().map(|(ch, vid)| serde_json::json!({
+            "channelId": ch,
+            "videoId": vid
+        })).collect::<Vec<_>>()
+    }))
+}
 
 async fn list_monitors(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({ "ok": true, "monitors": state.monitors.list_with_status() }))

@@ -9,8 +9,10 @@
 use chrono::Utc;
 use md5::{Digest, Md5};
 use p9x_core::{
-    AppPaths, ChatMessage, LlmClient, P9xError, P9xResult, TtsClient, TtsSynthesizeRequest,
-    atomic_write_json,
+    AppPaths, ChatMessage, IsolatedCommandSpec, IsolationMode, LlmClient, P9xError, P9xResult,
+    ProcessTreeGuard, StageMetricRecord, StageOutcome, TtsClient, TtsSynthesizeRequest,
+    WorkerStage, apply_worker_thread_env, atomic_write_json, global_resource_budget,
+    resolve_ffmpeg_bin, run_isolated_command, terminate_process_group,
 };
 use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
@@ -616,7 +618,17 @@ pub async fn render_story_video(
             "yuv420p".to_string(),
         ]);
     }
+    let _heavy_permit = global_resource_budget().acquire_heavy_render().await?;
+    let queue_wait_ms = _heavy_permit.queue_wait_ms;
+    let render_started = std::time::Instant::now();
+    let ffmpeg_bin = resolve_ffmpeg_bin()?;
+    let threads_arg = global_resource_budget()
+        .config()
+        .worker_threads_limit
+        .to_string();
     ff_args.extend([
+        "-threads".to_string(),
+        threads_arg,
         "-r".to_string(),
         STORY_FPS.to_string(),
         "-g".to_string(),
@@ -624,14 +636,32 @@ pub async fn render_story_video(
         raw_video.to_string_lossy().to_string(),
     ]);
 
-    let mut child = Command::new("ffmpeg")
+    let mut ff_cmd = Command::new(&ffmpeg_bin);
+    ff_cmd
         .kill_on_drop(true)
         .args(&ff_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::null());
+    apply_worker_thread_env(
+        &mut ff_cmd,
+        global_resource_budget().config().worker_threads_limit,
+    );
+    #[cfg(unix)]
+    ff_cmd.process_group(0);
+
+    let mut child = ff_cmd
         .spawn()
         .map_err(|e| P9xError::Internal(format!("ffmpeg story spawn failed: {e}")))?;
+    let child_pid = child.id();
+    let mut story_pg_guard = ProcessTreeGuard::new(child_pid, None).with_cancel_metric(
+        global_resource_budget().clone(),
+        WorkerStage::Render,
+        "story.ffmpeg_rawvideo".into(),
+        render_started,
+        queue_wait_ms,
+        IsolationMode::ProcessGroup,
+    );
 
     let mut stdin = child
         .stdin
@@ -720,10 +750,59 @@ pub async fn render_story_video(
         }
     }
     drop(stdin);
-    let status = child
-        .wait()
-        .await
-        .map_err(|e| P9xError::Internal(format!("ffmpeg story wait failed: {e}")))?;
+    let status = match tokio::time::timeout(std::time::Duration::from_secs(300), child.wait()).await
+    {
+        Ok(Ok(s)) => {
+            if let Some(pid) = child_pid {
+                terminate_process_group(pid, None);
+            }
+            story_pg_guard.disarm();
+            s
+        }
+        Ok(Err(e)) => {
+            story_pg_guard.terminate_now();
+            let _ = std::fs::remove_dir_all(&tmpdir);
+            return Err(P9xError::Internal(format!("ffmpeg story wait failed: {e}")));
+        }
+        Err(_) => {
+            story_pg_guard.terminate_now();
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+            global_resource_budget().record_metric(StageMetricRecord {
+                timestamp: Utc::now().to_rfc3339(),
+                stage: WorkerStage::Render,
+                job_name: "story.ffmpeg_rawvideo".into(),
+                duration_ms: render_started.elapsed().as_millis() as u64,
+                queue_wait_ms,
+                peak_rss_kb: None,
+                exit_code: None,
+                outcome: StageOutcome::Timeout,
+                isolation_mode: IsolationMode::ProcessGroup,
+                reason: Some("timeout_300s".into()),
+            });
+            let _ = std::fs::remove_dir_all(&tmpdir);
+            return Err(P9xError::Internal("ffmpeg story render timeout (300s)".into()));
+        }
+    };
+    global_resource_budget().record_metric(StageMetricRecord {
+        timestamp: Utc::now().to_rfc3339(),
+        stage: WorkerStage::Render,
+        job_name: "story.ffmpeg_rawvideo".into(),
+        duration_ms: render_started.elapsed().as_millis() as u64,
+        queue_wait_ms,
+        peak_rss_kb: None,
+        exit_code: status.code(),
+        outcome: if status.success() {
+            StageOutcome::Ok
+        } else {
+            StageOutcome::Failed
+        },
+        isolation_mode: IsolationMode::ProcessGroup,
+        reason: if status.success() {
+            None
+        } else {
+            Some(format!("exit_{:?}", status.code()))
+        },
+    });
     if !status.success() || !raw_video.exists() {
         let _ = std::fs::remove_dir_all(&tmpdir);
         return Err(P9xError::Internal(
@@ -808,19 +887,19 @@ pub async fn render_story_video(
         ]
     };
 
-    let mix_status = tokio::time::timeout(
+    let mut mix_spec = IsolatedCommandSpec::new(
+        &ffmpeg_bin,
+        mix_args,
+        WorkerStage::Render,
+        "story.ffmpeg_mix",
         std::time::Duration::from_secs(180),
-        Command::new("ffmpeg")
-            .kill_on_drop(true)
-            .stdin(Stdio::null())
-            .args(&mix_args)
-            .status(),
-    )
-    .await
-    .map_err(|_| P9xError::Internal("ffmpeg story mix timeout (180s)".into()))?
-    .map_err(|e| P9xError::Internal(format!("ffmpeg story mix failed: {e}")))?;
+    );
+    mix_spec.heavy_render = false;
+    let mix_res = run_isolated_command(mix_spec)
+        .await
+        .map_err(|e| P9xError::Internal(format!("ffmpeg story mix failed: {e}")))?;
     let _ = std::fs::remove_dir_all(&tmpdir);
-    if !mix_status.success() {
+    if !mix_res.status.success() {
         return Err(P9xError::Internal(
             "FFmpeg falló mezclando audio de la historia.".into(),
         ));

@@ -656,9 +656,38 @@ impl TikTokStreamClient {
         let dev_id = params.get("device_id").map(String::as_str);
         let params_val = serde_json::to_value(params).unwrap_or(serde_json::Value::Null);
 
+        let has_active_room = params
+            .get("room_id")
+            .is_some_and(|r| !r.trim().is_empty() && r.trim() != "0");
+        let (op, priority) = if has_active_room {
+            (
+                p9x_core::SignerOperation::Heartbeat,
+                p9x_core::SignerPriority::ActiveRoom,
+            )
+        } else if x_ss_stub.is_some() {
+            (
+                p9x_core::SignerOperation::Start,
+                p9x_core::SignerPriority::NewRoom,
+            )
+        } else {
+            (
+                p9x_core::SignerOperation::SignSingle,
+                p9x_core::SignerPriority::ActiveRoom,
+            )
+        };
+
         let sigs = self
             .signers
-            .signature_headers(Some(ts), aid, params_val, x_ss_stub, dev_id, LADON_LOCAL_ID)
+            .signature_headers_with_context(
+                Some(ts),
+                aid,
+                params_val,
+                x_ss_stub,
+                dev_id,
+                LADON_LOCAL_ID,
+                op,
+                priority,
+            )
             .await
             .map_err(|e| WebcastError::new(e, None, None, "sign"))?;
 

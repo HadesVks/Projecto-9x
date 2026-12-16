@@ -7,7 +7,10 @@
 use chrono::Utc;
 use hound::{SampleFormat, WavSpec, WavWriter};
 use p9x_core::{
-    AppPaths, ChatMessage, LlmClient, P9xError, P9xResult, TtsClient, atomic_write_json,
+    AppPaths, ChatMessage, IsolatedCommandSpec, IsolationMode, LlmClient, P9xError, P9xResult,
+    ProcessTreeGuard, StageMetricRecord, StageOutcome, TtsClient, WorkerStage,
+    apply_worker_thread_env, atomic_write_json, global_resource_budget, resolve_node_bin,
+    run_isolated_command, sample_pgroup_rss_kb, terminate_process_group,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1012,7 +1015,7 @@ impl RemotionAiEngine {
             still_cmd.process_group(0);
             let status = match still_cmd.spawn() {
                 Ok(mut child) => {
-                    let _pg_guard = ProcessGroupGuard::new(child.id());
+                    let _pg_guard = ProcessTreeGuard::new(child.id(), None);
                     match tokio::time::timeout(Duration::from_secs(120), child.wait()).await {
                         Ok(Ok(s)) => Ok(s),
                         Ok(Err(e)) => Err(e),
@@ -1070,6 +1073,10 @@ impl RemotionAiEngine {
     where
         F: FnMut(RemotionProgress) + Send,
     {
+        let _permit = global_resource_budget().acquire_heavy_render().await?;
+        let queue_wait_ms = _permit.queue_wait_ms;
+        let started = std::time::Instant::now();
+
         let remotion_bin = self
             .paths
             .remotion_studio_dir
@@ -1096,13 +1103,38 @@ impl RemotionAiEngine {
             ])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        apply_worker_thread_env(
+            &mut render_cmd,
+            global_resource_budget().config().worker_threads_limit,
+        );
         #[cfg(unix)]
         render_cmd.process_group(0);
 
         let mut child = render_cmd
             .spawn()
             .map_err(|e| P9xError::Internal(format!("remotion render spawn failed: {e}")))?;
-        let _pg_guard = ProcessGroupGuard::new(child.id());
+        let child_pid = child.id();
+        let mut pg_guard = ProcessTreeGuard::new(child_pid, None).with_cancel_metric(
+            global_resource_budget().clone(),
+            WorkerStage::Render,
+            "remotion.render".into(),
+            started,
+            queue_wait_ms,
+            IsolationMode::ProcessGroup,
+        );
+
+        let peak_rss = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let rss_sampler = child_pid.map(|pgid| {
+            let peak_clone = peak_rss.clone();
+            tokio::spawn(async move {
+                loop {
+                    if let Some(kb) = sample_pgroup_rss_kb(pgid) {
+                        peak_clone.fetch_max(kb, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            })
+        });
 
         // Drain stderr concurrently to prevent >64KB pipe deadlock.
         let stderr_drain = child.stderr.take().map(|stderr| {
@@ -1159,16 +1191,54 @@ impl RemotionAiEngine {
         })
         .await;
 
+        if let Some(h) = rss_sampler {
+            h.abort();
+        }
+        let sampled_rss = {
+            let v = peak_rss.load(std::sync::atomic::Ordering::Relaxed);
+            if v > 0 { Some(v) } else { None }
+        };
+
         let status = match render_res {
-            Ok(Ok(s)) => s,
+            Ok(Ok(s)) => {
+                if let Some(pid) = child_pid {
+                    terminate_process_group(pid, None);
+                }
+                pg_guard.disarm();
+                s
+            }
             Ok(Err(e)) => {
-                let _ = child.kill().await;
+                pg_guard.terminate_now();
                 let _ = child.wait().await;
+                global_resource_budget().record_metric(StageMetricRecord {
+                    timestamp: Utc::now().to_rfc3339(),
+                    stage: WorkerStage::Render,
+                    job_name: "remotion.render".into(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    queue_wait_ms,
+                    peak_rss_kb: sampled_rss,
+                    exit_code: None,
+                    outcome: StageOutcome::Failed,
+                    isolation_mode: IsolationMode::ProcessGroup,
+                    reason: Some("wait_error".into()),
+                });
                 return Err(e);
             }
             Err(_) => {
-                let _ = child.kill().await;
-                let _ = child.wait().await;
+                pg_guard.terminate_now();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                global_resource_budget().record_metric(StageMetricRecord {
+                    timestamp: Utc::now().to_rfc3339(),
+                    stage: WorkerStage::Render,
+                    job_name: "remotion.render".into(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    queue_wait_ms,
+                    peak_rss_kb: sampled_rss,
+                    exit_code: None,
+                    outcome: StageOutcome::Timeout,
+                    isolation_mode: IsolationMode::ProcessGroup,
+                    reason: Some("timeout_900s".into()),
+                });
                 return Err(P9xError::Internal(
                     "remotion render excedió el timeout de 900s".into(),
                 ));
@@ -1183,6 +1253,26 @@ impl RemotionAiEngine {
         } else {
             String::new()
         };
+        global_resource_budget().record_metric(StageMetricRecord {
+            timestamp: Utc::now().to_rfc3339(),
+            stage: WorkerStage::Render,
+            job_name: "remotion.render".into(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            queue_wait_ms,
+            peak_rss_kb: sampled_rss,
+            exit_code: status.code(),
+            outcome: if status.success() {
+                StageOutcome::Ok
+            } else {
+                StageOutcome::Failed
+            },
+            isolation_mode: IsolationMode::ProcessGroup,
+            reason: if status.success() {
+                None
+            } else {
+                Some(format!("exit_{:?}", status.code()))
+            },
+        });
         if !status.success() {
             return Err(P9xError::Internal(format!(
                 "remotion render falló (exit {:?}{})",
@@ -1195,31 +1285,6 @@ impl RemotionAiEngine {
             )));
         }
         Ok(())
-    }
-}
-
-struct ProcessGroupGuard {
-    pgid: Option<u32>,
-}
-
-impl ProcessGroupGuard {
-    fn new(pgid: Option<u32>) -> Self {
-        Self { pgid }
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        if let Some(pid) = self.pgid {
-            let target = format!("-{pid}");
-            let _ = std::process::Command::new("kill")
-                .args(["-TERM", &target])
-                .status();
-            let _ = std::process::Command::new("kill")
-                .args(["-KILL", &target])
-                .status();
-        }
     }
 }
 
@@ -1276,29 +1341,25 @@ pub async fn render_suspense_pack_overlays(
     let spec_path = out_dir.join("suspense_spec.json");
     atomic_write_json(&spec_path, spec, None)?;
 
-    let mut pack_cmd = Command::new("node");
-    pack_cmd
-        .kill_on_drop(true)
-        .stdin(Stdio::null())
-        .current_dir(remotion_studio_dir)
-        .args([
-            &script.to_string_lossy(),
-            "--spec",
-            &spec_path.to_string_lossy(),
-            "--out-dir",
-            &out_dir.to_string_lossy(),
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(unix)]
-    pack_cmd.process_group(0);
-    let child = pack_cmd
-        .spawn()
-        .map_err(|e| P9xError::Internal(format!("render_suspense_pack.mjs spawn failed: {e}")))?;
-    let _pg_guard = ProcessGroupGuard::new(child.id());
-    let out = tokio::time::timeout(Duration::from_secs(180), child.wait_with_output())
+    let node_bin = resolve_node_bin()?;
+    let mut spec = IsolatedCommandSpec::new(
+        node_bin,
+        vec![
+            script.to_string_lossy().to_string(),
+            "--spec".into(),
+            spec_path.to_string_lossy().to_string(),
+            "--out-dir".into(),
+            out_dir.to_string_lossy().to_string(),
+        ],
+        WorkerStage::Render,
+        "remotion.render_suspense_pack",
+        Duration::from_secs(180),
+    );
+    spec.current_dir = Some(remotion_studio_dir.to_path_buf());
+    spec.heavy_render = true;
+    spec.capture_output = true;
+    let out = run_isolated_command(spec)
         .await
-        .map_err(|_| P9xError::Internal("render_suspense_pack.mjs timeout (180s)".into()))?
         .map_err(|e| P9xError::Internal(format!("render_suspense_pack.mjs failed: {e}")))?;
 
     if !out.status.success() {

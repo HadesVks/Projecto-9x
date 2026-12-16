@@ -11,9 +11,11 @@ use prost::Message as ProstMessage;
 use regex::Regex;
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue, USER_AGENT};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -569,6 +571,20 @@ pub async fn fetch_im_initial(
         .await
         .map_err(|e| format!("im/fetch HTTP error: {e}"))?;
 
+    if !resp.status().is_success() {
+        let code = resp.status().as_u16();
+        let detail = resp.text().await.unwrap_or_default();
+        let snippet: String = detail.trim().chars().take(180).collect();
+        return Err(format!(
+            "im/fetch HTTP {code}{}",
+            if snippet.is_empty() {
+                String::new()
+            } else {
+                format!(": {snippet}")
+            }
+        ));
+    }
+
     let set_cookies: Vec<String> = resp
         .headers()
         .get_all(reqwest::header::SET_COOKIE)
@@ -733,6 +749,95 @@ pub async fn connect_webcast(opts: WebcastConnectOptions) -> Result<WebcastConne
     })
 }
 
+/// Bounded TTL + ring-buffer deduplicator for per-room Webcast chat/gift events.
+/// Prevents duplicate delivery across reconnects without losing distinct gifts or leaking memory.
+pub struct RoomEventDeduplicator {
+    max_entries: usize,
+    ttl: Duration,
+    seen: HashMap<String, Instant>,
+    order: VecDeque<String>,
+}
+
+impl Default for RoomEventDeduplicator {
+    fn default() -> Self {
+        Self::new(2000, Duration::from_secs(120))
+    }
+}
+
+impl RoomEventDeduplicator {
+    pub fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            max_entries: max_entries.max(16),
+            ttl: ttl.max(Duration::from_secs(1)),
+            seen: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    pub fn accept_key(&mut self, key: String) -> bool {
+        if key.is_empty() {
+            return true;
+        }
+        let now = Instant::now();
+        if let Some(&ts) = self.seen.get(&key)
+            && now.duration_since(ts) < self.ttl
+        {
+            return false;
+        }
+        self.seen.insert(key.clone(), now);
+        self.order.push_back(key);
+        while self.seen.len() > self.max_entries {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some(&ts) = self.seen.get(&oldest)
+                    && (now.duration_since(ts) >= self.ttl || self.seen.len() > self.max_entries)
+                {
+                    self.seen.remove(&oldest);
+                }
+            } else {
+                break;
+            }
+        }
+        true
+    }
+
+    pub fn accept_event(&mut self, event: &WebcastEvent) -> bool {
+        let key = match event {
+            WebcastEvent::Chat { msg_id, .. } if !msg_id.is_empty() => format!("chat:{msg_id}"),
+            WebcastEvent::Like {
+                user,
+                like_count,
+                total_like_count,
+            } => format!("like:{}:{}:{}", user.unique_id, like_count, total_like_count),
+            WebcastEvent::Follow { user, .. } => format!("follow:{}", user.unique_id),
+            WebcastEvent::Member { user, .. } => format!("member:{}", user.unique_id),
+            WebcastEvent::Share { user, .. } => format!("share:{}", user.unique_id),
+            WebcastEvent::Gift {
+                user,
+                gift_id,
+                repeat_count,
+                repeat_end,
+                ..
+            } => format!(
+                "gift:{}:{}:{}:{}",
+                user.unique_id,
+                gift_id,
+                repeat_count,
+                if *repeat_end { "end" } else { "step" }
+            ),
+            _ => return true,
+        };
+        self.accept_key(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.seen.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.seen.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -886,5 +991,80 @@ mod tests {
             }
             other => panic!("unexpected event[3]: {other:?}"),
         }
+    }
+
+    #[test]
+    fn room_event_deduplicator_blocks_reconnect_duplicates_and_preserves_distinct_gifts() {
+        let mut dedup = RoomEventDeduplicator::new(64, Duration::from_secs(60));
+        let user = WebcastUser {
+            user_id: "7".into(),
+            unique_id: "alice".into(),
+            nickname: "Alice".into(),
+            profile_picture_url: String::new(),
+            sec_uid: String::new(),
+        };
+
+        let chat1 = WebcastEvent::Chat {
+            msg_id: "m-100".into(),
+            user: user.clone(),
+            comment: "hola".into(),
+        };
+        assert!(dedup.accept_event(&chat1));
+        assert!(!dedup.accept_event(&chat1), "duplicate chat after reconnect must be dropped");
+
+        let gift_step1 = WebcastEvent::Gift {
+            user: user.clone(),
+            gift_id: 5655,
+            gift_name: "Rose".into(),
+            gift_picture_url: String::new(),
+            diamond_count: 1,
+            repeat_count: 2,
+            repeat_end: false,
+            gift_type: 1,
+        };
+        let gift_step2 = WebcastEvent::Gift {
+            user,
+            gift_id: 5655,
+            gift_name: "Rose".into(),
+            gift_picture_url: String::new(),
+            diamond_count: 1,
+            repeat_count: 5,
+            repeat_end: true,
+            gift_type: 1,
+        };
+        assert!(dedup.accept_event(&gift_step1));
+        assert!(!dedup.accept_event(&gift_step1), "duplicate gift step must be dropped");
+        assert!(dedup.accept_event(&gift_step2), "higher combo repeat_count must pass");
+        assert!(!dedup.accept_event(&gift_step2), "replayed final gift must be dropped");
+    }
+
+    #[tokio::test]
+    async fn fetch_im_initial_surfaces_explicit_http_429_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock webcast sign");
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0_u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = r#"{"error":"sign rate limited"}"#;
+                let resp = format!(
+                    "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let sign_url = format!("http://{addr}/webcast/sign");
+        let err = fetch_im_initial("777777", None, Some(&sign_url))
+            .await
+            .unwrap_err();
+        assert!(err.contains("HTTP 429"), "expected explicit HTTP 429 error, got: {err}");
+        srv.abort();
     }
 }

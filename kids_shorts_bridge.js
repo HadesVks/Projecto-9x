@@ -235,8 +235,7 @@ export class KidsShortsBridge extends EventEmitter {
 
   _writeOAuthRaw(raw) {
     if (!fs.existsSync(this.configDir)) fs.mkdirSync(this.configDir, { recursive: true });
-    atomicWriteFileSync(this.oauthFile, JSON.stringify(raw, null, 2));
-    try { fs.chmodSync(this.oauthFile, 0o600); } catch {}
+    atomicWriteFileSync(this.oauthFile, JSON.stringify(raw, null, 2), { mode: 0o600 });
   }
 
   getGoogleAppSummary() {

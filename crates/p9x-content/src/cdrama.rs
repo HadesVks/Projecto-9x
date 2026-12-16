@@ -13,14 +13,15 @@ use crate::suspense::{
 };
 use chrono::Utc;
 use p9x_core::{
-    AppPaths, ChatMessage, LlmClient, P9xError, P9xResult, atomic_write_json, clean_handle,
+    AppPaths, ChatMessage, IsolatedCommandSpec, LlmClient, P9xError, P9xResult, WorkerStage,
+    atomic_write_json, clean_handle, global_resource_budget, resolve_ffmpeg_bin,
+    run_isolated_command,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use tokio::process::Command;
 
 static RE_VTT_TS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s*-->\s*(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}")
@@ -803,7 +804,14 @@ impl CdramaEngine {
                 "yuv420p".to_string(),
             ]);
         }
+        let ffmpeg_bin = resolve_ffmpeg_bin()?;
+        let threads_arg = global_resource_budget()
+            .config()
+            .worker_threads_limit
+            .to_string();
         args.extend([
+            "-threads".to_string(),
+            threads_arg,
             "-af".to_string(),
             af,
             "-c:a".to_string(),
@@ -817,19 +825,18 @@ impl CdramaEngine {
             out_mp4.to_string_lossy().to_string(),
         ]);
 
-        let status = tokio::time::timeout(
+        let ff_spec = IsolatedCommandSpec::new(
+            &ffmpeg_bin,
+            args,
+            WorkerStage::Render,
+            "cdrama.ffmpeg_part_render",
             std::time::Duration::from_secs(300),
-            Command::new("ffmpeg")
-                .kill_on_drop(true)
-                .stdin(std::process::Stdio::null())
-                .args(&args)
-                .status(),
-        )
-        .await
-        .map_err(|_| P9xError::Internal("ffmpeg cdrama render timeout (300s)".into()))?
-        .map_err(|e| P9xError::Internal(format!("ffmpeg cdrama render failed: {e}")))?;
+        );
+        let ff_res = run_isolated_command(ff_spec)
+            .await
+            .map_err(|e| P9xError::Internal(format!("ffmpeg cdrama render failed: {e}")))?;
         let _ = std::fs::remove_dir_all(&tmpdir);
-        if !status.success() {
+        if !ff_res.status.success() {
             return Err(P9xError::Internal(
                 "FFmpeg falló renderizando episodio C-Drama.".into(),
             ));

@@ -8,11 +8,47 @@ anchor and normalizes every clip to 720x1280 @ 24fps H.264 silent for Projecto-9
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
 from pathlib import Path
 from playwright.sync_api import sync_playwright
+
+DEFAULT_FFMPEG_BIN = "/usr/bin/ffmpeg"
+DEFAULT_CHROME_BIN = "/home/hades/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome"
+
+
+def resolve_ffmpeg_bin() -> str:
+    env_bin = os.environ.get("P9X_FFMPEG_BIN", "").strip()
+    if env_bin:
+        if Path(env_bin).is_file() and os.access(env_bin, os.X_OK):
+            return env_bin
+        raise FileNotFoundError(f"P9X_FFMPEG_BIN no existe o no es ejecutable: {env_bin}")
+    for candidate in (DEFAULT_FFMPEG_BIN, "/usr/local/bin/ffmpeg"):
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise FileNotFoundError(f"FFmpeg no encontrado en {DEFAULT_FFMPEG_BIN} ni /usr/local/bin/ffmpeg")
+
+
+def resolve_chrome_bin() -> str:
+    env_bin = os.environ.get("P9X_CHROME_BIN", "").strip()
+    if env_bin:
+        if Path(env_bin).is_file() and os.access(env_bin, os.X_OK):
+            return env_bin
+        raise FileNotFoundError(f"P9X_CHROME_BIN no existe o no es ejecutable: {env_bin}")
+    for candidate in (DEFAULT_CHROME_BIN, "/usr/bin/google-chrome-stable", "/usr/bin/chromium"):
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise FileNotFoundError(f"Chrome/Chromium no encontrado en {DEFAULT_CHROME_BIN}")
+
+
+def _launch_chromium(p):
+    return p.chromium.launch(
+        headless=True,
+        executable_path=resolve_chrome_bin(),
+        args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
+    )
 
 DEFAULT_COOKIES = "/home/hades/Proyectos/Projecto-9x/data/google_flow_cookies.json"
 DEFAULT_PLAN = "/home/hades/Proyectos/Projecto-9x/data/vtuber_flow_plan.json"
@@ -89,7 +125,7 @@ def detect_blocker(page) -> str | None:
 def normalize_clip(input_path: str, output_path: str) -> None:
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     cmd = [
-        "ffmpeg", "-y", "-i", input_path,
+        resolve_ffmpeg_bin(), "-y", "-i", input_path,
         "-vf", "scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280,fps=24,format=yuv420p",
         "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
         "-movflags", "+faststart",
@@ -174,10 +210,7 @@ def create_safe_anchor(args) -> int:
     cookies = load_playwright_cookies(args.cookies)
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-        )
+        browser = _launch_chromium(p)
         context = browser.new_context(
             viewport={"width": 1440, "height": 900},
             user_agent=USER_AGENT,
@@ -371,10 +404,7 @@ def download_batch_cmd(args) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-        )
+        browser = _launch_chromium(p)
         context = browser.new_context(
             viewport={"width": 1440, "height": 900},
             user_agent=USER_AGENT,
@@ -406,10 +436,7 @@ def download_latest_cmd(args) -> int:
     raw_path = f"/tmp/flow_raw_{Path(args.download_latest).stem}.mp4"
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-        )
+        browser = _launch_chromium(p)
         context = browser.new_context(
             viewport={"width": 1440, "height": 900},
             user_agent=USER_AGENT,
@@ -434,10 +461,7 @@ def probe_flow(cookies_path: str, url: str, screenshot_path: str) -> None:
     cookies = load_playwright_cookies(cookies_path)
     print(f"[probe] Loaded {len(cookies)} cookies")
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-        )
+        browser = _launch_chromium(p)
         context = browser.new_context(
             viewport={"width": 1440, "height": 900},
             user_agent=USER_AGENT,
@@ -478,10 +502,7 @@ def generate_clips(args) -> int:
     failed = []
 
     with sync_playwright() as p:
-        browser = p.chromium.launch(
-            headless=True,
-            args=["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-        )
+        browser = _launch_chromium(p)
         context = browser.new_context(
             viewport={"width": 1440, "height": 900},
             user_agent=USER_AGENT,

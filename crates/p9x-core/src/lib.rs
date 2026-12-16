@@ -9,8 +9,11 @@ pub mod live_analytics;
 pub mod live_scheduler;
 pub mod llm_client;
 pub mod paths;
+pub mod publication;
 pub mod rapidapi_quota;
+pub mod resource_budget;
 pub mod safety_monitor;
+pub mod toolchain;
 pub mod tts_client;
 pub mod util;
 pub mod vpn_manager;
@@ -28,8 +31,24 @@ pub use live_analytics::{LiveAnalyticsStore, LiveSession, MonetizationUpdate, To
 pub use live_scheduler::{is_within_schedule_window, parse_time_to_minutes};
 pub use llm_client::{ChatMessage, LlmClient};
 pub use paths::AppPaths;
-pub use rapidapi_quota::{RapidApiQuotaData, RapidApiQuotaStore};
+pub use publication::{PublicationLedger, PublicationLedgerFile, PublicationRecord, PublicationState};
+pub use rapidapi_quota::{
+    DEFAULT_ACTIVE_ROOM_RESERVE, RapidApiBudgetPolicy, RapidApiQuotaData, RapidApiQuotaStore,
+    SignerAdmissionDenied, SignerOpStats, SignerOperation, SignerPriority,
+};
+pub use resource_budget::{
+    HeavyRenderPermit, IsolatedCommandResult, IsolatedCommandSpec, IsolationMode, ProcessTreeGuard,
+    RenderQueueSnapshot, ResourceBudgetConfig, ResourceBudgetManager, ResourceBudgetSnapshot,
+    StageAggregate, StageMetricRecord, StageOutcome, WorkerStage, apply_worker_thread_env,
+    build_isolated_command, detect_user_systemd_scope_available, global_resource_budget,
+    is_pid_alive, run_isolated_command, run_isolated_command_with_manager, sample_pgroup_rss_kb,
+    terminate_process_group,
+};
 pub use safety_monitor::{AccountSafetyEntry, SafetyMonitor, SafetyStateFile};
+pub use toolchain::{
+    MediaToolchain, YtDlpRuntime, resolve_chrome_bin, resolve_ffmpeg_bin, resolve_ffprobe_bin,
+    resolve_node_bin, resolve_python_bin, resolve_ytdlp_bin,
+};
 pub use tts_client::{TtsClient, TtsSynthesizeRequest};
 pub use util::{
     BrowserCookie, CookiesMeta, assert_safe_media_source_url, atomic_write_bytes,

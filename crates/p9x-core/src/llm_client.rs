@@ -67,30 +67,39 @@ impl LlmClient {
         temperature: f32,
         max_tokens: u32,
     ) -> P9xResult<String> {
+        let model_name = model.unwrap_or(&self.default_model).to_string();
         let url = format!("{}/v1/chat/completions", self.base_url);
         let payload = serde_json::json!({
-            "model": model.unwrap_or(&self.default_model),
+            "model": model_name,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": max_tokens,
             "stream": false
         });
-        let resp = self.http.post(&url).json(&payload).send().await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(P9xError::ServiceUnavailable(format!(
-                "LLM HTTP {status}: {text}"
-            )));
-        }
-        let body: serde_json::Value = resp.json().await?;
-        let content = body
-            .pointer("/choices/0/message/content")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        Ok(content)
+        crate::resource_budget::global_resource_budget()
+            .measure_stage(
+                crate::resource_budget::WorkerStage::Llm,
+                format!("llm.chat:{model_name}"),
+                async move {
+                    let resp = self.http.post(&url).json(&payload).send().await?;
+                    if !resp.status().is_success() {
+                        let status = resp.status();
+                        let text = resp.text().await.unwrap_or_default();
+                        return Err(P9xError::ServiceUnavailable(format!(
+                            "LLM HTTP {status}: {text}"
+                        )));
+                    }
+                    let body: serde_json::Value = resp.json().await?;
+                    let content = body
+                        .pointer("/choices/0/message/content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    Ok(content)
+                },
+            )
+            .await
     }
 }
 

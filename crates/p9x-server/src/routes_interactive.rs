@@ -59,6 +59,14 @@ pub fn router() -> Router<AppState> {
         .route("/api/warmup/config", post(warmup_config))
         .route("/api/warmup/run/{account_id}", post(warmup_run))
         .route("/api/warmup/reset-cooldown/{account_id}", post(warmup_reset_cooldown))
+        // RapidAPI signer budget telemetry
+        .route("/api/system/signer-budget", get(system_signer_budget))
+}
+
+async fn system_signer_budget(State(state): State<AppState>) -> Json<serde_json::Value> {
+    let store = p9x_core::RapidApiQuotaStore::new(state.paths.rapidapi_quota_json.clone());
+    let policy = p9x_core::RapidApiBudgetPolicy::default();
+    Json(store.telemetry_snapshot(&policy))
 }
 
 // ── Alerts ───────────────────────────────────────────────────────────────────
@@ -381,7 +389,24 @@ async fn alerts_connect(
     {
         return Err(P9xError::Conflict("La clave está en uso o se alcanzó el límite de chats manuales.".into()).into());
     }
-    let options = WebcastConnectOptions { unique_id: target.clone(), room_id: room, cookie_header: None, sign_server_url: None };
+    let explicit_sign_url = body["signServerUrl"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var("P9X_WEBCAST_SIGN_URL")
+                .or_else(|_| std::env::var("TIKTOK_WEBCAST_SIGN_URL"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        });
+    let options = WebcastConnectOptions {
+        unique_id: target.clone(),
+        room_id: room,
+        cookie_header: None,
+        sign_server_url: explicit_sign_url,
+    };
     let connection = tokio::time::timeout(std::time::Duration::from_secs(20), connect_webcast(options)).await
         .map_err(|_| {
             tracing::warn!("Chat TikTok: conexión agotó el plazo de 20 segundos");
@@ -420,79 +445,96 @@ async fn alerts_connect(
         None
     };
     tokio::spawn(async move {
-        let mut disconnected = false;
-        while !disconnected {
+        let mut dedup = p9x_tiktok::RoomEventDeduplicator::default();
+        let mut disconnect_reason: Option<String> = None;
+        while disconnect_reason.is_none() {
             match events.recv().await {
-                Ok(WebcastEvent::Chat { msg_id, user, comment }) => {
-                    let chats = state.manual_chats.lock().await;
-                    if !chats.get(&key).is_some_and(|current| std::sync::Arc::ptr_eq(current, &connection)) {
-                        break;
+                Ok(ev) => {
+                    if !dedup.accept_event(&ev) {
+                        continue;
                     }
-                    state.alerts.ingest_tiktok_event(p9x_interactive::TikTokLiveEvent {
-                        stream_id: key.clone(), target: target.clone(), event_type: "chat".into(),
-                        user: user.unique_id, nickname: user.nickname, avatar_url: user.profile_picture_url,
-                        following_count: 0, follower_count: 0, count: 0, text: comment,
-                        gift_id: String::new(), gift_name: String::new(), coins: 0, repeat_count: 0,
-                        source: "tiktok_webcast".into(),
-                    }, Some(&msg_id));
+                    match ev {
+                        WebcastEvent::Chat { msg_id, user, comment } => {
+                            let chats = state.manual_chats.lock().await;
+                            if !chats.get(&key).is_some_and(|current| std::sync::Arc::ptr_eq(current, &connection)) {
+                                break;
+                            }
+                            state.alerts.ingest_tiktok_event(p9x_interactive::TikTokLiveEvent {
+                                stream_id: key.clone(), target: target.clone(), event_type: "chat".into(),
+                                user: user.unique_id, nickname: user.nickname, avatar_url: user.profile_picture_url,
+                                following_count: 0, follower_count: 0, count: 0, text: comment,
+                                gift_id: String::new(), gift_name: String::new(), coins: 0, repeat_count: 0,
+                                source: "tiktok_webcast".into(),
+                            }, Some(&msg_id));
+                        }
+                        WebcastEvent::Disconnected { reason } => {
+                            disconnect_reason = Some(reason);
+                        }
+                        WebcastEvent::StreamEnd { room_id } => {
+                            disconnect_reason = Some(format!("stream_end:{room_id}"));
+                        }
+                        WebcastEvent::Error { message } => {
+                            disconnect_reason = Some(format!("webcast_error: {message}"));
+                        }
+                        event if key == "roblox" => {
+                            let mut live_event = p9x_interactive::TikTokLiveEvent {
+                                stream_id: key.clone(), target: target.clone(), event_type: String::new(),
+                                user: String::new(), nickname: String::new(), avatar_url: String::new(),
+                                following_count: 0, follower_count: 0, count: 0, text: String::new(),
+                                gift_id: String::new(), gift_name: String::new(), coins: 0, repeat_count: 0,
+                                source: "tiktok_webcast".into(),
+                            };
+                            let user = match event {
+                                WebcastEvent::Like { user, like_count, .. } => {
+                                    live_event.event_type = "like".into();
+                                    live_event.count = like_count.max(0) as u64;
+                                    Some(user)
+                                }
+                                WebcastEvent::Follow { user, .. } => {
+                                    live_event.event_type = "follow".into();
+                                    Some(user)
+                                }
+                                WebcastEvent::Member { user, .. } => {
+                                    live_event.event_type = "member".into();
+                                    Some(user)
+                                }
+                                WebcastEvent::Gift { user, gift_id, gift_name, diamond_count, repeat_count, repeat_end, gift_type, .. }
+                                    if gift_type != 1 || repeat_end => {
+                                    live_event.event_type = "gift".into();
+                                    live_event.gift_id = gift_id.to_string();
+                                    live_event.gift_name = gift_name;
+                                    live_event.coins = diamond_count.max(0) as u64;
+                                    live_event.repeat_count = repeat_count.max(1) as u64;
+                                    Some(user)
+                                }
+                                WebcastEvent::RoomUser { viewer_count, .. } => {
+                                    live_event.event_type = "viewers".into();
+                                    live_event.count = viewer_count.max(0) as u64;
+                                    None
+                                }
+                                _ => None,
+                            };
+                            if let Some(user) = user {
+                                live_event.user = user.unique_id;
+                                live_event.nickname = user.nickname;
+                                live_event.avatar_url = user.profile_picture_url;
+                            }
+                            if !live_event.event_type.is_empty() {
+                                let chats = state.manual_chats.lock().await;
+                                if chats.get(&key).is_some_and(|current| std::sync::Arc::ptr_eq(current, &connection)) {
+                                    state.alerts.ingest_tiktok_event(live_event, None);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
-                Ok(event) if key == "roblox" => {
-                    let mut live_event = p9x_interactive::TikTokLiveEvent {
-                        stream_id: key.clone(), target: target.clone(), event_type: String::new(),
-                        user: String::new(), nickname: String::new(), avatar_url: String::new(),
-                        following_count: 0, follower_count: 0, count: 0, text: String::new(),
-                        gift_id: String::new(), gift_name: String::new(), coins: 0, repeat_count: 0,
-                        source: "tiktok_webcast".into(),
-                    };
-                    let user = match event {
-                        WebcastEvent::Like { user, like_count, .. } => {
-                            live_event.event_type = "like".into();
-                            live_event.count = like_count.max(0) as u64;
-                            Some(user)
-                        }
-                        WebcastEvent::Follow { user, .. } => {
-                            live_event.event_type = "follow".into();
-                            Some(user)
-                        }
-                        WebcastEvent::Member { user, .. } => {
-                            live_event.event_type = "member".into();
-                            Some(user)
-                        }
-                        WebcastEvent::Gift { user, gift_id, gift_name, diamond_count, repeat_count, repeat_end, gift_type, .. }
-                            if gift_type != 1 || repeat_end => {
-                            live_event.event_type = "gift".into();
-                            live_event.gift_id = gift_id.to_string();
-                            live_event.gift_name = gift_name;
-                            live_event.coins = diamond_count.max(0) as u64;
-                            live_event.repeat_count = repeat_count.max(1) as u64;
-                            Some(user)
-                        }
-                        WebcastEvent::RoomUser { viewer_count, .. } => {
-                            live_event.event_type = "viewers".into();
-                            live_event.count = viewer_count.max(0) as u64;
-                            None
-                        }
-                        WebcastEvent::Disconnected { .. } | WebcastEvent::StreamEnd { .. } | WebcastEvent::Error { .. } => {
-                            disconnected = true;
-                            None
-                        }
-                        _ => None,
-                    };
-                    if let Some(user) = user {
-                        live_event.user = user.unique_id;
-                        live_event.nickname = user.nickname;
-                        live_event.avatar_url = user.profile_picture_url;
-                    }
-                    if !live_event.event_type.is_empty() {
-                        let chats = state.manual_chats.lock().await;
-                        if chats.get(&key).is_some_and(|current| std::sync::Arc::ptr_eq(current, &connection)) {
-                            state.alerts.ingest_tiktok_event(live_event, None);
-                        }
-                    }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    disconnect_reason = Some("channel_closed".into());
                 }
-                Ok(WebcastEvent::Disconnected { .. } | WebcastEvent::StreamEnd { .. } | WebcastEvent::Error { .. })
-                | Err(tokio::sync::broadcast::error::RecvError::Closed) => disconnected = true,
-                _ => {}
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!("Chat TikTok ({key}): buffer lagged ({skipped} eventos omitidos)");
+                }
             }
         }
         connection.disconnect();
@@ -502,6 +544,12 @@ async fn alerts_connect(
         let mut chats = state.manual_chats.lock().await;
         if chats.get(&key).is_some_and(|current| std::sync::Arc::ptr_eq(current, &connection)) {
             chats.remove(&key);
+            state.alerts.update_listener_state(
+                &key,
+                "disconnected",
+                None,
+                disconnect_reason.as_deref(),
+            );
             state.alerts.disconnect_chat(&key);
         }
     });
@@ -977,14 +1025,26 @@ async fn roblox_connect(
     let roblox_state = state.roblox.get_state_snapshot();
     tokio::spawn(async move {
         let _keep_stdin_alive = _child_stdin;
+        let mut dedup = p9x_tiktok::RoomEventDeduplicator::default();
         loop {
             tokio::select! {
                 _ = &mut stopped => break,
                 next = lines.next_line() => {
                     let Ok(Some(line)) = next else { break };
                     let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                    if json["type"] == "reconnecting" {
+                        let reason = json["reason"].as_str().unwrap_or("reconnecting");
+                        state.alerts.update_listener_state("roblox", "reconnecting", Some(&room), Some(reason));
+                        continue;
+                    }
                     if json["type"] == "disconnected" { break; }
                     let message_id = json["msgId"].as_str().filter(|id| !id.is_empty()).map(str::to_string);
+                    if let Some(ref mid) = message_id {
+                        let etype = json["type"].as_str().unwrap_or("event");
+                        if !dedup.accept_key(format!("{etype}:{mid}")) {
+                            continue;
+                        }
+                    }
                     json["streamId"] = "roblox".into();
                     json["target"] = target.clone().into();
                     json["source"] = "tiktok_webcast".into();

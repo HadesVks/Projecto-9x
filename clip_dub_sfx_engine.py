@@ -98,10 +98,30 @@ def ensure_sfx_pack() -> dict[str, Path]:
     return {"whoosh": whoosh, "boom": boom, "pop": pop}
 
 
+def _resolve_media_bin(name: str, env_var: str, defaults: tuple[str, ...]) -> str:
+    env_bin = os.environ.get(env_var, "").strip()
+    if env_bin:
+        if Path(env_bin).is_file() and os.access(env_bin, os.X_OK):
+            return env_bin
+        raise FileNotFoundError(f"{env_var} no existe o no es ejecutable: {env_bin}")
+    for candidate in defaults:
+        if Path(candidate).is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise FileNotFoundError(f"Binario '{name}' no encontrado en {', '.join(defaults)}")
+
+
+def _ffmpeg_bin() -> str:
+    return _resolve_media_bin("ffmpeg", "P9X_FFMPEG_BIN", ("/usr/bin/ffmpeg", "/usr/local/bin/ffmpeg"))
+
+
+def _ffprobe_bin() -> str:
+    return _resolve_media_bin("ffprobe", "P9X_FFPROBE_BIN", ("/usr/bin/ffprobe", "/usr/local/bin/ffprobe"))
+
+
 def _ffprobe_duration(path: Path) -> float:
     try:
         res = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path)],
+            [_ffprobe_bin(), "-v", "error", "-show_entries", "format=duration", "-of", "json", str(path)],
             capture_output=True, text=True, timeout=15, check=True,
         )
         return float((json.loads(res.stdout or "{}").get("format") or {}).get("duration") or 0.0)
@@ -123,7 +143,7 @@ def _transcribe_and_detect_lang(video_path: Path, start_sec: float = 0.0, durati
 
     with tempfile.TemporaryDirectory(prefix="p9x_dub_stt_") as tmpd:
         wav_path = Path(tmpd) / "src16k.wav"
-        ff_cmd = ["ffmpeg", "-y", "-v", "error"]
+        ff_cmd = [_ffmpeg_bin(), "-y", "-v", "error"]
         if start_sec > 0.01:
             ff_cmd.extend(["-ss", f"{start_sec:.3f}"])
         ff_cmd.extend(["-i", str(video_path)])
@@ -417,7 +437,7 @@ def _build_dubbed_voice_track(
             fit_wav = tmpdir / f"tts_fit_{idx:03d}.wav"
             r = subprocess.run(
                 [
-                    "ffmpeg", "-y", "-v", "error",
+                    _ffmpeg_bin(), "-y", "-v", "error",
                     "-i", str(raw_wav),
                     "-af", f"atempo={tempo:.4f},aresample=48000",
                     "-ar", "48000", "-ac", "2",
@@ -457,7 +477,7 @@ def _build_dubbed_voice_track(
         f"loudnorm=I=-14:TP=-1.5:LRA=9,aresample=48000[dubout]"
     )
     cmd = [
-        "ffmpeg", "-y", "-v", "error",
+        _ffmpeg_bin(), "-y", "-v", "error",
         *inputs,
         "-filter_complex", ";".join(fc),
         "-map", "[dubout]",
@@ -576,7 +596,7 @@ def _mix_final_audio(
     )
     out_audio_wav.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
-        "ffmpeg", "-y", "-v", "error",
+        _ffmpeg_bin(), "-y", "-v", "error",
         *inputs,
         "-filter_complex", ";".join(fc),
         "-map", "[afinal]",

@@ -9,8 +9,8 @@
 use crate::growth::{ClipRenderRequest, GrowthStudio};
 use chrono::{Local, Timelike, Utc};
 use p9x_core::{
-    Account, AccountStore, EventBus, P9xError, P9xResult, atomic_write_json, local_date_key,
-    short_id,
+    Account, AccountStore, EventBus, P9xError, P9xResult, PublicationLedger, PublicationState,
+    atomic_write_json, local_date_key, short_id,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -572,13 +572,118 @@ pub async fn inspect_facebook_token(
     })
 }
 
-/// Meta Graph API v25.0 — 3-Phase Facebook Reels Publishing.
-pub async fn publish_facebook_reel(
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FacebookRemoteStatus {
+    Confirmed(String),
+    Processing(String),
+    UploadCompleteNeedsFinish,
+    UploadPending,
+    Rejected(String),
+}
+
+fn parse_facebook_video_status(data: &serde_json::Value) -> FacebookRemoteStatus {
+    if let Some(err) = data.pointer("/error/message").and_then(|v| v.as_str()) {
+        return FacebookRemoteStatus::Rejected(err.to_string());
+    }
+    let status = data.get("status").unwrap_or(data);
+    let video_status = status
+        .get("video_status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let pub_phase = status
+        .pointer("/publishing_phase/status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let up_phase = status
+        .pointer("/uploading_phase/status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let proc_phase = status
+        .pointer("/processing_phase/status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if video_status == "error"
+        || pub_phase == "error"
+        || up_phase == "error"
+        || proc_phase == "error"
+    {
+        let reason = status
+            .pointer("/publishing_phase/errors/0/message")
+            .or_else(|| status.pointer("/processing_phase/errors/0/message"))
+            .or_else(|| status.pointer("/uploading_phase/errors/0/message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("rechazado por Facebook");
+        return FacebookRemoteStatus::Rejected(reason.to_string());
+    }
+
+    if video_status == "ready" || pub_phase == "complete" {
+        return FacebookRemoteStatus::Confirmed(if !pub_phase.is_empty() {
+            pub_phase
+        } else {
+            video_status
+        });
+    }
+
+    if pub_phase == "in_progress"
+        || proc_phase == "in_progress"
+        || video_status == "processing"
+    {
+        return FacebookRemoteStatus::Processing(if !video_status.is_empty() {
+            video_status
+        } else {
+            "processing".to_string()
+        });
+    }
+
+    if up_phase == "complete" {
+        return FacebookRemoteStatus::UploadCompleteNeedsFinish;
+    }
+
+    FacebookRemoteStatus::UploadPending
+}
+
+async fn query_facebook_video_status(
     http: &reqwest::Client,
+    api_base: &str,
+    video_id: &str,
+    token: &str,
+) -> Result<FacebookRemoteStatus, String> {
+    let url = format!("{api_base}/{video_id}");
+    let resp = http
+        .get(&url)
+        .query(&[("fields", "status"), ("access_token", token)])
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .map_err(|e| format!("timeout/red consultando estado Facebook: {e}"))?;
+    let ok = resp.status().is_success();
+    let data: serde_json::Value = resp.json().await.unwrap_or_default();
+    if !ok && data.get("error").is_none() {
+        return Err("respuesta HTTP no exitosa consultando estado Facebook".into());
+    }
+    Ok(parse_facebook_video_status(&data))
+}
+
+/// Meta Graph API v25.0 — Recoverable, idempotent 4-step Facebook Reels Publishing:
+/// `start` (persist `video_id`) -> `transfer` -> `finish` -> `poll_status` (explicit confirmation).
+#[allow(clippy::too_many_arguments)]
+pub async fn publish_facebook_reel_with_base(
+    http: &reqwest::Client,
+    api_base: &str,
+    ledger: &PublicationLedger,
+    account_id: &str,
+    idempotency_key: &str,
     page_id: &str,
     access_token: &str,
     video_path: &Path,
     description: &str,
+    poll_attempts: usize,
+    poll_interval: Duration,
 ) -> P9xResult<FacebookPublishResult> {
     let pid = page_id.trim();
     let token = access_token.trim();
@@ -590,112 +695,365 @@ pub async fn publish_facebook_reel(
             "Page Access Token de Facebook requerido.".into(),
         ));
     }
-    let meta = std::fs::metadata(video_path)
-        .map_err(|_| P9xError::NotFound("Archivo MP4 del Reel no encontrado.".into()))?;
-    if !meta.is_file() || meta.len() == 0 {
-        return Err(P9xError::BadRequest("El archivo MP4 está vacío.".into()));
+
+    let mut rec = ledger.ensure_rendered("facebook", account_id, idempotency_key, video_path, None, None)?;
+
+    // Idempotent fast-path: already confirmed on disk (even after process restart)
+    if rec.state == PublicationState::Confirmed {
+        let remote = rec
+            .remote_id
+            .clone()
+            .or_else(|| rec.upload_session_id.clone())
+            .unwrap_or_default();
+        if !remote.is_empty() {
+            return Ok(FacebookPublishResult {
+                ok: true,
+                status: "published".to_string(),
+                video_id: rec.upload_session_id.unwrap_or_else(|| remote.clone()),
+                page_id: pid.to_string(),
+                post_id: remote,
+                published_at: rec.confirmed_at.unwrap_or_else(|| Utc::now().to_rfc3339()),
+            });
+        }
     }
 
-    // Phase 1: Start upload session
-    let start_resp = http
-        .post(format!("{GRAPH_API_BASE}/{pid}/video_reels"))
-        .form(&[("upload_phase", "start"), ("access_token", token)])
-        .timeout(Duration::from_secs(25))
-        .send()
-        .await?;
-    let start_ok = start_resp.status().is_success();
-    let start_data: serde_json::Value = start_resp.json().await.unwrap_or_default();
-    let video_id = start_data
-        .get("video_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let upload_url = start_data
-        .get("upload_url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    if !start_ok || video_id.is_empty() || upload_url.is_empty() {
-        let msg = start_data
-            .pointer("/error/message")
-            .and_then(|v| v.as_str())
-            .unwrap_or("fase 1 falló");
-        return Err(P9xError::ServiceUnavailable(format!(
-            "Facebook Reels fase 1 falló: {msg}"
-        )));
-    }
+    let mut skip_transfer = rec.transfer_complete;
+    let mut skip_finish = false;
 
-    // Phase 2: Binary MP4 upload
-    let bytes = tokio::fs::read(video_path).await?;
-    let up_resp = http
-        .post(&upload_url)
-        .header("Authorization", format!("OAuth {token}"))
-        .header("offset", "0")
-        .header("file_size", meta.len().to_string())
-        .header("Content-Type", "application/octet-stream")
-        .body(bytes)
-        .timeout(Duration::from_secs(180))
-        .send()
-        .await?;
-    let up_ok = up_resp.status().is_success();
-    let up_data: serde_json::Value = up_resp.json().await.unwrap_or_default();
-    if !up_ok
-        || up_data.get("error").is_some()
-        || up_data.get("success").and_then(|v| v.as_bool()) == Some(false)
+    // Recovery path: if a previous attempt saved a video_id (`sent`/`processing`/`uncertain`),
+    // inspect provider status first instead of blindly re-uploading the MP4.
+    if let Some(existing_vid) = rec.upload_session_id.clone()
+        && matches!(
+            rec.state,
+            PublicationState::Sent | PublicationState::Processing | PublicationState::Uncertain
+        )
     {
-        let msg = up_data
-            .pointer("/error/message")
-            .or_else(|| up_data.pointer("/debug_info/message"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("subida binaria falló");
-        return Err(P9xError::ServiceUnavailable(format!(
-            "Facebook Reels fase 2 falló: {msg}"
-        )));
+        match query_facebook_video_status(http, api_base, &existing_vid, token).await {
+            Ok(FacebookRemoteStatus::Confirmed(st)) => {
+                let post_id = rec.remote_id.clone().unwrap_or_else(|| existing_vid.clone());
+                let conf = ledger.mark_confirmed(
+                    "facebook",
+                    account_id,
+                    idempotency_key,
+                    post_id.clone(),
+                    Some(st),
+                )?;
+                return Ok(FacebookPublishResult {
+                    ok: true,
+                    status: "published".to_string(),
+                    video_id: existing_vid,
+                    page_id: pid.to_string(),
+                    post_id,
+                    published_at: conf.confirmed_at.unwrap_or_else(|| Utc::now().to_rfc3339()),
+                });
+            }
+            Ok(FacebookRemoteStatus::Processing(st)) => {
+                ledger.mark_processing(
+                    "facebook",
+                    account_id,
+                    idempotency_key,
+                    Some(rec.remote_id.clone().unwrap_or_else(|| existing_vid.clone())),
+                    Some(st),
+                )?;
+                skip_transfer = true;
+                skip_finish = true;
+            }
+            Ok(FacebookRemoteStatus::UploadCompleteNeedsFinish) => {
+                skip_transfer = true;
+            }
+            Ok(FacebookRemoteStatus::UploadPending) => {
+                // Keep existing session (`video_id` + `upload_url`) if present and resume transfer.
+            }
+            Ok(FacebookRemoteStatus::Rejected(reason)) => {
+                ledger.mark_rejected("facebook", account_id, idempotency_key, &reason)?;
+                return Err(P9xError::ServiceUnavailable(format!(
+                    "Facebook rechazó el Reel (MP4 conservado): {reason}"
+                )));
+            }
+            Err(net_err) => {
+                ledger.mark_uncertain(
+                    "facebook",
+                    account_id,
+                    idempotency_key,
+                    &net_err,
+                    rec.upload_uri.clone(),
+                    Some(existing_vid),
+                )?;
+                return Err(P9xError::ServiceUnavailable(format!(
+                    "Estado incierto en Facebook Reels (sin reenvío a ciegas): {net_err}"
+                )));
+            }
+        }
     }
 
-    // Phase 3: Finish & publish
-    let desc_cut: String = description.chars().take(2200).collect();
-    let fin_resp = http
-        .post(format!("{GRAPH_API_BASE}/{pid}/video_reels"))
-        .form(&[
-            ("upload_phase", "finish"),
-            ("video_id", video_id.as_str()),
-            ("video_state", "PUBLISHED"),
-            ("description", desc_cut.as_str()),
-            ("access_token", token),
-        ])
-        .timeout(Duration::from_secs(35))
-        .send()
-        .await?;
-    let fin_ok = fin_resp.status().is_success();
-    let fin_data: serde_json::Value = fin_resp.json().await.unwrap_or_default();
-    if !fin_ok
-        || fin_data.get("error").is_some()
-        || fin_data.get("success").and_then(|v| v.as_bool()) == Some(false)
+    // Phase 1: Start upload session (only if we don't already have one)
+    let (video_id, upload_url) = if let (Some(vid), Some(url)) =
+        (rec.upload_session_id.clone(), rec.upload_uri.clone())
     {
-        let msg = fin_data
-            .pointer("/error/message")
+        (vid, url)
+    } else {
+        let start_resp = match http
+            .post(format!("{api_base}/{pid}/video_reels"))
+            .form(&[("upload_phase", "start"), ("access_token", token)])
+            .timeout(Duration::from_secs(25))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return Err(P9xError::ServiceUnavailable(format!(
+                    "Facebook Reels fase 1 (red): {e}"
+                )));
+            }
+        };
+        let start_ok = start_resp.status().is_success();
+        let start_data: serde_json::Value = start_resp.json().await.unwrap_or_default();
+        let vid = start_data
+            .get("video_id")
             .and_then(|v| v.as_str())
-            .unwrap_or("publicación falló");
-        return Err(P9xError::ServiceUnavailable(format!(
-            "Facebook Reels fase 3 falló: {msg}"
-        )));
+            .unwrap_or("")
+            .to_string();
+        let url = start_data
+            .get("upload_url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if !start_ok || vid.is_empty() || url.is_empty() {
+            let msg = start_data
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("fase 1 falló");
+            ledger.mark_rejected("facebook", account_id, idempotency_key, msg)?;
+            return Err(P9xError::ServiceUnavailable(format!(
+                "Facebook Reels fase 1 falló: {msg}"
+            )));
+        }
+        rec = ledger.mark_sent(
+            "facebook",
+            account_id,
+            idempotency_key,
+            Some(url.clone()),
+            Some(vid.clone()),
+            0,
+            false,
+        )?;
+        (vid, url)
+    };
+
+    // Phase 2: Binary MP4 transfer (skipped if already transferred)
+    if !skip_transfer {
+        let meta = std::fs::metadata(video_path)
+            .map_err(|_| P9xError::NotFound("Archivo MP4 del Reel no encontrado.".into()))?;
+        let file_len = meta.len();
+        let bytes = tokio::fs::read(video_path).await?;
+        let up_resp = match http
+            .post(&upload_url)
+            .header("Authorization", format!("OAuth {token}"))
+            .header("offset", "0")
+            .header("file_size", file_len.to_string())
+            .header("Content-Type", "application/octet-stream")
+            .body(bytes)
+            .timeout(Duration::from_secs(180))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                ledger.mark_uncertain(
+                    "facebook",
+                    account_id,
+                    idempotency_key,
+                    format!("timeout/red en transferencia: {e}"),
+                    Some(upload_url),
+                    Some(video_id),
+                )?;
+                return Err(P9xError::ServiceUnavailable(format!(
+                    "Facebook Reels fase 2 en estado incierto (video_id conservado): {e}"
+                )));
+            }
+        };
+        let up_ok = up_resp.status().is_success();
+        let up_data: serde_json::Value = up_resp.json().await.unwrap_or_default();
+        if !up_ok
+            || up_data.get("error").is_some()
+            || up_data.get("success").and_then(|v| v.as_bool()) == Some(false)
+        {
+            let msg = up_data
+                .pointer("/error/message")
+                .or_else(|| up_data.pointer("/debug_info/message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("subida binaria falló");
+            ledger.mark_rejected("facebook", account_id, idempotency_key, msg)?;
+            return Err(P9xError::ServiceUnavailable(format!(
+                "Facebook Reels fase 2 falló: {msg}"
+            )));
+        }
+        rec = ledger.mark_sent(
+            "facebook",
+            account_id,
+            idempotency_key,
+            Some(upload_url.clone()),
+            Some(video_id.clone()),
+            file_len,
+            true,
+        )?;
     }
 
-    let post_id = fin_data
-        .get("post_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or(&video_id)
-        .to_string();
+    // Phase 3: Finish & request publish (transitions to `processing`, NOT yet `confirmed`)
+    let mut post_id = rec.remote_id.clone().unwrap_or_else(|| video_id.clone());
+    if !skip_finish {
+        let desc_cut: String = description.chars().take(2200).collect();
+        let fin_resp = match http
+            .post(format!("{api_base}/{pid}/video_reels"))
+            .form(&[
+                ("upload_phase", "finish"),
+                ("video_id", video_id.as_str()),
+                ("video_state", "PUBLISHED"),
+                ("description", desc_cut.as_str()),
+                ("access_token", token),
+            ])
+            .timeout(Duration::from_secs(35))
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                ledger.mark_uncertain(
+                    "facebook",
+                    account_id,
+                    idempotency_key,
+                    format!("timeout/red en finish: {e}"),
+                    Some(upload_url),
+                    Some(video_id),
+                )?;
+                return Err(P9xError::ServiceUnavailable(format!(
+                    "Facebook Reels fase 3 en estado incierto (video_id conservado): {e}"
+                )));
+            }
+        };
+        let fin_ok = fin_resp.status().is_success();
+        let fin_data: serde_json::Value = fin_resp.json().await.unwrap_or_default();
+        if !fin_ok
+            || fin_data.get("error").is_some()
+            || fin_data.get("success").and_then(|v| v.as_bool()) == Some(false)
+        {
+            let msg = fin_data
+                .pointer("/error/message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("publicación falló");
+            ledger.mark_rejected("facebook", account_id, idempotency_key, msg)?;
+            return Err(P9xError::ServiceUnavailable(format!(
+                "Facebook Reels fase 3 falló: {msg}"
+            )));
+        }
+        post_id = fin_data
+            .get("post_id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&video_id)
+            .to_string();
+        ledger.mark_processing(
+            "facebook",
+            account_id,
+            idempotency_key,
+            Some(post_id.clone()),
+            Some("processing".into()),
+        )?;
+    }
 
-    Ok(FacebookPublishResult {
-        ok: true,
-        status: "published".to_string(),
-        video_id,
-        page_id: pid.to_string(),
-        post_id,
-        published_at: Utc::now().to_rfc3339(),
-    })
+    // Phase 4: Poll provider processing status before marking `confirmed`
+    let max_polls = poll_attempts.max(1);
+    for attempt in 0..max_polls {
+        match query_facebook_video_status(http, api_base, &video_id, token).await {
+            Ok(FacebookRemoteStatus::Confirmed(st)) => {
+                let conf = ledger.mark_confirmed(
+                    "facebook",
+                    account_id,
+                    idempotency_key,
+                    post_id.clone(),
+                    Some(st),
+                )?;
+                return Ok(FacebookPublishResult {
+                    ok: true,
+                    status: "published".to_string(),
+                    video_id,
+                    page_id: pid.to_string(),
+                    post_id,
+                    published_at: conf.confirmed_at.unwrap_or_else(|| Utc::now().to_rfc3339()),
+                });
+            }
+            Ok(FacebookRemoteStatus::Rejected(reason)) => {
+                ledger.mark_rejected("facebook", account_id, idempotency_key, &reason)?;
+                return Err(P9xError::ServiceUnavailable(format!(
+                    "Facebook rechazó el procesamiento del Reel (MP4 conservado): {reason}"
+                )));
+            }
+            Ok(FacebookRemoteStatus::Processing(st)) => {
+                ledger.mark_processing(
+                    "facebook",
+                    account_id,
+                    idempotency_key,
+                    Some(post_id.clone()),
+                    Some(st),
+                )?;
+                if attempt + 1 < max_polls && !poll_interval.is_zero() {
+                    tokio::time::sleep(poll_interval).await;
+                }
+            }
+            Ok(FacebookRemoteStatus::UploadCompleteNeedsFinish | FacebookRemoteStatus::UploadPending) => {
+                if attempt + 1 < max_polls && !poll_interval.is_zero() {
+                    tokio::time::sleep(poll_interval).await;
+                }
+            }
+            Err(net_err) => {
+                ledger.mark_uncertain(
+                    "facebook",
+                    account_id,
+                    idempotency_key,
+                    &net_err,
+                    Some(upload_url),
+                    Some(video_id),
+                )?;
+                return Err(P9xError::ServiceUnavailable(format!(
+                    "Estado incierto verificando publicación en Facebook: {net_err}"
+                )));
+            }
+        }
+    }
+
+    Err(P9xError::ServiceUnavailable(format!(
+        "Facebook Reel {video_id} sigue en procesamiento (processing); reintenta para confirmar sin re-subir el MP4."
+    )))
+}
+
+/// Meta Graph API v25.0 — 3-Phase Facebook Reels Publishing (legacy stateless wrapper).
+pub async fn publish_facebook_reel(
+    http: &reqwest::Client,
+    page_id: &str,
+    access_token: &str,
+    video_path: &Path,
+    description: &str,
+) -> P9xResult<FacebookPublishResult> {
+    let tmp_ledger = PublicationLedger::new(
+        std::env::temp_dir().join(format!("p9x-fb-ephemeral-{}.json", short_id("pub"))),
+    );
+    let key = format!("fb-direct-{}", short_id("reel"));
+    let res = publish_facebook_reel_with_base(
+        http,
+        GRAPH_API_BASE,
+        &tmp_ledger,
+        page_id,
+        &key,
+        page_id,
+        access_token,
+        video_path,
+        description,
+        3,
+        Duration::from_secs(2),
+    )
+    .await;
+    let _ = std::fs::remove_file(tmp_ledger.path());
+    res
 }
 
 #[derive(Debug)]
@@ -1340,38 +1698,63 @@ impl FacebookReelsStudio {
             &acc.name,
             &format!("Subiendo Reel a Facebook Page {fb_page_id}..."),
         );
-        let pub_res = publish_facebook_reel(
+        let ledger = PublicationLedger::new(
+            self.state_path
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("publication_ledger.json"),
+        );
+        let idempotency_key = if clip_id.trim().is_empty() {
+            format!("fb-file:{safe_name}")
+        } else {
+            format!("fb-clip:{}", clip_id.trim())
+        };
+        let pub_res = publish_facebook_reel_with_base(
             &self.http,
+            GRAPH_API_BASE,
+            &ledger,
+            &acc.id,
+            &idempotency_key,
             &fb_page_id,
             &fb_access_token,
             &video_path,
             description,
+            5,
+            Duration::from_secs(3),
         )
         .await?;
 
         {
             let mut g = self.inner.lock().unwrap();
-            g.data.publish_history.insert(
-                0,
-                FacebookPublishRecord {
-                    id: short_id("fbpub"),
-                    account_id: acc.id.clone(),
-                    account_name: acc.name.clone(),
-                    page_id: fb_page_id,
-                    clip_id: clip_id.to_string(),
-                    filename: safe_name.to_string(),
-                    video_id: pub_res.video_id.clone(),
-                    post_id: pub_res.post_id.clone(),
-                    description: description.chars().take(180).collect(),
-                    published_at: pub_res.published_at.clone(),
-                    source_url: None,
-                },
-            );
-            if g.data.publish_history.len() > 100 {
-                g.data.publish_history.truncate(100);
+            let already_recorded = g
+                .data
+                .publish_history
+                .iter()
+                .any(|r| r.account_id == acc.id && r.video_id == pub_res.video_id);
+            if !already_recorded {
+                g.data.publish_history.insert(
+                    0,
+                    FacebookPublishRecord {
+                        id: short_id("fbpub"),
+                        account_id: acc.id.clone(),
+                        account_name: acc.name.clone(),
+                        page_id: fb_page_id,
+                        clip_id: clip_id.to_string(),
+                        filename: safe_name.to_string(),
+                        video_id: pub_res.video_id.clone(),
+                        post_id: pub_res.post_id.clone(),
+                        description: description.chars().take(180).collect(),
+                        published_at: pub_res.published_at.clone(),
+                        source_url: None,
+                    },
+                );
+                if g.data.publish_history.len() > 100 {
+                    g.data.publish_history.truncate(100);
+                }
+                self.save_state_locked(&g.data);
             }
-            self.save_state_locked(&g.data);
         }
+        let _ = ledger.mark_queue_advanced("facebook", &acc.id, &idempotency_key);
 
         self.push_log(
             "ok",
@@ -1663,6 +2046,245 @@ mod tests {
         assert_eq!(snap["summary"]["connectedPages"], 1);
 
         studio.delete_campaign(&camp.id).unwrap();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn facebook_reel_recovers_from_lost_response_processing_and_idempotent_restart() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = std::env::temp_dir().join(short_id("p9x-fb-recover"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mp4 = tmp.join("reel.mp4");
+        std::fs::write(&mp4, b"synthetic-mp4-facebook-fixture-bytes").unwrap();
+        let ledger_path = tmp.join("publication_ledger.json");
+
+        let start_calls = Arc::new(AtomicUsize::new(0));
+        let transfer_calls = Arc::new(AtomicUsize::new(0));
+        let finish_calls = Arc::new(AtomicUsize::new(0));
+        let status_calls = Arc::new(AtomicUsize::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let sc = start_calls.clone();
+        let tc = transfer_calls.clone();
+        let fc = finish_calls.clone();
+        let stc = status_calls.clone();
+        let base_for_srv = base_url.clone();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let sc = sc.clone();
+                let tc = tc.clone();
+                let fc = fc.clone();
+                let stc = stc.clone();
+                let base_for_srv = base_for_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 16384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let first_line = req.lines().next().unwrap_or("");
+                    let body_part = req.split("\r\n\r\n").nth(1).unwrap_or("");
+
+                    if first_line.starts_with("POST /123456789/video_reels")
+                        && body_part.contains("upload_phase=start")
+                    {
+                        sc.fetch_add(1, Ordering::SeqCst);
+                        let resp_body = serde_json::json!({
+                            "video_id": "fb_vid_777",
+                            "upload_url": format!("{base_for_srv}/rupload/fb_vid_777")
+                        })
+                        .to_string();
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = sock.write_all(raw.as_bytes()).await;
+                    } else if first_line.starts_with("POST /rupload/fb_vid_777") {
+                        tc.fetch_add(1, Ordering::SeqCst);
+                        let resp_body = r#"{"success":true}"#;
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = sock.write_all(raw.as_bytes()).await;
+                    } else if first_line.starts_with("POST /123456789/video_reels")
+                        && body_part.contains("upload_phase=finish")
+                    {
+                        let n_fin = fc.fetch_add(1, Ordering::SeqCst);
+                        if n_fin == 0 {
+                            // Simulate dropped connection / lost response after finish
+                            drop(sock);
+                            return;
+                        }
+                        let resp_body = r#"{"success":true,"post_id":"fb_post_777"}"#;
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = sock.write_all(raw.as_bytes()).await;
+                    } else if first_line.starts_with("GET /fb_vid_777") {
+                        let call_idx = stc.fetch_add(1, Ordering::SeqCst);
+                        // 1st poll: processing; 2nd poll: ready (confirmed)
+                        let resp_body = if call_idx == 0 {
+                            r#"{"status":{"video_status":"processing","publishing_phase":{"status":"in_progress"}}}"#
+                        } else {
+                            r#"{"status":{"video_status":"ready","publishing_phase":{"status":"complete"}}}"#
+                        };
+                        let raw = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            resp_body.len(),
+                            resp_body
+                        );
+                        let _ = sock.write_all(raw.as_bytes()).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let http = reqwest::Client::new();
+        let ledger = PublicationLedger::new(&ledger_path);
+        let token = "EAABsbCS1iHgBAtesttoken1234567890";
+
+        // Attempt 1: finish drops connection -> transitions to `uncertain`, keeps `video_id` & MP4
+        let err1 = publish_facebook_reel_with_base(
+            &http,
+            &base_url,
+            &ledger,
+            "acc_fb_1",
+            "clip-fb-1",
+            "123456789",
+            token,
+            &mp4,
+            "Reel test",
+            1,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(err1.to_string().contains("incierto"), "err1={err1}");
+        let rec1 = ledger.get("facebook", "acc_fb_1", "clip-fb-1").unwrap();
+        assert_eq!(rec1.state, PublicationState::Uncertain);
+        assert_eq!(rec1.upload_session_id.as_deref(), Some("fb_vid_777"));
+        assert!(mp4.is_file());
+        assert_eq!(start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transfer_calls.load(Ordering::SeqCst), 1);
+
+        // Attempt 2: recovers via status poll -> 1st poll `processing`, 2nd poll `ready` -> `confirmed`
+        // without re-running `start` or re-uploading the MP4!
+        let res2 = publish_facebook_reel_with_base(
+            &http,
+            &base_url,
+            &ledger,
+            "acc_fb_1",
+            "clip-fb-1",
+            "123456789",
+            token,
+            &mp4,
+            "Reel test",
+            2,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2.video_id, "fb_vid_777");
+        assert_eq!(start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(transfer_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ledger.get("facebook", "acc_fb_1", "clip-fb-1").unwrap().state,
+            PublicationState::Confirmed
+        );
+
+        // Attempt 3: simulated process restart (new ledger instance) -> idempotent, zero new HTTP calls
+        let calls_before = status_calls.load(Ordering::SeqCst);
+        let reloaded_ledger = PublicationLedger::new(&ledger_path);
+        let res3 = publish_facebook_reel_with_base(
+            &http,
+            &base_url,
+            &reloaded_ledger,
+            "acc_fb_1",
+            "clip-fb-1",
+            "123456789",
+            token,
+            &mp4,
+            "Reel test",
+            1,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res3.video_id, "fb_vid_777");
+        assert_eq!(status_calls.load(Ordering::SeqCst), calls_before);
+        assert_eq!(transfer_calls.load(Ordering::SeqCst), 1);
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn facebook_reel_provider_rejection_preserves_mp4_and_blocks_confirmation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = std::env::temp_dir().join(short_id("p9x-fb-reject"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let mp4 = tmp.join("reel.mp4");
+        std::fs::write(&mp4, b"synthetic-mp4-reject").unwrap();
+        let ledger = PublicationLedger::new(tmp.join("publication_ledger.json"));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = [0_u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":{"message":"Unsupported video codec"}}"#;
+            let raw = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(raw.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let err = publish_facebook_reel_with_base(
+            &reqwest::Client::new(),
+            &base_url,
+            &ledger,
+            "acc_fb_1",
+            "clip-reject-1",
+            "123456789",
+            "EAABsbCS1iHgBAtesttoken1234567890",
+            &mp4,
+            "Reel test",
+            1,
+            Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Unsupported video codec"));
+        assert!(mp4.is_file(), "MP4 must be preserved on provider rejection");
+        let rec = ledger.get("facebook", "acc_fb_1", "clip-reject-1").unwrap();
+        assert_eq!(rec.state, PublicationState::Rendered);
+        assert_eq!(rec.provider_status.as_deref(), Some("rejected"));
+
+        server.abort();
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

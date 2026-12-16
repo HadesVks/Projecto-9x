@@ -54,8 +54,8 @@ pub use streamlabs::{
     extract_code_from_input, generate_pkce_pair, load_token_from_file,
 };
 pub use webcast::{
-    PushFrame, WebcastConnectOptions, WebcastConnection, WebcastEvent, WebcastResponse,
-    WebcastUser, connect_webcast, decode_push_frame, decode_webcast_message, fetch_im_initial,
-    fetch_room_id,
+    PushFrame, RoomEventDeduplicator, WebcastConnectOptions, WebcastConnection, WebcastEvent,
+    WebcastResponse, WebcastUser, connect_webcast, decode_push_frame, decode_webcast_message,
+    fetch_im_initial, fetch_room_id,
 };
 pub use xframe_sign::{FrameSignBatchItem, FrameSignResult, XFrameSign};

@@ -13,7 +13,10 @@ pub use audio_mixer::{
     soft_clip_i16,
 };
 pub use channel_monitor::{ChannelMonitor, MonitorRuntime, MonitorWithRuntime};
-pub use dailymotion::{DailymotionScraper, DailymotionVideo, extract_dailymotion_id};
+pub use dailymotion::{
+    DM_API_V2_BASE, DailymotionScraper, DailymotionSearchReport, DailymotionSearchStatus,
+    DailymotionVideo, extract_dailymotion_id,
+};
 pub use engine::{
     DANCE_PARTY_STYLES, DanceFeedControl, DirectRtmpHooks, PolicyCheckResult, StreamConfig,
     StreamManager, StreamPlatformHooks, StreamStats, StreamSummary, build_ffmpeg_args,
@@ -23,7 +26,9 @@ pub use youtube_analytics::{
     YouTubeAnalyticsSnapshot, YouTubeAnalyticsStore, YouTubeAnalyticsTotals, YouTubeChannelMetrics,
 };
 pub use youtube_scraper::{
-    DiscoveryResponse, YouTubeDiscoveryService, YouTubeLiveItem, extract_youtube_target,
+    ChannelProbeOutcome, DiscoveryResponse, YouTubeDiscoveryMetricsSnapshot,
+    YouTubeDiscoveryService, YouTubeLiveItem, extract_channel_id_from_html,
+    extract_channel_id_from_target, extract_youtube_target, parse_youtube_atom_entries,
 };
 
 #[cfg(test)]

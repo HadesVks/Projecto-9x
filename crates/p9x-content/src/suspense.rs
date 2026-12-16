@@ -5,13 +5,15 @@
 //! 2. Speech pacing & scene dynamics (dialogue density, rapid turn switches, impact pauses, dead filler).
 //! 3. Narrative intrigue scoring (multi-genre ES+EN drama lexicon + optional local LLM enrichment via `LlmClient`).
 
-use p9x_core::{ChatMessage, LlmClient, P9xError, P9xResult};
+use p9x_core::{
+    ChatMessage, IsolatedCommandSpec, LlmClient, P9xError, P9xResult, WorkerStage,
+    resolve_ffmpeg_bin, run_isolated_command,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::LazyLock;
-use tokio::process::Command;
 
 pub const SILENCE_GAP_SEC: f64 = 0.35;
 pub const DEFAULT_SPEED: f64 = 1.30;
@@ -432,31 +434,33 @@ pub async fn analyze_audio_drama_curve(
     if !video_path.is_file() {
         return Ok(Vec::new());
     }
-    let output = tokio::time::timeout(
+    let ffmpeg_bin = resolve_ffmpeg_bin()?;
+    let mut spec = IsolatedCommandSpec::new(
+        ffmpeg_bin,
+        vec![
+            "-hide_banner".into(),
+            "-v".into(),
+            "error".into(),
+            "-vn".into(),
+            "-i".into(),
+            video_path.to_string_lossy().to_string(),
+            "-ac".into(),
+            "1".into(),
+            "-ar".into(),
+            "8000".into(),
+            "-f".into(),
+            "s16le".into(),
+            "-".into(),
+        ],
+        WorkerStage::Transcription,
+        "suspense.ffmpeg_audio_drama_scan",
         std::time::Duration::from_secs(180),
-        Command::new("ffmpeg")
-            .kill_on_drop(true)
-            .stdin(std::process::Stdio::null())
-            .args([
-                "-hide_banner",
-                "-v",
-                "error",
-                "-vn",
-                "-i",
-                &video_path.to_string_lossy(),
-                "-ac",
-                "1",
-                "-ar",
-                "8000",
-                "-f",
-                "s16le",
-                "-",
-            ])
-            .output(),
-    )
-    .await
-    .map_err(|_| P9xError::Internal("ffmpeg audio drama scan timeout (180s)".into()))?
-    .map_err(|e| P9xError::Internal(format!("ffmpeg audio drama scan failed: {e}")))?;
+    );
+    spec.heavy_render = false;
+    spec.capture_output = true;
+    let output = run_isolated_command(spec)
+        .await
+        .map_err(|e| P9xError::Internal(format!("ffmpeg audio drama scan failed: {e}")))?;
 
     if !output.status.success() || output.stdout.len() < 3200 {
         return Ok(Vec::new());

@@ -84,9 +84,15 @@ pub fn router() -> Router<AppState> {
         .route("/api/facebook/campaigns/{id}/run", post(fb_run_campaign))
         .route("/api/facebook/campaigns/{id}/sync-followers", post(fb_sync_followers))
         .route("/api/facebook/clips/{id}/upload", post(fb_upload_clip))
+        // HADES resource budget & per-stage telemetry
+        .route("/api/system/resource-budget", get(system_resource_budget))
 }
 
 // ── C-Drama & Growth ─────────────────────────────────────────────────────────
+
+async fn system_resource_budget() -> Json<serde_json::Value> {
+    Json(serde_json::to_value(p9x_core::global_resource_budget().snapshot()).unwrap_or_default())
+}
 
 async fn cdrama_dm_search(
     State(state): State<AppState>,

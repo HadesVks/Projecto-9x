@@ -95,20 +95,43 @@ impl TtsClient {
 
     pub async fn synthesize(&self, req: &TtsSynthesizeRequest) -> P9xResult<Bytes> {
         let url = format!("{}/synthesize", self.base_url);
-        let resp = self.http.post(&url).json(req).send().await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_txt = resp.text().await.unwrap_or_default();
-            return Err(P9xError::ServiceUnavailable(format!(
-                "TTS /synthesize HTTP {status}: {err_txt}"
-            )));
-        }
-        Ok(resp.bytes().await?)
+        let req_clone = req.clone();
+        crate::resource_budget::global_resource_budget()
+            .measure_stage(
+                crate::resource_budget::WorkerStage::Tts,
+                "tts.synthesize",
+                async move {
+                    let resp = self.http.post(&url).json(&req_clone).send().await?;
+                    if !resp.status().is_success() {
+                        let status = resp.status();
+                        let err_txt = resp.text().await.unwrap_or_default();
+                        return Err(P9xError::ServiceUnavailable(format!(
+                            "TTS /synthesize HTTP {status}: {err_txt}"
+                        )));
+                    }
+                    Ok(resp.bytes().await?)
+                },
+            )
+            .await
     }
 
     /// Synthesizes audio into `out_path`, supporting both `voice_server.py`'s JSON response
     /// (`{ status: "ok", duration, engine, voice, output_path }`) and raw `audio/wav` responses.
     pub async fn synthesize_to_file(
+        &self,
+        req: &TtsSynthesizeRequest,
+        out_path: &std::path::Path,
+    ) -> P9xResult<TtsSynthesizeResult> {
+        crate::resource_budget::global_resource_budget()
+            .measure_stage(
+                crate::resource_budget::WorkerStage::Tts,
+                "tts.synthesize_to_file",
+                self.synthesize_to_file_inner(req, out_path),
+            )
+            .await
+    }
+
+    async fn synthesize_to_file_inner(
         &self,
         req: &TtsSynthesizeRequest,
         out_path: &std::path::Path,

@@ -63,11 +63,58 @@ def http_post(url: str, *, data: Any = None, json_body: Any = None, headers: Opt
 # CAPA 2 — NAVEGADOR STEALTH (Zendriver CDP directo, cero Playwright)
 # ─────────────────────────────────────────────────────────────────────────────
 
+DEFAULT_CHROME_BIN = "/home/hades/.cache/ms-playwright/chromium-1255/chrome-linux64/chrome"
+DEFAULT_FFMPEG_BIN = "/usr/bin/ffmpeg"
+DEFAULT_FFPROBE_BIN = "/usr/bin/ffprobe"
+
+
+def resolve_toolchain_bin(name: str, env_var: str, candidates: tuple[str, ...]) -> str:
+    """Resuelve un binario de forma determinista con override explícito por variable de entorno."""
+    env_bin = os.environ.get(env_var, "").strip()
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        raise FileNotFoundError(
+            f"Binario '{name}' configurado en {env_var} no existe o no es ejecutable: {env_bin}"
+        )
+
+    for candidate in candidates:
+        p = Path(candidate)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+
+    found = shutil.which(name)
+    if found:
+        return found
+    raise FileNotFoundError(
+        f"Binario requerido '{name}' no encontrado (override: {env_var}; rutas: {', '.join(candidates)})"
+    )
+
+
 def find_chrome_binary() -> str:
-    """Encuentra el mejor binario Chrome/Chromium instalado en HADES."""
+    """Encuentra el mejor binario Chrome/Chromium instalado en HADES sin depender del PATH ambiental."""
     env_bin = os.environ.get("P9X_CHROME_BIN", "").strip()
-    if env_bin and Path(env_bin).is_file():
-        return env_bin
+    if env_bin:
+        p = Path(env_bin)
+        if p.is_file() and os.access(p, os.X_OK):
+            return str(p)
+        raise FileNotFoundError(
+            f"Binario Chrome configurado en P9X_CHROME_BIN no existe o no es ejecutable: {env_bin}"
+        )
+
+    if Path(DEFAULT_CHROME_BIN).is_file() and os.access(DEFAULT_CHROME_BIN, os.X_OK):
+        return DEFAULT_CHROME_BIN
+
+    for abs_path in (
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/google-chrome",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/opt/google/chrome/chrome",
+    ):
+        if Path(abs_path).is_file() and os.access(abs_path, os.X_OK):
+            return abs_path
 
     for name in ("google-chrome-stable", "google-chrome", "chromium", "chromium-browser"):
         found = shutil.which(name)
@@ -78,7 +125,6 @@ def find_chrome_binary() -> str:
         "/home/hades/.cache/ms-playwright/chromium-*/chrome-linux64/chrome",
         "/home/hades/.cache/ms-playwright/chromium-*/chrome-linux/chrome",
         "/root/.cache/ms-playwright/chromium-*/chrome-linux64/chrome",
-        "/opt/google/chrome/chrome",
     ]
     for pattern in search_globs:
         matches = sorted(glob.glob(pattern))

@@ -9,9 +9,11 @@ use crate::clip_dub_sfx::{ClipDubSfxOptions, process_clip};
 use crate::story::{pick_story, render_story_video};
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, Local, Timelike, Utc};
 use p9x_core::{
-    AccountStore, AppPaths, ChatMessage, EventBus, GrowthFunnel, GrowthTarget, LlmClient, P9xError,
-    P9xResult, TtsClient, assert_safe_media_source_url, atomic_write_json, clean_handle,
-    local_date_key, short_id,
+    AccountStore, AppPaths, ChatMessage, EventBus, GrowthFunnel, GrowthTarget,
+    IsolatedCommandSpec, LlmClient, P9xError, P9xResult, PublicationLedger, PublicationState,
+    TtsClient, WorkerStage, YtDlpRuntime, assert_safe_media_source_url, atomic_write_json,
+    clean_handle, global_resource_budget, local_date_key, resolve_ffmpeg_bin,
+    run_isolated_command, short_id,
 };
 use rand::Rng;
 use regex::Regex;
@@ -1282,10 +1284,51 @@ impl GrowthStudio {
         let config = self.store.snapshot();
         let target = config.growth_targets.iter().find(|t| &t.id == target_id)
             .ok_or_else(|| P9xError::FailedDependency("Selecciona una campaña TikTok con cuenta asociada.".into()))?;
+        let episode = identity.filter(|_| !options.dry_run);
+        let ledger = PublicationLedger::new(self.paths.data_dir.join("publication_ledger.json"));
+        let idempotency_key = match episode {
+            Some((series, part)) => format!("cdrama:{series}:part:{part}"),
+            None => format!("clip:{clip_id}"),
+        };
+
+        if !options.dry_run
+            && let Some(existing) = ledger.get("tiktok", &target.account_id, &idempotency_key)
+        {
+            match existing.state {
+                PublicationState::Confirmed => {
+                    let same_media = existing.media_path == video_path.to_string_lossy();
+                    if let Some((series, part)) = episode {
+                        if existing.queue_advanced
+                            && !same_media
+                            && self.cdrama.publication_part_uploaded(series, part, &target.handle)?
+                        {
+                            return Err(P9xError::Conflict("La parte C-Drama ya se publicó.".into()));
+                        }
+                        self.complete_cdrama_publication(clip_id, series, part)?;
+                    } else {
+                        self.mark_clip_posted(clip_id)?;
+                    }
+                    let _ = ledger.mark_queue_advanced("tiktok", &target.account_id, &idempotency_key);
+                    return Ok(serde_json::json!({
+                        "ok": true,
+                        "posted": true,
+                        "reconciled": true,
+                        "idempotent": true,
+                        "remoteId": existing.remote_id,
+                    }));
+                }
+                PublicationState::Uncertain => {
+                    return Err(P9xError::Conflict(
+                        "Publicación en estado incierto (uncertain): verifica en TikTok o reconcilia antes de reenviar el MP4.".into(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+
         let up = self.upload_provider.as_ref().ok_or_else(|| P9xError::ServiceUnavailable(
             "Proveedor de subida TikTok no conectado.".into()
         ))?;
-        let episode = identity.filter(|_| !options.dry_run);
         if let Some((series, part)) = episode {
             if self.cdrama.publication_part_uploaded(series, part, &target.handle)? {
                 return Err(P9xError::Conflict("La parte C-Drama ya se publicó.".into()));
@@ -1296,7 +1339,7 @@ impl GrowthStudio {
                 return Err(P9xError::Conflict("La parte C-Drama ya se publicó.".into()));
             }
             if clips.iter().filter(edition).any(|other|
-                matches!(other.upload_status.as_str(), "uploading" | "confirmed_pending_queue"))
+                matches!(other.upload_status.as_str(), "uploading" | "confirmed_pending_queue" | "uncertain"))
             {
                 return Err(P9xError::Conflict("La parte tiene una publicación pendiente de verificar en TikTok.".into()));
             }
@@ -1305,23 +1348,107 @@ impl GrowthStudio {
                 Ok(())
             })?;
         }
+        if !options.dry_run {
+            let (s_opt, p_opt) = match episode {
+                Some((s, p)) => (Some(s), Some(p)),
+                None => (None, None),
+            };
+            ledger.ensure_rendered(
+                "tiktok",
+                &target.account_id,
+                &idempotency_key,
+                &video_path,
+                s_opt,
+                p_opt,
+            )?;
+            ledger.mark_sent("tiktok", &target.account_id, &idempotency_key, None, None, 0, false)?;
+        }
         let (caption, _) = build_clean_tiktok_upload_payload(&clip, &target.handle);
-        let result = up.upload_clip(&target.account_id, &video_path, &caption, options).await?;
+        let result = match up.upload_clip(&target.account_id, &video_path, &caption, options).await {
+            Ok(res) => res,
+            Err(err) => {
+                if !options.dry_run {
+                    let _ = ledger.mark_uncertain(
+                        "tiktok",
+                        &target.account_id,
+                        &idempotency_key,
+                        err.to_string(),
+                        None,
+                        None,
+                    );
+                    let _ = self.update_clip(clip_id, |clip| {
+                        clip.upload_status = "uncertain".into();
+                        Ok(())
+                    });
+                }
+                return Err(err);
+            }
+        };
         if let Some((series, part)) = episode {
             if publication_confirmed(&result) {
+                let remote_id = result["videoId"]
+                    .as_str()
+                    .or_else(|| result["postId"].as_str())
+                    .or_else(|| result["video_id"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(clip_id)
+                    .to_string();
+                ledger.mark_confirmed(
+                    "tiktok",
+                    &target.account_id,
+                    &idempotency_key,
+                    remote_id,
+                    Some("confirmed".into()),
+                )?;
                 self.update_clip(clip_id, |clip| {
                     clip.upload_status = "confirmed_pending_queue".into();
                     Ok(())
                 })?;
                 self.complete_cdrama_publication(clip_id, series, part)?;
+                let _ = ledger.mark_queue_advanced("tiktok", &target.account_id, &idempotency_key);
             } else if result["ok"] == false && result["posted"] != true {
+                let reason = result["error"].as_str().unwrap_or("rechazado por proveedor TikTok");
+                let _ = ledger.mark_rejected("tiktok", &target.account_id, &idempotency_key, reason);
                 self.update_clip(clip_id, |clip| {
                     clip.upload_status = "error".into();
                     Ok(())
                 })?;
+            } else {
+                let _ = ledger.mark_uncertain(
+                    "tiktok",
+                    &target.account_id,
+                    &idempotency_key,
+                    "Respuesta sin confirmación explícita de TikTok",
+                    None,
+                    None,
+                );
+                self.update_clip(clip_id, |clip| {
+                    clip.upload_status = "uncertain".into();
+                    Ok(())
+                })?;
             }
-        } else if !options.dry_run && publication_confirmed(&result) {
-            self.mark_clip_posted(clip_id)?;
+        } else if !options.dry_run {
+            if publication_confirmed(&result) {
+                let remote_id = result["videoId"]
+                    .as_str()
+                    .or_else(|| result["postId"].as_str())
+                    .or_else(|| result["video_id"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(clip_id)
+                    .to_string();
+                ledger.mark_confirmed(
+                    "tiktok",
+                    &target.account_id,
+                    &idempotency_key,
+                    remote_id,
+                    Some("confirmed".into()),
+                )?;
+                self.mark_clip_posted(clip_id)?;
+                let _ = ledger.mark_queue_advanced("tiktok", &target.account_id, &idempotency_key);
+            } else if result["ok"] == false && result["posted"] != true {
+                let reason = result["error"].as_str().unwrap_or("rechazado por proveedor TikTok");
+                let _ = ledger.mark_rejected("tiktok", &target.account_id, &idempotency_key, reason);
+            }
         }
         Ok(result)
     }
@@ -1418,27 +1545,39 @@ impl GrowthStudio {
         std::fs::create_dir(tmpdir)?;
         let raw_dl = tmpdir.join("source.mp4");
 
-        let mut downloader = Command::new("yt-dlp");
-        downloader
-            .kill_on_drop(true)
-            .args([
-                "--ignore-config",
-                "-f",
-                "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best",
-                "--merge-output-format",
-                "mp4",
-                "--no-playlist",
-                "-o",
-                &raw_dl.to_string_lossy(),
-                &req.source_url,
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        let dl_status = tokio::time::timeout(std::time::Duration::from_secs(300), downloader.status()).await
-            .map_err(|_| P9xError::ServiceUnavailable("La descarga del video excedió el tiempo permitido.".into()))?
-            .map_err(|_| P9xError::ServiceUnavailable("No se pudo iniciar yt-dlp.".into()))?;
+        let ytdlp_rt = YtDlpRuntime::resolve(&self.paths.root)?;
+        let ffmpeg_bin = resolve_ffmpeg_bin()?;
+        ytdlp_rt.log_selection("growth.render_clip_file");
+        self.log_activity(
+            "info",
+            &req.target_handle,
+            &format!(
+                "Toolchain clip: yt-dlp={} js_runtime={} ffmpeg={}",
+                ytdlp_rt.ytdlp_bin.display(),
+                ytdlp_rt.js_runtime_arg,
+                ffmpeg_bin.display()
+            ),
+        );
 
-        if !dl_status.success() || !raw_dl.exists() {
+        let ytdlp_args = build_growth_ytdlp_args(&ytdlp_rt.js_runtime_arg, &raw_dl, &req.source_url);
+        let mut dl_spec = IsolatedCommandSpec::new(
+            &ytdlp_rt.ytdlp_bin,
+            ytdlp_args,
+            WorkerStage::Render,
+            "growth.ytdlp_download",
+            std::time::Duration::from_secs(300),
+        );
+        dl_spec.heavy_render = false;
+        let dl_res = run_isolated_command(dl_spec).await.map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("timeout") {
+                P9xError::ServiceUnavailable("La descarga del video excedió el tiempo permitido.".into())
+            } else {
+                P9xError::ServiceUnavailable(msg)
+            }
+        })?;
+
+        if !dl_res.status.success() || !raw_dl.exists() {
             return Err(P9xError::BadGateway("yt-dlp no pudo descargar el video origen.".into()));
         }
 
@@ -1558,7 +1697,13 @@ impl GrowthStudio {
             }
         }
 
+        let threads_arg = global_resource_budget()
+            .config()
+            .worker_threads_limit
+            .to_string();
         args.extend([
+            "-threads".to_string(),
+            threads_arg,
             "-c:a".to_string(),
             "aac".to_string(),
             "-b:a".to_string(),
@@ -1570,13 +1715,22 @@ impl GrowthStudio {
             out_mp4.to_string_lossy().to_string(),
         ]);
 
-        let mut encoder = Command::new("ffmpeg");
-        encoder.kill_on_drop(true).args(&args)
-            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        let ff_status = tokio::time::timeout(std::time::Duration::from_secs(300), encoder.status()).await
-            .map_err(|_| P9xError::ServiceUnavailable("FFmpeg excedió el tiempo permitido.".into()))?
-            .map_err(|_| P9xError::ServiceUnavailable("No se pudo iniciar FFmpeg.".into()))?;
-        if !ff_status.success() {
+        let ff_spec = IsolatedCommandSpec::new(
+            &ffmpeg_bin,
+            args,
+            WorkerStage::Render,
+            "growth.ffmpeg_clip_encode",
+            std::time::Duration::from_secs(300),
+        );
+        let ff_res = run_isolated_command(ff_spec).await.map_err(|e| {
+            let msg = e.to_string();
+            if msg.contains("timeout") {
+                P9xError::ServiceUnavailable("FFmpeg excedió el tiempo permitido.".into())
+            } else {
+                P9xError::ServiceUnavailable(msg)
+            }
+        })?;
+        if !ff_res.status.success() {
             return Err(P9xError::BadGateway("FFmpeg falló renderizando clip 9:16.".into()));
         }
 
@@ -1718,6 +1872,37 @@ impl GrowthStudio {
     }
 }
 
+/// Build deterministic `yt-dlp` arguments for Growth clip downloads, pinning
+/// `--js-runtimes node:<path>` explicitly so EJS/Node 22 is always active.
+pub fn build_growth_ytdlp_args(js_runtime_arg: &str, raw_dl: &Path, source_url: &str) -> Vec<String> {
+    vec![
+        "--ignore-config".to_string(),
+        "--js-runtimes".to_string(),
+        js_runtime_arg.to_string(),
+        "-f".to_string(),
+        "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best"
+            .to_string(),
+        "--merge-output-format".to_string(),
+        "mp4".to_string(),
+        "--no-playlist".to_string(),
+        "-o".to_string(),
+        raw_dl.to_string_lossy().into_owned(),
+        source_url.to_string(),
+    ]
+}
+
+/// Build the `tokio::process::Command` for `yt-dlp` using a resolved `YtDlpRuntime`.
+pub fn build_growth_ytdlp_command(
+    runtime: &YtDlpRuntime,
+    raw_dl: &Path,
+    source_url: &str,
+) -> Command {
+    let args = build_growth_ytdlp_args(&runtime.js_runtime_arg, raw_dl, source_url);
+    let mut cmd = Command::new(&runtime.ytdlp_bin);
+    cmd.kill_on_drop(true).args(&args);
+    cmd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1844,6 +2029,450 @@ mod tests {
         assert!(escaped.contains("\\/"));
         assert!(escaped.contains("\\["));
         assert!(escaped.contains("\\]"));
+    }
+
+    #[test]
+    fn test_growth_ytdlp_command_injects_js_runtimes_and_resolves_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(short_id("p9x-growth-tc"));
+        let venv_bin = root.join("venv/bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        let fake_ytdlp = venv_bin.join("yt-dlp");
+        let fake_node = root.join("node");
+        for bin in [&fake_ytdlp, &fake_node] {
+            std::fs::write(bin, "#!/bin/sh\nexit 0\n").unwrap();
+            let mut perms = std::fs::metadata(bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(bin, perms).unwrap();
+        }
+
+        let rt = YtDlpRuntime::resolve_with_overrides(&root, None, Some(&fake_node)).unwrap();
+        assert_eq!(rt.ytdlp_bin, fake_ytdlp);
+        assert_eq!(rt.js_runtime_arg, format!("node:{}", fake_node.display()));
+
+        let raw_dl = root.join("source.mp4");
+        let args = build_growth_ytdlp_args(&rt.js_runtime_arg, &raw_dl, "https://example.invalid/v");
+        let js_idx = args
+            .iter()
+            .position(|a| a == "--js-runtimes")
+            .expect("missing --js-runtimes flag");
+        assert_eq!(args[js_idx + 1], format!("node:{}", fake_node.display()));
+        assert!(args.iter().any(|a| a == "--ignore-config"));
+
+        let cmd = build_growth_ytdlp_command(&rt, &raw_dl, "https://example.invalid/v");
+        assert_eq!(cmd.as_std().get_program(), fake_ytdlp.as_os_str());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_growth_ytdlp_missing_binary_returns_clear_error() {
+        let root = std::env::temp_dir().join(short_id("p9x-growth-missing"));
+        let missing_yt = root.join("missing-yt-dlp");
+        let missing_node = root.join("missing-node");
+
+        let err_yt = YtDlpRuntime::resolve_with_overrides(&root, Some(&missing_yt), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err_yt.contains("P9X_YTDLP_BIN"), "err={err_yt}");
+        assert!(err_yt.contains("missing-yt-dlp"), "err={err_yt}");
+
+        let err_node = YtDlpRuntime::resolve_with_overrides(&root, None, Some(&missing_node))
+            .unwrap_err()
+            .to_string();
+        assert!(err_node.contains("P9X_NODE_BIN"), "err={err_node}");
+        assert!(err_node.contains("missing-node"), "err={err_node}");
+    }
+
+    #[tokio::test]
+    async fn test_growth_rust_toolchain_fixture_end_to_end_local_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let project_root = PathBuf::from("/home/hades/Proyectos/Projecto-9x");
+        let ytdlp_rt = YtDlpRuntime::resolve(&project_root).expect("resolve yt-dlp + node");
+        let ffmpeg_bin = resolve_ffmpeg_bin().expect("resolve ffmpeg");
+        let ffprobe_bin = p9x_core::resolve_ffprobe_bin().expect("resolve ffprobe");
+
+        let tmp = std::env::temp_dir().join(short_id("p9x-rust-fixture"));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src_mp4 = tmp.join("authorized_fixture.mp4");
+        let dl_mp4 = tmp.join("downloaded_source.mp4");
+
+        // Generate a local 1s MP4 fixture with resolved ffmpeg
+        let gen_status = Command::new(&ffmpeg_bin)
+            .args([
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=320x240:rate=24",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+                &src_mp4.to_string_lossy(),
+            ])
+            .status()
+            .await
+            .expect("spawn ffmpeg fixture");
+        assert!(gen_status.success(), "ffmpeg fixture generation failed");
+
+        let fixture_bytes = std::fs::read(&src_mp4).expect("read fixture mp4");
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = fixture_bytes.clone();
+                tokio::spawn(async move {
+                    let mut req_buf = [0_u8; 1024];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let is_head = req.starts_with("HEAD ");
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(header.as_bytes()).await;
+                    if !is_head {
+                        let _ = sock.write_all(&body).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/fixture.mp4");
+        let mut dl_cmd = build_growth_ytdlp_command(&ytdlp_rt, &dl_mp4, &url);
+        let dl_out = dl_cmd
+            .arg("-v")
+            .output()
+            .await
+            .expect("run real yt-dlp command");
+        server.abort();
+
+        let stderr_txt = String::from_utf8_lossy(&dl_out.stderr);
+        assert!(
+            dl_out.status.success() && dl_mp4.is_file(),
+            "yt-dlp failed (bin={}, js_runtime={}): {}",
+            ytdlp_rt.ytdlp_bin.display(),
+            ytdlp_rt.js_runtime_arg,
+            stderr_txt
+        );
+        assert!(
+            stderr_txt.contains("JS runtimes: node"),
+            "expected Node JS runtime confirmation in yt-dlp -v output, got: {stderr_txt}"
+        );
+
+        let probe = Command::new(&ffprobe_bin)
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "format=duration",
+                "-of",
+                "default=nw=1:nk=1",
+                &dl_mp4.to_string_lossy(),
+            ])
+            .output()
+            .await
+            .expect("run ffprobe");
+        assert!(probe.status.success());
+        let dur: f64 = String::from_utf8_lossy(&probe.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0.0);
+        assert!(dur >= 0.8, "expected fixture duration >= 0.8s, got {dur}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cdrama_upload_timeout_rejection_and_post_restart_idempotency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockUploader {
+            calls: Arc<AtomicUsize>,
+            mode: Arc<Mutex<&'static str>>,
+        }
+
+        impl TikTokUploadProvider for MockUploader {
+            fn upload_clip<'a>(
+                &'a self,
+                _account_id: &'a str,
+                _video_path: &'a Path,
+                _caption: &'a str,
+                _options: &'a GrowthUploadOptions,
+            ) -> Pin<Box<dyn Future<Output = P9xResult<serde_json::Value>> + Send + 'a>> {
+                let calls = self.calls.clone();
+                let mode = *self.mode.lock().unwrap();
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    match mode {
+                        "timeout" => Err(P9xError::ServiceUnavailable("network timeout".into())),
+                        "reject" => Ok(serde_json::json!({
+                            "ok": false,
+                            "posted": false,
+                            "error": "TikTok rejected video"
+                        })),
+                        "confirm" => Ok(serde_json::json!({
+                            "ok": true,
+                            "posted": true,
+                            "videoId": "tt_vid_9001"
+                        })),
+                        _ => unreachable!(),
+                    }
+                })
+            }
+        }
+
+        let root = std::env::temp_dir().join(short_id("p9x-cdrama-idem"));
+        let paths = AppPaths::new(&root);
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        let clips_dir = root.join("growth_clips");
+        std::fs::create_dir_all(&clips_dir).unwrap();
+        let mp4 = clips_dir.join("part1.mp4");
+        std::fs::write(&mp4, b"cdrama-part1-mp4").unwrap();
+        let mp4_p2 = clips_dir.join("part2.mp4");
+        std::fs::write(&mp4_p2, b"cdrama-part2-mp4").unwrap();
+
+        std::fs::write(
+            &paths.cdrama_series_queue_json,
+            r#"{"series":[{"id":"ser1","status":"active","target_handle":"@demo","total_parts":2,"next_part":1,"uploaded_parts":0,"parts":[{"part":1,"start_sec":0,"end_sec":10},{"part":2,"start_sec":10,"end_sec":20}]}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            clips_dir.join("clips_index.json"),
+            r#"[
+                {"id":"clip-p1","filename":"part1.mp4","seriesId":"ser1","part":1,"targetId":"t1"},
+                {"id":"clip-p2","filename":"part2.mp4","seriesId":"ser1","part":2,"targetId":"t1"}
+            ]"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            &paths.config_json,
+            r#"{"growthTargets":[{"id":"t1","handle":"demo","accountId":"acc_tt_1"}]}"#,
+        )
+        .unwrap();
+        let store = Arc::new(AccountStore::load(paths.clone()).unwrap());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mode = Arc::new(Mutex::new("timeout"));
+        let uploader: Arc<dyn TikTokUploadProvider> = Arc::new(MockUploader {
+            calls: calls.clone(),
+            mode: mode.clone(),
+        });
+        let studio = GrowthStudio::new(
+            paths.clone(),
+            store.clone(),
+            EventBus::new(8),
+            LlmClient::default(),
+            TtsClient::default(),
+            None,
+            Some(uploader.clone()),
+        );
+
+        // 1. Timeout on part 1 -> `uncertain`, MP4 preserved, queue NOT advanced, blind retry blocked
+        let err_to = studio
+            .upload_clip_to_tiktok("clip-p1", &GrowthUploadOptions::default())
+            .await
+            .unwrap_err();
+        assert!(err_to.to_string().contains("network timeout"));
+        assert!(mp4.is_file());
+        assert_eq!(studio.cdrama.list_series()[0].uploaded_parts, 0);
+        let ledger = PublicationLedger::new(paths.data_dir.join("publication_ledger.json"));
+        assert_eq!(
+            ledger.get("tiktok", "acc_tt_1", "cdrama:ser1:part:1").unwrap().state,
+            PublicationState::Uncertain
+        );
+
+        let blind_retry = studio
+            .upload_clip_to_tiktok("clip-p1", &GrowthUploadOptions::default())
+            .await
+            .unwrap_err();
+        assert!(blind_retry.to_string().contains("uncertain"));
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "must not blindly re-upload");
+
+        // 2. Provider rejection on part 2 -> MP4 preserved, queue intact
+        *mode.lock().unwrap() = "reject";
+        let rej = studio
+            .upload_clip_to_tiktok("clip-p2", &GrowthUploadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(rej["ok"], false);
+        assert!(mp4_p2.is_file());
+        assert_eq!(studio.cdrama.list_series()[0].uploaded_parts, 0);
+        assert_eq!(
+            ledger.get("tiktok", "acc_tt_1", "cdrama:ser1:part:2").unwrap().state,
+            PublicationState::Rendered
+        );
+
+        // 3. Confirm part 2 -> advances queue once; simulated restart + retry is idempotent (0 new uploads)
+        *mode.lock().unwrap() = "confirm";
+        let ok2 = studio
+            .upload_clip_to_tiktok("clip-p2", &GrowthUploadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(ok2["posted"], true);
+        assert_eq!(studio.cdrama.list_series()[0].uploaded_parts, 1);
+        let calls_after_confirm = calls.load(Ordering::SeqCst);
+
+        // Simulate restart where clips_index lost `posted: true` but durable ledger kept `confirmed`
+        let studio_restarted = GrowthStudio::new(
+            paths.clone(),
+            store,
+            EventBus::new(8),
+            LlmClient::default(),
+            TtsClient::default(),
+            None,
+            Some(uploader),
+        );
+        studio_restarted
+            .update_clip("clip-p2", |c| {
+                c.posted = false;
+                c.upload_status = "rendered".into();
+                Ok(())
+            })
+            .unwrap();
+        let rec_res = studio_restarted
+            .upload_clip_to_tiktok("clip-p2", &GrowthUploadOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(rec_res["idempotent"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), calls_after_confirm);
+        assert_eq!(studio_restarted.cdrama.list_series()[0].uploaded_parts, 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_hades_resource_budget_serializes_real_ffmpeg_and_measures_stages() {
+        use p9x_core::{
+            ResourceBudgetConfig, ResourceBudgetManager, resolve_ffprobe_bin,
+            run_isolated_command_with_manager,
+        };
+
+        let ffmpeg_bin = resolve_ffmpeg_bin().expect("resolve ffmpeg");
+        let ffprobe_bin = resolve_ffprobe_bin().expect("resolve ffprobe");
+        let tmp = std::env::temp_dir().join(format!("p9x_rb_media_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).expect("mkdir");
+
+        let manager = ResourceBudgetManager::new(ResourceBudgetConfig {
+            max_heavy_renders: 1,
+            worker_threads_limit: 2,
+            cpu_weight: 20,
+            cpu_quota_percent: Some(150),
+            memory_high_mb: 1024,
+            memory_max_mb: 1536,
+            tasks_max: 64,
+            use_systemd_scope: false,
+        });
+
+        // Spawn two concurrent real ffmpeg encodes and assert strict serialization (max_in_flight == 1).
+        let mut handles = Vec::new();
+        for idx in 0..2 {
+            let mgr = manager.clone();
+            let ff = ffmpeg_bin.clone();
+            let out = tmp.join(format!("clip_{idx}.mp4"));
+            handles.push(tokio::spawn(async move {
+                let spec = IsolatedCommandSpec::new(
+                    ff,
+                    vec![
+                        "-y".into(),
+                        "-v".into(),
+                        "error".into(),
+                        "-f".into(),
+                        "lavfi".into(),
+                        "-i".into(),
+                        "testsrc=duration=1:size=320x240:rate=15".into(),
+                        "-f".into(),
+                        "lavfi".into(),
+                        "-i".into(),
+                        "sine=frequency=440:duration=1".into(),
+                        "-threads".into(),
+                        "2".into(),
+                        "-c:v".into(),
+                        "libx264".into(),
+                        "-preset".into(),
+                        "ultrafast".into(),
+                        "-c:a".into(),
+                        "aac".into(),
+                        out.to_string_lossy().to_string(),
+                    ],
+                    WorkerStage::Render,
+                    format!("test.ffmpeg_encode_{idx}"),
+                    std::time::Duration::from_secs(30),
+                );
+                let res = run_isolated_command_with_manager(&mgr, spec)
+                    .await
+                    .expect("ffmpeg render ok");
+                assert!(res.status.success(), "ffmpeg clip_{idx} failed");
+                out
+            }));
+        }
+
+        let mut outs = Vec::new();
+        for h in handles {
+            outs.push(h.await.expect("join"));
+        }
+
+        // Probe generated fixture under Transcription stage.
+        let mut probe_spec = IsolatedCommandSpec::new(
+            ffprobe_bin,
+            vec![
+                "-v".into(),
+                "error".into(),
+                "-show_entries".into(),
+                "format=duration".into(),
+                "-of".into(),
+                "default=noprint_wrappers=1:nokey=1".into(),
+                outs[0].to_string_lossy().to_string(),
+            ],
+            WorkerStage::Transcription,
+            "test.ffprobe_duration",
+            std::time::Duration::from_secs(15),
+        );
+        probe_spec.heavy_render = false;
+        probe_spec.capture_output = true;
+        let probe_res = run_isolated_command_with_manager(&manager, probe_spec)
+            .await
+            .expect("ffprobe ok");
+        assert!(probe_res.status.success());
+        let dur: f64 = String::from_utf8_lossy(&probe_res.stdout)
+            .trim()
+            .parse()
+            .unwrap_or(0.0);
+        assert!(dur > 0.5, "expected valid duration > 0.5s, got {dur}");
+
+        let snap = manager.snapshot();
+        assert_eq!(snap.queue.max_heavy_renders, 1);
+        assert_eq!(snap.queue.max_observed_in_flight, 1);
+        assert_eq!(snap.queue.in_flight, 0);
+        assert_eq!(snap.by_stage["render"].ok_count, 2);
+        assert_eq!(snap.by_stage["transcription"].ok_count, 1);
+        assert!(
+            snap.by_stage["render"].max_duration_ms > 0,
+            "expected non-zero render duration"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
