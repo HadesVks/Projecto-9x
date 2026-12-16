@@ -172,6 +172,9 @@ function buildLivesFixtureServer() {
       useVpn: true,
       checkIntervalSec: 60,
       donation: { enabled: false, text: '' }
+    }, {
+      id: 'mon_orphan', name: 'Monitor huérfano', enabled: true, accountId: 'missing',
+      runtime: { state: 'missing_target_account', lastMessage: 'Cuenta destino inexistente. Reasigna la cuenta.' }
     }
   ];
 
@@ -227,6 +230,9 @@ function buildLivesFixtureServer() {
   let robloxIngest = {
     ok: true,
     connected: true,
+    tcpConnected: true,
+    videoReady: true,
+    streaming: false,
     kbps: 3200,
     remoteIp: '10.0.0.42',
     port: 19550,
@@ -287,7 +293,14 @@ function buildLivesFixtureServer() {
     }
 
     if (p === '/api/auth/status') {
-      return sendJson(200, { ok: true, pinEnabled: false, authenticated: true });
+      return sendJson(200, { ok: true, pinEnabled: true, authenticated: true });
+    }
+    if (p === '/api/auth/logout' && method === 'POST') {
+      return sendJson(200, { ok: true });
+    }
+    if (p === '/api/auth/login' && method === 'POST') {
+      await readJsonBody(req);
+      return sendJson(200, { success: true });
     }
     if (p === '/api/bootstrap') {
       return sendJson(200, {
@@ -314,6 +327,7 @@ function buildLivesFixtureServer() {
         monitors,
         radar,
         streams,
+        robloxIngest,
         liveSchedules: schedules,
         tts: { config: ttsConfig, health: { ok: true }, voices: [{ id: 'qwen3:ryan', name: 'Ryan' }], recentSpeaks: [] },
         analytics: { today: {}, last7d: {}, last30d: {}, allTime: {}, dailySeries: [], hallOfFame: [], byAccount: [], recentSessions: [] },
@@ -328,7 +342,14 @@ function buildLivesFixtureServer() {
       });
     }
     if (p === '/api/vpn/status') {
-      return sendJson(200, { ok: true, tunUp: vpnUp, active: vpnUp, connected: vpnUp, activeProfile: 'us-ny', profiles: [] });
+      return sendJson(200, { ok: true, tunUp: vpnUp, active: vpnUp, connected: vpnUp,
+        activeProfileId: 'us-ny', profiles: [{ id: 'us-ny' }], canFailover: false });
+    }
+    if (p === '/api/discovery/search') {
+      const query = url.searchParams.get('q');
+      return sendJson(200, query === 'bloqueado'
+        ? { success: false, blocked: true, items: [], error: 'YouTube bloqueó temporalmente la consulta.' }
+        : { success: true, items: [] });
     }
     if (p === '/api/system/telemetry' || p === '/api/system/metrics') {
       return sendJson(200, { ok: true, cpuPct: 12, ramPct: 45, vaapiAvailable: true });
@@ -503,10 +524,25 @@ function buildLivesFixtureServer() {
       return sendJson(200, { ok: true, live: true, ingest: robloxIngest });
     }
 
+    if (p === '/api/roblox/connect' && method === 'POST') {
+      const body = await readJsonBody(req);
+      recorded.push({ method, path: p, body });
+      return sendJson(200, {
+        ok: true,
+        state: { config: { hasStreamlabsToken: true, streamlabsState: 'disconnected' } },
+        status: { listeners: [{ key: 'roblox', target: body.target, state: 'connected' }] }
+      });
+    }
+    if (p === '/api/roblox/stage' && method === 'POST') {
+      const body = await readJsonBody(req);
+      recorded.push({ method, path: p, body });
+      return sendJson(200, { ok: true, event: { stageId: body.stageId } });
+    }
+
     if (p === '/api/roblox/config' && method === 'PATCH') {
       const body = await readJsonBody(req);
       recorded.push({ method, path: p, body });
-      return sendJson(200, { ok: true, state: { config: body } });
+      return sendJson(200, { ok: true, config: body });
     }
 
     if (p === '/overlay' || p === '/overlay/' || p === '/overlay.html') {
@@ -833,7 +869,17 @@ describe('Phase 3 Lives UI — VPN Routing, Form Contracts, 503 vpnDown & Respon
       assert.deepEqual(rbxCalls[0].body.extraAccountIds, ['acc_yt_1']);
       assert.equal(rbxCalls[1].body.useVpn, false);
       const rbxBadge = await evalJs(`document.getElementById('rbxLiveStreamBadge')?.textContent || ''`);
-      assert.match(rbxBadge, /directo/i);
+      assert.match(rbxBadge, /esperando salida de vídeo.*directo/i);
+
+      await evalJs(`(() => {
+        document.getElementById('rbxTikTokTarget').value = 'fixture_chat';
+        document.getElementById('rbxConnectChatBtn').click();
+        document.querySelector('[data-rbx-stage="auto"]').click();
+      })()`);
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.match(await evalJs(`document.getElementById('rbxChatStatusBadge').textContent`), /@fixture_chat.*connected/);
+      assert.match(await evalJs(`document.getElementById('rbxStreamlabsStatus').textContent`), /Streamlabs Socket: disconnected/);
+      assert.ok(recorded.some(r => r.path === '/api/roblox/stage' && r.body.stageId === 'auto'));
 
       // 11. Responsive + dual theme (dark & light) 0 horizontal overflow check at 1440x900 & 390x844
       const viewports = [
@@ -855,6 +901,111 @@ describe('Phase 3 Lives UI — VPN Routing, Form Contracts, 503 vpnDown & Respon
           deviceScaleFactor: 1,
           mobile: vp.mobile
         });
+        const activeId = () => evalJs('document.activeElement.id');
+        const press = async (key, modifiers = 0) => {
+          const virtualKey = key === 'Tab' ? 9 : 27;
+          const params = { key, code: key, windowsVirtualKeyCode: virtualKey, modifiers };
+          await cdp.send('Input.dispatchKeyEvent', { ...params, type: 'rawKeyDown' });
+          await cdp.send('Input.dispatchKeyEvent', { ...params, type: 'keyUp' });
+        };
+        await evalJs(`document.getElementById('pinBtn').click()`);
+        assert.equal(await activeId(), 'pinConfigInput');
+        await press('Tab', 8);
+        assert.equal(await activeId(), 'pinCloseModalBtn');
+        await press('Tab');
+        assert.equal(await activeId(), 'pinConfigInput');
+        await press('Escape');
+        assert.equal(await activeId(), 'pinBtn');
+        await evalJs(`document.getElementById('pinBtn').click(); document.getElementById('pinCloseModalBtn').click()`);
+        assert.equal(await activeId(), 'pinBtn');
+        await evalJs(`document.getElementById('pinBtn').click(); document.getElementById('pinLogoutBtn').click()`);
+        for (let i = 0; i < 40 && await activeId() !== 'pinUnlockInput'; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        assert.equal(await activeId(), 'pinUnlockInput');
+        await press('Escape');
+        assert.equal(await activeId(), 'pinUnlockInput');
+        await press('Tab', 8);
+        assert.equal(await activeId(), 'pinUnlockBtn');
+        await press('Tab');
+        assert.equal(await activeId(), 'pinUnlockInput');
+        await evalJs(`document.getElementById('pinUnlockInput').value = 'fixture';
+          document.getElementById('pinUnlockBtn').click()`);
+        for (let i = 0; i < 40 && await activeId() !== 'pinBtn'; i++) {
+          await new Promise((resolve) => setTimeout(resolve, 25));
+        }
+        assert.equal(await activeId(), 'pinBtn');
+
+        const episode = { id: 'episode', filename: 'episode.mp4', seriesId: 'demo', seriesTitle: 'Serie de prueba',
+          part: 2, fileStatus: 'present', queueStatus: 'pending', posted: false };
+        await evalJs(`window.Projecto9xHub.openPlatform('tiktok', 'growth-clips');
+          Projecto9xGrowth.applySnapshot(${JSON.stringify({
+            clips: [episode, { id: 'loose', filename: 'solo disco.mp4', fileStatus: 'unindexed' },
+              { id: 'missing', filename: 'ausente.mp4', fileStatus: 'missing' }],
+            cdramaSeries: [{ id: 'demo', title: 'Serie de prueba', next_part: 2, uploaded_parts: 1, total_parts: 3 }]
+          })})`);
+        assert.match(await evalJs(`document.querySelector('[data-clip-id="episode"]').innerText`), /Serie de prueba · Parte 2[\s\S]*Cola: pendiente/);
+        assert.match(await evalJs(`document.querySelector('[data-clip-id="loose"]').innerText`), /MP4 sin indexar/);
+        assert.equal(await evalJs(`document.querySelector('[data-clip-id="loose"] a').getAttribute('href')`), '/clips-assets/solo%20disco.mp4');
+        assert.match(await evalJs(`document.querySelector('[data-clip-id="missing"]').innerText`), /MP4 ausente/);
+        assert.equal(await evalJs(`document.querySelector('[data-clip-id="missing"] video') === null`), true);
+        await evalJs(`Projecto9xGrowth.applySnapshot(${JSON.stringify({
+          clips: [{ ...episode, queueStatus: 'published', posted: true }],
+          cdramaSeries: [{ id: 'demo', title: 'Serie de prueba', next_part: 3, uploaded_parts: 2, total_parts: 3 }]
+        })})`);
+        assert.match(await evalJs(`document.querySelector('[data-clip-id="episode"]').innerText`), /Cola: parte publicada/);
+        assert.equal(await evalJs(`document.querySelector('[data-clip-id="episode"] [data-act="upload"]') === null`), true);
+        assert.match(await evalJs(`document.querySelector('[data-series-id="demo"]').textContent`), /Próximo:[\s\S]*Ep. 3/);
+
+        await evalJs(`Projecto9xGrowth.applySnapshot({ cdramaSeries: [
+          { id: 'demo', title: 'Serie de prueba', status: 'completed', next_part: 4, uploaded_parts: 3, total_parts: 3 }
+        ] })`);
+        assert.match(await evalJs(`document.querySelector('[data-series-id="demo"]').textContent`), /Sin partes pendientes/);
+
+        await evalJs(`window.Projecto9xHub.openPlatform('tiktok', 'roblox')`);
+        for (const [tcpConnected, videoReady, live, streaming, badge] of [
+          [false, false, false, false, /TCP desconectado/],
+          [true, false, false, false, /sin vídeo H.264/],
+          [true, true, false, false, /Vídeo listo/],
+          [true, true, true, true, /Vídeo listo/]
+        ]) {
+          const state = { tcpConnected, videoReady, live, streaming };
+          const result = await evalJs(`(() => {
+            const get = id => document.getElementById(id);
+            Projecto9xRoblox.applyIngestStatus(${JSON.stringify(state)});
+            const start = get('rbxGoLiveBtn');
+            if (!${videoReady}) start.dispatchEvent(new Event('click'));
+            return {
+              disabled: start.disabled,
+              capture: get('rbxIngestBadge').textContent,
+              hint: get('rbxStartLiveHint').textContent,
+              live: get('rbxLiveStreamBadge').textContent,
+              stop: get('rbxStopLiveBtn').disabled,
+              music: get('rbxWebMusicSelect').getBoundingClientRect().width > 0
+            };
+          })()`);
+          assert.equal(result.disabled, !videoReady || live);
+          assert.match(result.capture, badge);
+          assert.equal(result.stop, !live);
+          assert.equal(result.music, true);
+          if (!videoReady) assert.match(result.hint, /:19550.*OBS/);
+          if (streaming) assert.match(result.live, /EN VIVO/);
+        }
+        assert.equal(recorded.filter(r => r.path === '/api/roblox/go-live').length, 2);
+        await evalJs(`window.Projecto9xHub.openPlatform('tiktok', 'monitors')`);
+        assert.match(await evalJs(`document.querySelector('[data-monitor-id="mon_orphan"]').innerText`), /Cuenta destino inexistente/);
+        await evalJs(`window.Projecto9xHub.openPlatform('tiktok', 'discover')`);
+        for (const [query, message] of [['bloqueado', /bloqueó/], ['sin resultados', /No se encontraron directos/]]) {
+          await evalJs(`document.getElementById('discoverKeyword').value = ${JSON.stringify(query)}; document.getElementById('discoverSearchBtn').click()`);
+          await new Promise((resolve) => setTimeout(resolve, 140));
+          assert.match(await evalJs(`document.getElementById('discoverStatusBanner').innerText`), message);
+        }
+        await evalJs(`window.Projecto9xHub.openPlatform('system', 'vpn'); document.querySelector('.tab-btn[data-tab="vpn"]').click()`);
+        await new Promise((resolve) => setTimeout(resolve, 140));
+        for (const id of ['btnVpnRestart', 'vpnWdRotateNowBtn']) {
+          assert.equal(await evalJs(`document.getElementById('${id}').disabled`), true);
+          assert.match(await evalJs(`document.getElementById('${id}FailoverHint').innerText`), /Solo hay un perfil VPN/);
+        }
         for (const theme of themes) {
           await evalJs(`document.documentElement.dataset.theme = ${JSON.stringify(theme)}`);
           for (const [plat, tab] of views) {

@@ -76,7 +76,9 @@ connection.on(ControlEvent.DISCONNECTED, () => { send({ type: 'disconnected' });
 connection.on(WebcastEvent.STREAM_END, () => { send({ type: 'disconnected' }); shutdown(0); });
 try {
   const state = await connection.connect();
-  send({ type: 'connected', roomId: String(state.roomId) });
+  const roomId = String(state?.roomId ?? '').trim();
+  if (!roomId) throw new Error('TikTok LIVE no devolvió el identificador de sala.');
+  send({ type: 'connected', roomId });
 } catch (error) {
   send({ type: 'error', error: String(error?.message || 'Error del conector TikTok').slice(0, 240) });
   shutdown(1);

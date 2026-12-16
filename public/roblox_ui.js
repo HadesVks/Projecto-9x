@@ -5,7 +5,8 @@
 
   let deps = null;
   let lastSnapshot = null;
-  let lastIngest = { connected: false, kbps: 0 };
+  let lastIngest = {};
+  let startingLive = false;
   let lastStreams = [];
   let bridgeKey = '';
   let musicTracks = [];
@@ -364,14 +365,16 @@
   function renderIngestAndStreamBadges() {
     const ingBadge = el('rbxIngestBadge');
     if (ingBadge) {
-      if (lastIngest?.connected) {
+      if (lastIngest.videoReady === true) {
         const mbps = (Number(lastIngest.kbps || 0) / 1000).toFixed(1);
         const ip = String(lastIngest.remoteIp || '');
         const route = ip.startsWith('100.') ? 'Tailscale' : 'LAN';
-        ingBadge.textContent = `Captura PC: 🟢 ${mbps} Mbps (${route})`;
+        ingBadge.textContent = `Vídeo listo · ${mbps} Mbps (${route})`;
         ingBadge.className = 'tag tag-accent';
       } else {
-        ingBadge.textContent = 'Captura no detectada';
+        ingBadge.textContent = (lastIngest.tcpConnected ?? lastIngest.connected)
+          ? 'TCP conectado · sin vídeo H.264 válido'
+          : 'Captura no detectada · TCP desconectado';
         ingBadge.className = 'tag';
       }
     }
@@ -383,7 +386,14 @@
     const activeLive = (lastStreams || []).find((s) =>
       s.config?.mode === 'roblox_live' && ['checking', 'starting', 'running', 'reconnecting'].includes(s.status)
     );
-    const isIngestLive = Boolean(lastIngest?.live);
+    const isStreaming = lastIngest.streaming === true;
+    const hasActiveEmission = Boolean(activeLive || lastIngest.live || isStreaming);
+    const preflightHint = el('rbxStartLiveHint');
+    if (preflightHint) {
+      const message = hasAccount && !hasActiveEmission ? capturePreflightMessage() : '';
+      if (preflightHint.textContent !== message) preflightHint.textContent = message;
+      preflightHint.hidden = !message;
+    }
     if (liveBadge) {
       if (activeLive) {
         const fps = activeLive.stats?.fps ? ` · ${activeLive.stats.fps} fps` : '';
@@ -392,26 +402,32 @@
           ? `🔴 EN VIVO (${activeLive.id}${fps}${routeTxt})`
           : `⏳ ${activeLive.status.toUpperCase()} (${activeLive.id}${routeTxt})`;
         liveBadge.className = 'tag tag-accent';
-      } else if (isIngestLive) {
+      } else if (lastIngest.live || isStreaming) {
         const accLbl = lastIngest?.accountName ? ` · ${lastIngest.accountName}` : '';
         const routeLbl = lastIngest?.effectiveRoute
           ? ` · ${lastIngest.effectiveRoute === 'p9x-vpn' ? `p9x-vpn${lastIngest.proxyPort ? `:${lastIngest.proxyPort}` : ''}` : 'directo'}`
           : '';
         const encLbl = lastIngest?.encoder ? ` · ${lastIngest.encoder}` : '';
-        liveBadge.textContent = `🔴 EN VIVO${accLbl}${routeLbl}${encLbl}`;
+        liveBadge.textContent = `${isStreaming ? '🔴 EN VIVO' : 'Directo: esperando salida de vídeo'}${accLbl}${routeLbl}${encLbl}`;
         liveBadge.className = 'tag tag-accent';
       } else {
         liveBadge.textContent = 'Directo: apagado';
         liveBadge.className = 'tag';
       }
     }
-    if (goBtn) goBtn.disabled = Boolean(activeLive || isIngestLive) || !hasAccount;
-    const hasActiveEmission = Boolean(activeLive || isIngestLive);
+    if (goBtn) goBtn.disabled = startingLive || hasActiveEmission || !hasAccount || Boolean(capturePreflightMessage());
     if (stopBtn) stopBtn.disabled = !hasActiveEmission;
     const stopHint = el('rbxStopLiveHint');
     if (stopHint) {
       stopHint.style.display = hasActiveEmission ? 'none' : 'inline';
     }
+  }
+
+  function capturePreflightMessage() {
+    if (lastIngest.videoReady === true) return '';
+    return (lastIngest.tcpConnected ?? lastIngest.connected)
+      ? 'TCP conectado sin vídeo H.264 válido en :19550. Verifica OBS/capturadora antes de iniciar.'
+      : 'Captura de vídeo no detectada en :19550. Ejecuta Iniciar_Roblox_Live.bat y verifica OBS/capturadora.';
   }
 
   function renderRobloxLiveError(err) {
@@ -553,7 +569,7 @@
     document.querySelectorAll('[data-rbx-stage]').forEach((btn) => {
       const st = btn.getAttribute('data-rbx-stage');
       if (st && st !== 'next') {
-        btn.className = st === (cfg.stageMode || 'auto') ? 'btn btn-sm btn-accent-sm' : 'btn btn-sm btn-neutral-sm';
+        btn.className = (st === 'sunset_beach' ? 'sunny_beach' : st) === (cfg.stageMode || 'auto') ? 'btn btn-sm btn-accent-sm' : 'btn btn-sm btn-neutral-sm';
       }
     });
     const clearShieldBtn = el('rbxClearShieldBtn');
@@ -680,7 +696,8 @@
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
     });
-    if (data.state) lastSnapshot = data.state;
+    if (!data.ok || !data.config) throw new Error('El Bridge no confirmó la configuración.');
+    lastSnapshot = { ...lastSnapshot, config: data.config };
     renderState();
     if (toastMsg) deps.notify(toastMsg);
     return data;
@@ -690,6 +707,12 @@
     const accountId = el('rbxLiveAccountSelect')?.value || '';
     if (!accountId) {
       deps.notify('Selecciona una cuenta destino (TikTok o YouTube) primero.', true);
+      return;
+    }
+    if (startingLive || lastIngest.live || lastIngest.streaming) return;
+    const captureError = capturePreflightMessage();
+    if (captureError) {
+      deps.notify(captureError, true);
       return;
     }
     const targetAcc = (deps?.getAccounts?.() || []).find((a) => a.id === accountId);
@@ -734,8 +757,8 @@
         };
       })()
     };
-    const btn = el('rbxGoLiveBtn');
-    if (btn) btn.disabled = true;
+    startingLive = true;
+    renderIngestAndStreamBadges();
     renderRobloxLiveError(null);
     try {
       const data = await deps.apiJson('/api/roblox/go-live', {
@@ -743,8 +766,9 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
+      if (!data.ok || !data.ingest?.live) throw new Error('El servidor no confirmó el arranque de Roblox.');
       if (data.state) lastSnapshot = data.state;
-      if (data.ingest) lastIngest = data.ingest;
+      lastIngest = data.ingest;
       if (data.status) renderAlertsListenerBadge(data.status);
       renderState();
       renderIngestAndStreamBadges();
@@ -756,17 +780,21 @@
       }
       const simTxt = extraAccountIds.length > 0 ? ` + ${extraAccountIds.length} Simulcast` : '';
       const routeTxt = data.ingest?.effectiveRoute ? ` [${data.ingest.effectiveRoute}]` : '';
-      deps.notify(`Directo de Roblox iniciado hacia ${platLabel}${simTxt}${routeTxt}.`);
+      deps.notify(`Arranque de Roblox solicitado hacia ${platLabel}${simTxt}${routeTxt}.`);
     } catch (err) {
       renderRobloxLiveError(err);
       deps.notify(err.message, true);
-      if (btn) btn.disabled = false;
+    } finally {
+      startingLive = false;
+      renderIngestAndStreamBadges();
     }
   }
 
   async function stopLiveRoblox() {
     try {
-      await deps.apiJson('/api/roblox/stop-live', { method: 'POST' });
+      const data = await deps.apiJson('/api/roblox/stop-live', { method: 'POST' });
+      if (!data.ok || !data.ingest || data.ingest.live) throw new Error('El servidor no confirmó la detención.');
+      lastIngest = data.ingest;
       renderIngestAndStreamBadges();
       deps.notify('Directo de Roblox detenido.');
     } catch (err) {
@@ -875,7 +903,7 @@
       const payload = { webMusicTrack: filename };
       if (autoPlay) payload.webMusicPaused = false;
       await patchRobloxConfig(payload);
-      deps.notify(`🎵 Canción activa (navegador + TikTok Live): ${formatTrackLabel(filename)}`);
+      deps.notify(`Pista seleccionada para el navegador y el próximo arranque en modo DJ: ${formatTrackLabel(filename)}.`);
     } catch (err) {
       deps.notify(`Error cambiando canción: ${err.message}`, true);
     }
@@ -969,6 +997,8 @@
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ target })
       });
+      const listener = data.status?.listeners?.find((entry) => entry.key === 'roblox');
+      if (!data.ok || listener?.state !== 'connected') throw new Error('TikTok LIVE no confirmó la conexión del chat.');
       if (data.state) lastSnapshot = data.state;
       renderState();
       if (data.status) renderAlertsListenerBadge(data.status);
@@ -1142,9 +1172,10 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ stageId })
           });
+          if (!data.ok || !data.event?.stageId) throw new Error('El Bridge no confirmó que el escenario quedara en cola.');
           if (data.state) lastSnapshot = data.state;
           renderState();
-          deps.notify(`🌍 Escenario enviado: ${stageId}`);
+          deps.notify(`Escenario en cola del Bridge: ${data.event.stageId}.`);
         } catch (err) {
           deps.notify(err.message, true);
         }
@@ -1256,6 +1287,7 @@
     el('rbxLiveAccountSelect')?.addEventListener('change', () => {
       renderSimulcastBox();
       syncPlatformHints();
+      renderIngestAndStreamBadges();
     });
   }
 

@@ -379,6 +379,26 @@ async fn phase_one_uses_fixture_workers_and_persists_results() {
     let mut paths = AppPaths::new(&root);
     paths.kids_shorts_base_dir = root.join("kids");
     let mut state = AppState::bootstrap(paths.clone()).unwrap();
+    use p9x_content::growth::{GrowthStudio, GrowthUploadOptions, TikTokUploadProvider};
+    use std::{future::Future, path::Path, pin::Pin, sync::{Arc, atomic::{AtomicUsize, Ordering}}};
+    struct FixturePublisher(Arc<AtomicUsize>);
+    impl TikTokUploadProvider for FixturePublisher {
+        fn upload_clip<'a>(
+            &'a self, _account: &'a str, _path: &'a Path, _caption: &'a str,
+            _options: &'a GrowthUploadOptions,
+        ) -> Pin<Box<dyn Future<Output = p9x_core::P9xResult<Value>> + Send + 'a>> {
+            Box::pin(async {
+                let attempt = self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(if attempt == 0 { json!({"ok":false,"posted":false,"code":"rejected"}) }
+                    else { json!({"ok":true,"posted":true}) })
+            })
+        }
+    }
+    let uploads = Arc::new(AtomicUsize::new(0));
+    state.growth = Arc::new(GrowthStudio::new(
+        paths.clone(), state.store.clone(), state.bus.clone(), state.llm.clone(), state.tts.clone(),
+        None, Some(Arc::new(FixturePublisher(uploads.clone()))),
+    ));
     let socket = root.join("vpn-fixture.sock");
     let daemon = tokio::net::UnixListener::bind(&socket).unwrap();
     state.vpn = std::sync::Arc::new(p9x_core::VpnManager::new(Some(socket)));
@@ -474,9 +494,13 @@ print(json.dumps({'ok':True,'part':1,'total_parts':1}))
     }).await.unwrap();
     let (status, preview) = post(addr, "/api/growth/cdrama/series/demo/preview", json!({"part":1})).await;
     assert_eq!(status, 200);
+    assert_eq!(preview["seriesId"], "demo");
+    assert_eq!(preview["clip"]["part"], 1);
+    assert_eq!(preview["clip"]["posted"], false);
     assert_eq!(std::fs::read(root.join("growth_clips").join(preview["filename"].as_str().unwrap())).unwrap(), b"fixture media");
     let (_, current) = request(addr, "GET", "/api/growth/cdrama/series", "").await;
     assert_eq!(current["series"][0]["next_part"], 1);
+    let queue_before = std::fs::read(&paths.cdrama_series_queue_json).unwrap();
 
     let (status, _) = post(addr, "/api/growth/targets/fixture/autopilot/run-now", json!({"dryRun":true})).await;
     assert_eq!(status, 202);
@@ -487,12 +511,34 @@ print(json.dumps({'ok':True,'part':1,'total_parts':1}))
             if run["status"] != "running" {
                 assert_eq!(run["status"], "waiting", "{run}");
                 let (_, snapshot) = request(addr, "GET", "/api/growth/state", "").await;
-                assert!(snapshot["clips"].as_array().unwrap().iter().any(|clip| clip["id"] == run["lastClipId"] && clip["posted"] == false));
+                assert!(snapshot["clips"].as_array().unwrap().iter().any(|clip| clip["id"] == run["lastClipId"] && clip["posted"] == false
+                    && clip["seriesId"] == "demo" && clip["part"] == 1));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }).await.unwrap();
+
+    assert_eq!(std::fs::read(&paths.cdrama_series_queue_json).unwrap(), queue_before);
+    let clip_id = preview["clip"]["id"].as_str().unwrap();
+    let upload_url = format!("/api/growth/clips/{clip_id}/upload");
+    let options = json!({"targetId":"fixture"});
+    assert_eq!(post(addr, &upload_url, options.clone()).await.0, 502);
+    assert_eq!(std::fs::read(&paths.cdrama_series_queue_json).unwrap(), queue_before);
+    let (status, posted) = post(addr, &upload_url, options.clone()).await;
+    assert_eq!(status, 200, "{posted}");
+    assert_eq!(posted["upload"]["posted"], true);
+    let queue_after = std::fs::read(&paths.cdrama_series_queue_json).unwrap();
+    let queue: Value = serde_json::from_slice(&queue_after).unwrap();
+    assert_eq!(queue["series"][0]["uploaded_parts"], 1);
+    assert_eq!(queue["series"][0]["next_part"], 2);
+    assert_eq!(post(addr, &upload_url, options.clone()).await.0, 409);
+    let duplicate = posted["clips"].as_array().unwrap().iter()
+        .find(|clip| clip["seriesId"] == "demo" && clip["id"] != clip_id).unwrap();
+    let duplicate_url = format!("/api/growth/clips/{}/upload", duplicate["id"].as_str().unwrap());
+    assert_eq!(post(addr, &duplicate_url, options).await.0, 409);
+    assert_eq!(std::fs::read(&paths.cdrama_series_queue_json).unwrap(), queue_after);
+    assert_eq!(uploads.load(Ordering::SeqCst), 2);
 
     server.abort();
     daemon_task.abort();
@@ -511,9 +557,28 @@ async fn phase1_contracts_no_422_and_partial_patches() {
     state.use_vpn = false;
     state.sync_stream_hooks();
 
+    state.store.update_config(|cfg| {
+        cfg.accounts.push(p9x_core::Account { id: "acc_1".into(), ..Default::default() });
+        cfg.auto_monitors.push(p9x_core::AutoMonitor {
+            id: "legacy-orphan".into(), account_id: "missing".into(), enabled: true,
+            ..Default::default()
+        });
+        Ok(())
+    }).unwrap();
+    let checked = state.monitors.check_monitor("legacy-orphan").await.unwrap();
+    assert_eq!(checked.state, "missing_target_account");
+
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, build_app(state)).await.unwrap() });
+
+    let (status, error) = post(addr, "/api/monitors", json!({"accountId":"missing"})).await;
+    assert_eq!(status, 400, "{error}");
+    let (status, monitors) = request(addr, "GET", "/api/monitors", "").await;
+    assert_eq!(status, 200);
+    assert_eq!(monitors["monitors"][0]["runtime"]["state"], "missing_target_account");
+    let (status, _) = request(addr, "PUT", "/api/monitors/legacy-orphan", r#"{"accountId":"missing"}"#).await;
+    assert_eq!(status, 400);
 
     // 1. POST /api/monitors without `id`, using `tiktokTitle` alias and `useVpn`
     let (status, mon_res) = post(
@@ -831,6 +896,14 @@ async fn phase1_vpn_routing_503_no_fallback_proxy_only_streamlabs_and_summary() 
     )
     .await;
     assert_eq!(status, 400, "{err_roblox}");
+    assert_eq!(err_roblox["ok"], false);
+    assert!(err_roblox["error"].as_str().unwrap().contains(":19550"));
+    let (status, ingest) = request(addr, "GET", "/api/roblox/ingest", "").await;
+    assert_eq!(status, 200);
+    for field in ["tcpConnected", "videoReady", "streaming"] {
+        assert_eq!(ingest[field], false, "{field}");
+    }
+
 
     // Bring tun-p9x UP
     tun_up.store(true, Ordering::Relaxed);
@@ -2111,6 +2184,26 @@ async fn phase3_roblox_auth_contracts_and_chat_sync() {
     assert_eq!(st, 200, "{disc_res}");
     assert!(rx_stop.try_recv().is_ok(), "alerts_disconnect('roblox') must signal roblox_chat stop");
     assert!(state_ref.roblox_chat.lock().await.is_none());
+
+    // The Node child is a fixture: verify the real handshake without opening a TikTok room.
+    std::fs::write(root.join("roblox_chat_listener.js"), r#"
+        if (process.argv[2] === 'no_room') {
+            console.log(JSON.stringify({type: 'connected', roomId: ''}));
+        } else {
+            console.log(JSON.stringify({type: 'connected', roomId: 'fixture-room'}));
+            process.stdin.resume();
+        }
+    "#).unwrap();
+    let (st, refused) = post(addr, "/api/roblox/connect", json!({ "target": "no_room" })).await;
+    assert_eq!(st, 502, "{refused}");
+    assert!(state_ref.roblox_chat.lock().await.is_none());
+    let (st, active) = post(addr, "/api/roblox/connect", json!({ "target": "fixture" })).await;
+    assert_eq!(st, 200, "{active}");
+    assert!(active["status"]["listeners"].as_array().unwrap().iter().any(|listener|
+        listener["key"] == "roblox" && listener["state"] == "connected"
+    ));
+    let (st, _) = post(addr, "/api/roblox/disconnect", json!({})).await;
+    assert_eq!(st, 200);
 
     // 6. When PIN is enabled, a valid PIN session cookie also authorizes /api/roblox/poll
     let (st, _) = post(addr, "/api/auth/pin", json!({ "pin": "4321" })).await;

@@ -11,7 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::IpAddr;
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use url::{Host, Url};
 
@@ -84,24 +84,30 @@ pub fn atomic_write_bytes(file_path: &Path, content: &[u8], mode: Option<u32>) -
     );
     let tmp_path = file_path.with_file_name(tmp_name);
 
-    {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&tmp_path)?;
-        f.write_all(content)?;
-        f.sync_all()?;
-    }
-
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
     #[cfg(unix)]
     if let Some(m) = mode {
-        fs::set_permissions(&tmp_path, fs::Permissions::from_mode(m))?;
+        options.mode(m);
     }
     #[cfg(not(unix))]
     let _ = mode;
 
-    fs::rename(&tmp_path, file_path)?;
+    let mut f = options.open(&tmp_path)?;
+    let result = (|| {
+        #[cfg(unix)]
+        if let Some(m) = mode {
+            f.set_permissions(fs::Permissions::from_mode(m))?;
+        }
+        f.write_all(content)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, file_path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    result?;
     Ok(())
 }
 

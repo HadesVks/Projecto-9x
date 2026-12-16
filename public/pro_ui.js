@@ -889,7 +889,8 @@
     });
     el('vpnWdRotateNowBtn')?.addEventListener('click', async () => {
       const btn = el('vpnWdRotateNowBtn');
-      if (btn) btn.disabled = true;
+      if (!btn || btn.disabled) return;
+      btn.disabled = true;
       try {
         deps.notify?.('Rotando túnel ProtonVPN al siguiente perfil disponible...');
         const res = await deps.apiJson('/api/vpn/failover', { method: 'POST' });

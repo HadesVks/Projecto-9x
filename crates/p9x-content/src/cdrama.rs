@@ -527,21 +527,41 @@ impl CdramaEngine {
         Ok(cloned)
     }
 
-    pub fn record_published_part(&self, id: &str, number: usize) -> P9xResult<()> {
+    pub(crate) fn publication_part_uploaded(&self, id: &str, number: usize, handle: &str) -> P9xResult<bool> {
+        let queue = self.load_queue();
+        let series = queue.series.iter().find(|series| series.id == id)
+            .ok_or_else(|| P9xError::NotFound("Serie C-Drama no encontrada.".into()))?;
+        if !series.target_handle.is_empty()
+            && !clean_handle(&series.target_handle).eq_ignore_ascii_case(&clean_handle(handle))
+        {
+            return Err(P9xError::Conflict("La serie está asignada a otra campaña.".into()));
+        }
+        let part = series.parts.iter().find(|part| part.part == number)
+            .ok_or_else(|| P9xError::NotFound("Parte C-Drama no encontrada.".into()))?;
+        Ok(part.uploaded)
+    }
+
+    pub(crate) fn record_published_part(&self, id: &str, number: usize) -> P9xResult<()> {
         let mut queue = self.load_queue();
         let series = queue.series.iter_mut().find(|series| series.id == id)
             .ok_or_else(|| P9xError::NotFound("Serie C-Drama no encontrada.".into()))?;
         let part = series.parts.iter_mut().find(|part| part.part == number)
             .ok_or_else(|| P9xError::NotFound("Parte C-Drama no encontrada.".into()))?;
-        if !part.uploaded {
-            part.uploaded = true;
-            part.uploaded_at = Some(Utc::now().to_rfc3339());
-            series.uploaded_parts += 1;
+        if part.uploaded {
+            return Ok(());
         }
+        part.uploaded = true;
+        part.uploaded_at = Some(Utc::now().to_rfc3339());
+        series.uploaded_parts += 1;
         if series.next_part == number {
-            series.next_part = number + 1;
+            series.next_part = series.parts.iter()
+                .filter(|part| !part.uploaded)
+                .map(|part| part.part)
+                .min_by_key(|&part| (part <= number, part))
+                .unwrap_or(series.total_parts + 1);
         }
-        if series.next_part > series.total_parts {
+        if series.parts.iter().all(|part| part.uploaded) {
+            series.next_part = series.total_parts + 1;
             series.status = "completed".into();
         }
         self.save_queue(&mut queue)
@@ -674,7 +694,7 @@ impl CdramaEngine {
         target_handle: Option<&str>,
         out_mp4: &Path,
     ) -> P9xResult<CdramaRenderResult> {
-        let mut q = self.load_queue();
+        let q = self.load_queue();
         let clean_h = target_handle.map(clean_handle).unwrap_or_default();
 
         let s_idx = if let Some(sid) = series_id {
@@ -816,15 +836,6 @@ impl CdramaEngine {
         }
 
         let final_dur = crate::clip_dub_sfx::ffprobe_duration(out_mp4).await;
-        // Advance queue pointer
-        if let Some(p_mut) = q.series[s_idx].parts.iter_mut().find(|p| p.part == part_num) {
-            p_mut.uploaded = true;
-            p_mut.uploaded_at = Some(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
-        }
-        q.series[s_idx].uploaded_parts += 1;
-        q.series[s_idx].next_part = part_num + 1;
-        let _ = self.save_queue(&mut q);
-
         Ok(CdramaRenderResult {
             ok: true,
             series_id: series.id,

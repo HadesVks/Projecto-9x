@@ -204,6 +204,7 @@
       const remainingTxt = captchaLockActive ? fmtRemaining(acc.cooldownUntil, nowMs) : '';
       const vpnCls = acc.useVpn ? 'wu-vpn-on' : 'wu-vpn-off';
       const vpnTxt = acc.useVpn ? 'VPN' : 'Directo';
+      const lastRouteRun = snapshot?.lastRouteRunAt?.[acc.useVpn ? 'vpn' : 'direct'];
       const followersTxt = Number.isFinite(Number(acc.followersCount))
         ? `${Number(acc.followersCount).toLocaleString()} seg.`
         : '';
@@ -261,9 +262,10 @@
             </div>
           </div>
 
+          ${lastRouteRun ? `<p class="hint">Última sesión por esta ruta: ${esc(fmtTimeShort(lastRouteRun))}</p>` : ''}
           ${metrics ? `<dl class="wu-run-summary">
             <div><dt>Ruta solicitada</dt><dd>${esc(metrics.requestedRoute)}</dd></div>
-            <div><dt>Ruta verificada</dt><dd>${esc(metrics.effectiveRoute || 'Sin verificar')}</dd></div>
+            <div><dt>Ruta verificada</dt><dd>${metrics.effectiveRoute === 'vpn' ? 'VPN' : metrics.effectiveRoute === 'direct' ? 'Directa' : 'Sin verificar'}</dd></div>
             <div><dt>Acciones</dt><dd>${esc(metrics.found)} encontradas · ${esc(metrics.attempted)} intentos · ${esc(metrics.confirmed)} confirmadas</dd></div>
             <div><dt>Duración</dt><dd>${esc(metrics.durationSec)} s</dd></div>
             ${metricCode ? `<div><dt>Código</dt><dd class="wu-metric-code">${esc(metricCode)}</dd></div>` : ''}
@@ -314,8 +316,8 @@
 
           <div class="wu-card-actions">
             <button type="button" class="btn btn-sm btn-accent-sm" data-wu-action="save">Guardar ajustes de esta cuenta</button>
-            <button type="button" class="btn btn-sm btn-primary" data-wu-action="run" ${busyGlobal ? 'disabled' : ''}>${isRunning ? 'Ejecutando...' : '▶ Ejecutar ahora'}</button>
-            <button type="button" class="btn btn-sm btn-neutral-sm" data-wu-action="dry-run" ${busyGlobal ? 'disabled' : ''}>Simular sesión</button>
+            <button type="button" class="btn btn-sm btn-primary" data-wu-action="run" ${busyGlobal || needsManualReview ? 'disabled' : ''}>${isRunning ? 'Ejecutando...' : '▶ Ejecutar ahora'}</button>
+            <button type="button" class="btn btn-sm btn-neutral-sm" data-wu-action="dry-run" ${busyGlobal || needsManualReview ? 'disabled' : ''}>Simular sesión</button>
             ${resetCooldownControl}
           </div>
         </article>

@@ -278,37 +278,76 @@ async fn cdrama_set_part(
 async fn cdrama_preview(
     State(state): State<AppState>, Path(id): Path<String>, Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let parts = state.cdrama.list_parts(&id)?;
-    let part = body["part"].as_u64().filter(|part| *part > 0);
-    if part.is_some_and(|part| !parts.iter().any(|item| item.part as u64 == part)) {
-        return Err(P9xError::NotFound("Parte C-Drama no encontrada.".into()).into());
-    }
     let _guard = state.cdrama_operation.try_lock()
         .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
-    let filename = format!("{}.mp4", short_id("preview"));
+    let series = state.cdrama.list_series().into_iter().find(|series| series.id == id)
+        .ok_or_else(|| P9xError::NotFound("Serie C-Drama no encontrada.".into()))?;
+    let selected = match body.get("part") {
+        Some(part) => part.as_u64().and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0)
+            .ok_or_else(|| P9xError::BadRequest("La parte debe ser un entero mayor que cero.".into()))?,
+        None => series.next_part,
+    };
+    if !series.parts.iter().any(|part| part.part == selected) {
+        return Err(P9xError::NotFound("Parte C-Drama no encontrada.".into()).into());
+    }
+    let part_uploaded = series.parts.iter().any(|part| part.part == selected && part.uploaded);
+    let clip_id = short_id("preview");
+    let filename = format!("{clip_id}.mp4");
     let path = state.growth.clips_dir.join(&filename);
     let mut command = cdrama_worker(&state)?;
     command.arg("--out").arg(&path).arg(format!("--series-id={id}")).arg("--preview");
     configure_cdrama_worker(&mut command, &body)?;
-    if let Some(part) = part {
-        command.arg("--part").arg(part.to_string());
-    }
+    command.arg("--part").arg(selected.to_string());
     let result = run_cdrama_worker(command, 420).await;
-    if result.is_err() || !std::fs::metadata(&path).is_ok_and(|file| file.is_file() && file.len() > 0) {
-        let _ = std::fs::remove_file(path);
-        result?;
-        return Err(P9xError::BadGateway("El motor C-Drama no produjo un avance válido.".into()).into());
-    }
-    let result = result?;
-    let url = format!("/clips-assets/{filename}");
+    let target = state.store.snapshot().growth_targets.into_iter().find(|target|
+        !series.target_handle.is_empty() && target.handle.eq_ignore_ascii_case(&series.target_handle));
+    let clip = p9x_content::growth::GrowthClip {
+        id: clip_id, filename: filename.clone(),
+        target_id: target.map(|target| target.id).unwrap_or_default(),
+        target_handle: series.target_handle,
+        series_id: id, part: Some(selected), series_title: series.title,
+        source_mode: "cdrama_narrated".into(),
+        ..Default::default()
+    };
+    let (clip, result) = register_cdrama_clip(&state, clip, result)?;
     Ok(Json(serde_json::json!({
-        "success": true, "videoUrl": url, "previewUrl": url, "filename": filename,
-        "part": result["part"], "totalParts": result["total_parts"], "title": result["title"],
-        "duration": result["duration"], "caption": result["caption"], "hookText": result["hook_text"],
-        "hashtags": result["hashtags"], "suspenseScore": result["suspense_score"],
+        "success": true, "videoUrl": clip.url, "previewUrl": clip.url, "filename": filename,
+        "seriesId": clip.series_id, "part": clip.part, "totalParts": result["total_parts"], "title": clip.series_title,
+        "duration": result["duration"], "caption": clip.caption, "hookText": clip.hook_text,
+        "hashtags": clip.hashtags, "suspenseScore": result["suspense_score"], "clip": clip,
+        "queueStatus": if part_uploaded { "published" } else { "pending" },
         "momentType": result["moment_type"], "storyBeat": result["story_beat"],
         "remotionUsed": result["remotion_used"], "mode": result["mode"], "renderEngine": result["render_engine"]
     })))
+}
+
+fn register_cdrama_clip(
+    state: &AppState,
+    mut clip: p9x_content::growth::GrowthClip,
+    result: Result<serde_json::Value, P9xError>,
+) -> Result<(p9x_content::growth::GrowthClip, serde_json::Value), P9xError> {
+    let path = state.growth.clips_dir.join(&clip.filename);
+    let registered = result.and_then(|result| {
+        if result["part"].as_u64() != clip.part.map(|part| part as u64)
+            || result["series_id"].as_str().is_some_and(|id| id != clip.series_id)
+        {
+            return Err(P9xError::BadGateway("El motor devolvió una serie o parte distinta de la solicitada.".into()));
+        }
+        clip.url = format!("/clips-assets/{}", clip.filename);
+        clip.source_title.clone_from(&clip.series_title);
+        clip.caption = result["caption"].as_str().unwrap_or_default().into();
+        clip.hook_text = result["hook_text"].as_str().unwrap_or_default().into();
+        clip.hashtags = serde_json::from_value(result["hashtags"].clone()).unwrap_or_default();
+        clip.duration_sec = result["duration"].as_f64().unwrap_or_default();
+        clip.content_mode = result["mode"].as_str().unwrap_or(&clip.content_mode).to_owned();
+        clip.size_mb = std::fs::metadata(&path).map_or(0.0, |meta| (meta.len() as f64 / 10485.76).round() / 100.0);
+        clip.created_at = chrono::Utc::now().to_rfc3339();
+        Ok((state.growth.register_rendered_clip(clip)?, result))
+    });
+    if registered.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    registered
 }
 
 async fn cdrama_activate(
@@ -686,12 +725,13 @@ async fn execute_growth_run(state: &AppState, target: &GrowthTarget, upload: boo
     } else {
         mode
     };
-    let mut episode = None;
+    let _cdrama_guard = if matches!(mode, "cdrama_narrated" | "epic_moments") {
+        Some(state.cdrama_operation.try_lock()
+            .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?)
+    } else { None };
     let clip = match mode {
         "tiktok_stories" => state.growth.produce_story_clip(&target.niche, &target.handle).await?,
         "cdrama_narrated" | "epic_moments" => {
-            let guard = state.cdrama_operation.clone().try_lock_owned()
-                .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
             let series = state.cdrama.list_series().into_iter()
                 .filter(|series| series.status == "active" && series.next_part <= series.total_parts)
                 .filter(|series| series.target_handle.is_empty() || series.target_handle.eq_ignore_ascii_case(&target.handle))
@@ -705,22 +745,13 @@ async fn execute_growth_run(state: &AppState, target: &GrowthTarget, upload: boo
             command.arg("--out").arg(&path).arg(format!("--series-id={}", series.id))
                 .args(["--preview", "--mode", content_mode, "--part"]).arg(series.next_part.to_string());
             let result = run_cdrama_worker(command, 420).await;
-            let result = match result {
-                Ok(result) => result,
-                Err(err) => { let _ = std::fs::remove_file(path); return Err(err); }
-            };
-            episode = Some((guard, series.id, series.next_part));
-            state.growth.register_rendered_clip(GrowthClip {
-                id, url: format!("/clips-assets/{filename}"), filename,
+            register_cdrama_clip(state, GrowthClip {
+                id, filename,
                 target_id: target.id.clone(), target_handle: target.handle.clone(),
-                source_mode: mode.into(), content_mode: content_mode.into(), source_title: series.title,
-                caption: result["caption"].as_str().unwrap_or_default().into(),
-                hook_text: result["hook_text"].as_str().unwrap_or_default().into(),
-                hashtags: serde_json::from_value(result["hashtags"].clone()).unwrap_or_default(),
-                duration_sec: result["duration"].as_f64().unwrap_or_default(),
-                auto_generated: true, created_at: chrono::Utc::now().to_rfc3339(),
+                source_mode: mode.into(), content_mode: content_mode.into(), series_title: series.title,
+                series_id: series.id, part: Some(series.next_part), auto_generated: true,
                 ..GrowthClip::default()
-            })?
+            }, result)?.0
         }
         "original_v5" => {
             let job = state.remotion.start_production(&target.niche, None, options["dubVoice"].as_str(), None, None)?;
@@ -784,9 +815,6 @@ async fn execute_growth_run(state: &AppState, target: &GrowthTarget, upload: boo
             target.extra.insert("clipsPosted".into(), serde_json::json!(count.saturating_add(1)));
             Ok(())
         })?;
-        if let Some((_guard, series, part)) = episode {
-            state.cdrama.record_published_part(&series, part)?;
-        }
     }
     Ok(clip)
 }
@@ -1020,6 +1048,12 @@ async fn growth_upload_clip(
 ) -> ApiResult<Json<serde_json::Value>> {
     let _guard = state.growth_upload_lock.try_lock()
         .map_err(|_| P9xError::Conflict("Ya hay una subida manual en curso.".into()))?;
+    let _cdrama_guard = if state.growth.list_clips().iter().any(|clip|
+        clip.id == id && !clip.series_id.is_empty())
+    {
+        Some(state.cdrama_operation.try_lock()
+            .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?)
+    } else { None };
     let result = state.growth.upload_clip_to_tiktok(&id, &options).await?;
     if result["ok"].as_bool() != Some(true) || (!options.dry_run
         && !p9x_content::growth::publication_confirmed(&result)) {

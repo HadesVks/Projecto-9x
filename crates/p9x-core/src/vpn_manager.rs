@@ -184,7 +184,9 @@ impl VpnManager {
     }
 
     pub async fn get_status(&self) -> P9xResult<serde_json::Value> {
-        self.request_daemon(Method::GET, "/status", None, 15).await
+        let mut status = self.request_daemon(Method::GET, "/status", None, 15).await?;
+        status["canFailover"] = serde_json::json!(next_profile(&status).is_some());
+        Ok(status)
     }
 
     pub async fn get_status_with_exit_ip(&self, check: bool) -> P9xResult<serde_json::Value> {

@@ -728,29 +728,68 @@ function updatePinButtonUI() {
     : 'Configurar o bloquear panel con PIN';
 }
 
+const pinReturnFocus = new WeakMap();
+
+function activePinModal() {
+  return [dom.pinLockModal, dom.pinConfigModal].find((modal) => modal?.classList.contains('open'));
+}
+
+function pinModalControls(modal) {
+  return [...modal.querySelectorAll('input, button, a[href], [tabindex]')].filter((control) =>
+    !control.disabled && control.tabIndex >= 0 && control.getClientRects().length > 0
+  );
+}
+
+function focusPinModal(modal) {
+  const input = modal === dom.pinLockModal ? dom.pinUnlockInput : dom.pinConfigInput;
+  const preferred = input && !input.disabled ? input : dom.pinCloseModalBtn;
+  (preferred || modal).focus({ preventScroll: true });
+}
+
+function showPinModal(modal, trigger = document.activeElement) {
+  pinReturnFocus.set(modal, trigger);
+  modal.classList.add('open');
+  document.body.classList.add('pin-modal-open');
+  window.Projecto9xMotion?.animateModalOpen?.(modal.querySelector('.pin-modal-card'));
+  focusPinModal(modal);
+}
+
+function hidePinModal(modal) {
+  if (!modal?.classList.contains('open')) return;
+  window.Projecto9xMotion?.cancelChannel?.('modal');
+  modal.classList.remove('open');
+  const remaining = activePinModal();
+  document.body.classList.toggle('pin-modal-open', Boolean(remaining));
+  const trigger = pinReturnFocus.get(modal);
+  pinReturnFocus.delete(modal);
+  if (remaining) focusPinModal(remaining);
+  else if (trigger?.isConnected && trigger.getClientRects().length && trigger !== document.body) {
+    trigger.focus({ preventScroll: true });
+  } else {
+    dom.pinBtn?.focus({ preventScroll: true });
+  }
+}
+
 function openPinLockModal(msg = '') {
   if (!dom.pinLockModal) return;
-  dom.pinLockModal.classList.add('open');
-  document.body.classList.add('pin-modal-open');
+  setInlineError(dom.pinUnlockError, msg);
+  if (dom.pinLockModal.classList.contains('open')) return;
+  closePinConfigModal();
   const sessionBadge = document.getElementById('cmdSessionBadge');
   if (sessionBadge) {
     sessionBadge.textContent = 'Bloqueado por PIN';
     sessionBadge.className = 'hub-status-pill is-warn';
   }
-  window.Projecto9xMotion?.animateModalOpen?.(dom.pinLockModal.querySelector('.pin-modal-card'));
-  setInlineError(dom.pinUnlockError, msg);
   if (dom.pinUnlockInput) {
     dom.pinUnlockInput.type = 'password';
     dom.pinUnlockInput.value = '';
-    setTimeout(() => dom.pinUnlockInput.focus(), 50);
   }
+  showPinModal(dom.pinLockModal);
 }
 
 function closePinLockModal() {
   if (!dom.pinLockModal) return;
-  window.Projecto9xMotion?.cancelChannel?.('modal');
-  dom.pinLockModal.classList.remove('open');
-  document.body.classList.remove('pin-modal-open');
+  hidePinModal(dom.pinLockModal);
   setInlineError(dom.pinUnlockError, '');
   if (dom.pinUnlockInput) {
     dom.pinUnlockInput.type = 'password';
@@ -759,7 +798,7 @@ function closePinLockModal() {
 }
 
 function openPinConfigModal() {
-  if (!dom.pinConfigModal) return;
+  if (!dom.pinConfigModal || activePinModal()) return;
   dom.pinConfigInput.type = 'password';
   dom.pinConfigInput.value = '';
   setInlineError(dom.pinConfigError, '');
@@ -773,21 +812,12 @@ function openPinConfigModal() {
   } else {
     dom.pinConfigInput.placeholder = 'Nuevo PIN (mínimo 4 caracteres)';
   }
-  dom.pinConfigModal.classList.add('open');
-  document.body.classList.add('pin-modal-open');
-  window.Projecto9xMotion?.animateModalOpen?.(dom.pinConfigModal.querySelector('.pin-modal-card'));
-  if (!state.auth.envLocked) {
-    setTimeout(() => dom.pinConfigInput.focus(), 50);
-  }
+  showPinModal(dom.pinConfigModal, dom.pinBtn);
 }
 
 function closePinConfigModal() {
   if (!dom.pinConfigModal) return;
-  window.Projecto9xMotion?.cancelChannel?.('modal');
-  dom.pinConfigModal.classList.remove('open');
-  if (!dom.pinLockModal?.classList.contains('open')) {
-    document.body.classList.remove('pin-modal-open');
-  }
+  hidePinModal(dom.pinConfigModal);
   setInlineError(dom.pinConfigError, '');
   dom.pinConfigInput.type = 'password';
   dom.pinConfigInput.value = '';
@@ -806,6 +836,7 @@ async function fetchAuthStatus() {
 }
 
 async function handlePinUnlock() {
+  if (dom.pinUnlockBtn.disabled) return;
   const pin = dom.pinUnlockInput.value.trim();
   if (!pin) {
     setInlineError(dom.pinUnlockError, 'Ingresa tu PIN.');
@@ -837,6 +868,7 @@ async function handlePinUnlock() {
 }
 
 async function handlePinSave() {
+  if (dom.pinSaveBtn.disabled) return;
   const pin = dom.pinConfigInput.value.trim();
   if (pin.length < 4) {
     setInlineError(dom.pinConfigError, 'El PIN debe tener al menos 4 caracteres.');
@@ -1029,6 +1061,28 @@ function renderNetworkMetrics(net) {
 function renderVpnState(vpnState) {
   if (!vpnState) return;
   state.vpn = vpnState;
+  const canFailover = vpnState.canFailover ?? (Array.isArray(vpnState.profiles)
+    ? vpnState.profiles.some((profile) => profile.id === vpnState.activeProfileId)
+      && vpnState.profiles.some((profile) => profile.id && profile.id !== vpnState.activeProfileId)
+    : undefined);
+  for (const btn of [dom.btnVpnRestart, document.getElementById('vpnWdRotateNowBtn')]) {
+    if (!btn || canFailover === undefined) continue;
+    btn.disabled = !canFailover;
+    const hintId = `${btn.id}FailoverHint`;
+    let hint = document.getElementById(hintId);
+    if (!hint) {
+      hint = document.createElement('span');
+      hint.id = hintId;
+      hint.className = 'hint';
+      btn.after(hint);
+    }
+    hint.hidden = canFailover;
+    hint.textContent = canFailover ? '' : vpnState.profiles?.length === 1
+      ? 'Solo hay un perfil VPN configurado. Agrega un segundo .ovpn para habilitar failover.'
+      : 'Failover requiere un perfil VPN activo y un perfil alternativo.';
+    if (canFailover) btn.removeAttribute('aria-describedby');
+    else btn.setAttribute('aria-describedby', hintId);
+  }
 
   const activeProfile = Array.isArray(vpnState.profiles)
     ? vpnState.profiles.find((p) => p.id === vpnState.activeProfileId) || null
@@ -1187,6 +1241,7 @@ function initVpnControls() {
   });
 
   async function runVpnToggle(action, label) {
+    if (action === 'restart' && dom.btnVpnRestart?.disabled) return;
     if (action === 'off') {
       const activeCount = Array.from(state.streams.values()).filter((s) => s.status === 'running' || s.status === 'starting' || s.status === 'checking').length;
       if (activeCount > 0 && !confirm(`Hay ${activeCount} transmisión(es) activa(s). Si apagas la VPN el Kill Switch cortará la salida a internet. ¿Apagar VPN?`)) {
@@ -2410,6 +2465,7 @@ async function handleDeleteAccount(id) {
 // --- Monitors UI (Auto-Restreamer 24/7) ---
 function monitorBadgeInfo(m) {
   const rt = m.runtime || {};
+  if (rt.state === 'missing_target_account') return { cls: 'badge-error', label: 'Cuenta destino inexistente' };
   if (rt.activeStreamId) return { cls: 'badge-running', label: `En Vivo #${rt.activeStreamId}` };
   if (!m.enabled) return { cls: 'badge-idle', label: 'Pausado' };
   if (rt.state === 'checking') return { cls: 'badge-starting', label: 'Revisando...' };
@@ -2424,7 +2480,7 @@ function renderMonitors(force = false) {
   const activePlat = getActivePlatformFilter();
   const accMap = new Map(state.accounts.map((a) => [a.id, a]));
   const monitorsList = activePlat
-    ? state.monitors.filter((m) => accMap.get(m.accountId)?.platform === activePlat)
+    ? state.monitors.filter((m) => !accMap.has(m.accountId) || accMap.get(m.accountId)?.platform === activePlat)
     : state.monitors;
 
   if (dom.monitorsCount) dom.monitorsCount.textContent = String(monitorsList.length);
@@ -2460,7 +2516,9 @@ function renderMonitors(force = false) {
     const pool = activePlat
       ? state.accounts.filter((a) => a.platform === activePlat || a.id === selectedId)
       : state.accounts;
-    return pool.map((a) => (
+    const placeholder = pool.some((a) => a.id === selectedId)
+      ? '' : '<option value="" selected disabled>Selecciona una cuenta destino</option>';
+    return placeholder + pool.map((a) => (
       `<option value="${esc(a.id)}" ${a.id === selectedId ? 'selected' : ''}>${esc(a.name)} (${esc(a.platform)})</option>`
     )).join('');
   };
@@ -2496,8 +2554,10 @@ function renderMonitors(force = false) {
     const acc = state.accounts.find((a) => a.id === m.accountId);
     const accLabel = acc ? acc.name : (m.accountId || 'Cuenta');
     const isMonTikTok = acc?.platform === 'tiktok';
-    const rt = m.runtime || {};
-    const badge = monitorBadgeInfo(m);
+    const rt = acc ? (m.runtime || {}) : {
+      ...m.runtime, state: 'missing_target_account', lastMessage: 'Cuenta destino inexistente. Edita el monitor y reasigna su cuenta.'
+    };
+    const badge = monitorBadgeInfo({ ...m, runtime: rt });
     const checkStr = rt.lastCheckedAt ? formatRelativeTime(rt.lastCheckedAt) : 'Pendiente';
     const don = m.donation || {};
     const isErr = rt.state === 'error';
@@ -5488,11 +5548,28 @@ function bindEvents() {
       if (e.target === dom.pinConfigModal) closePinConfigModal();
     });
   }
-  document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && dom.pinConfigModal?.classList.contains('open')) {
-      closePinConfigModal();
-    }
+  document.addEventListener('focusin', (e) => {
+    const modal = activePinModal();
+    if (modal && !modal.contains(e.target)) focusPinModal(modal);
   });
+  document.addEventListener('keydown', (e) => {
+    const modal = activePinModal();
+    if (!modal) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      if (modal === dom.pinConfigModal) closePinConfigModal();
+    } else if (e.key === 'Tab') {
+      const controls = pinModalControls(modal);
+      const first = controls[0];
+      const last = controls.at(-1);
+      const active = document.activeElement;
+      if (!controls.includes(active) || active === (e.shiftKey ? first : last)) {
+        e.preventDefault();
+        ((e.shiftKey ? last : first) || modal).focus({ preventScroll: true });
+      }
+    }
+  }, true);
 
   // Discover & Radar Events
   if (dom.discoverSearchBtn) {
@@ -6203,7 +6280,7 @@ function renderRadarList() {
     const note = String(item.note ?? item.notes ?? '').trim();
     const isEditing = state.editingRadarHandle === rawHandle;
     const isLive = Boolean(item.is_live);
-    const badge = isLive
+    const badge = item.checkError ? '<span class="radar-badge-off">Error de consulta</span>' : isLive
       ? `<span class="radar-badge-live">EN VIVO • ${formatViewers(item.viewers)}</span>`
       : `<span class="radar-badge-off">${state.discover.radarLoadedOnce ? 'Offline' : 'Sin comprobar'}</span>`;
 
@@ -6214,6 +6291,7 @@ function renderRadarList() {
           ${badge}
         </div>
         <small class="hint" title="${title}">${title}</small>
+        ${item.checkError ? `<div class="hint">${esc(item.checkError)}</div>` : ''}
         ${isEditing ? `
           <div class="radar-note-editor" style="display:flex;gap:6px;margin-top:4px;">
             <input type="text" class="radar-edit-note-input" value="${esc(note)}" placeholder="Nota corta..." maxlength="80" style="flex:1;" />
@@ -6237,6 +6315,10 @@ function renderDiscoverResults() {
   const items = state.discover.items || [];
 
   if (items.length === 0) {
+    if (state.discover.searchError) {
+      dom.discoverResultsGrid.innerHTML = '<div class="empty-state-box">Resultados no disponibles. Revisa el aviso e inténtalo de nuevo.</div>';
+      return;
+    }
     dom.discoverResultsGrid.innerHTML = '<div class="empty-state-box">No se encontraron transmisiones en vivo en YouTube con ese filtro. Prueba otra categoría o @canal.</div>';
     return;
   }
@@ -6307,33 +6389,27 @@ async function handleDiscoverSearch(forceRefresh = false, overrideKeyword = '') 
     if (forceRefresh) qs.set('refresh', '1');
 
     const data = await apiJson(`/api/discovery/search?${qs.toString()}`);
-    if (data.blocked) {
-      setDiscoverBanner(data.error || 'YouTube devolvió verificación temporal (rate-limit/CAPTCHA). Espera unos minutos.', 'warn');
-    } else if (!data.success && data.error) {
-      setDiscoverBanner(data.error, 'warn');
-    } else {
-      setDiscoverBanner('');
-    }
-
     state.discover.items = Array.isArray(data.items) ? data.items : [];
+    state.discover.searchError = !data.success || data.blocked;
+    if (state.discover.searchError) {
+      setDiscoverBanner(data.error || 'Falló la consulta a YouTube.', 'warn');
+    } else {
+      setDiscoverBanner(state.discover.items.length ? '' : 'No se encontraron directos con estos filtros.', 'info');
+    }
     if (dom.discoverResultsTitle) {
       dom.discoverResultsTitle.textContent = `YouTube Live: "${kw}" (${state.discover.items.length})`;
     }
     if (dom.discoverCacheHint) {
-      dom.discoverCacheHint.textContent = data.cached
+      dom.discoverCacheHint.textContent = !data.success || data.blocked ? 'Consulta fallida' : data.cached
         ? `Caché local (hace ${data.cacheAgeSec || 0}s)`
         : 'Actualizado en tiempo real';
     }
     renderDiscoverResults();
   } catch (err) {
-    const rawMsg = String(err?.message || 'Error consultando el canal.');
-    const needsKey = /api[\s_-]?key|rapidapi|quota|cuota|403|401/i.test(rawMsg);
-    setDiscoverBanner(
-      needsKey
-        ? `Falta API Key o la cuota está agotada para esta consulta (${rawMsg}). Puedes seguir usando URLs directas (/live) en Directos o configurar tu clave en el servidor.`
-        : `Error al buscar por canal: ${rawMsg}`,
-      'warn'
-    );
+    state.discover.items = [];
+    state.discover.searchError = true;
+    renderDiscoverResults();
+    setDiscoverBanner(`Error al buscar directos: ${err.message}`, 'warn');
   } finally {
     if (dom.discoverSearchBtn) dom.discoverSearchBtn.disabled = false;
     if (dom.discoverRefreshBtn) dom.discoverRefreshBtn.disabled = false;
@@ -6359,6 +6435,7 @@ async function handleDiscoverLookup(overrideTarget = '') {
       setDiscoverBanner('');
     }
 
+    state.discover.searchError = !data.success || data.blocked;
     state.discover.items = data.handle ? [data] : [];
     state.discover.lastMode = 'lookup';
     state.discover.lastLookupTarget = raw;
@@ -6370,14 +6447,10 @@ async function handleDiscoverLookup(overrideTarget = '') {
     }
     renderDiscoverResults();
   } catch (err) {
-    const rawMsg = String(err?.message || 'Error consultando el canal.');
-    const needsKey = /api[\s_-]?key|rapidapi|quota|cuota|403|401/i.test(rawMsg);
-    setDiscoverBanner(
-      needsKey
-        ? `Falta API Key o la cuota está agotada para esta consulta (${rawMsg}). Puedes seguir usando URLs directas (/live) en Directos o configurar tu clave en el servidor.`
-        : `Error al buscar por canal: ${rawMsg}`,
-      'warn'
-    );
+    state.discover.items = [];
+    state.discover.searchError = true;
+    renderDiscoverResults();
+    setDiscoverBanner(`Error al consultar el canal: ${err.message}`, 'warn');
   } finally {
     if (dom.discoverLookupBtn) dom.discoverLookupBtn.disabled = false;
   }
@@ -6389,11 +6462,19 @@ async function loadRadarStatus(forceRefresh = false) {
     const qs = forceRefresh ? '?refresh=1' : '';
     const data = await apiJson(`/api/discovery/radar${qs}`);
     state.discover.radarLoadedOnce = true;
-    if (Array.isArray(data.items)) {
-      state.radar = data.items;
-    }
-    if (data.blocked) {
-      setDiscoverBanner(data.error || 'YouTube limitó temporalmente la consulta del Radar.', 'warn');
+    if (Array.isArray(data.creators)) {
+      const liveByHandle = new Map((data.items || []).map((item) => [item.channelHandle, item]));
+      state.radar = data.creators.map((creator) => {
+        const live = liveByHandle.get(creator.handle);
+        return {
+          ...creator,
+          is_live: Boolean(live),
+          title: live?.title,
+          live_url: live?.url,
+          viewers: live?.viewers,
+          checkError: data.channelErrors?.[creator.handle]
+        };
+      });
     }
     renderRadarList();
     renderDiscoverResults();

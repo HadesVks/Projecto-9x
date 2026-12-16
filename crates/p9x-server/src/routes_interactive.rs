@@ -630,6 +630,8 @@ async fn roblox_go_live(
         .get_account_raw(account_id)
         .ok_or_else(|| ApiError(P9xError::NotFound(format!("Cuenta '{account_id}' no encontrada"))))?;
 
+    state.roblox_ingest.require_video()?;
+
     let use_vpn = body.get("useVpn").and_then(|v| v.as_bool());
     let title = body
         .get("tiktokTitle")
@@ -703,10 +705,6 @@ async fn roblox_go_live(
     }
     cfg_patch.insert("audioMode".into(), serde_json::json!(audio_mode));
     cfg_patch.insert("webMusicVolume".into(), serde_json::json!(music_volume_pct));
-    if !cfg_patch.is_empty() {
-        state.roblox.update_config(&serde_json::Value::Object(cfg_patch));
-    }
-
     let music_path = if !music_track.is_empty()
         && !music_track.contains('/')
         && !music_track.contains('\\')
@@ -739,6 +737,8 @@ async fn roblox_go_live(
             },
         )
         .await?;
+
+    state.roblox.update_config(&serde_json::Value::Object(cfg_patch));
 
     Ok(Json(serde_json::json!({
         "ok": true,
@@ -876,7 +876,7 @@ async fn roblox_camera_focus(
 async fn roblox_stage(
     State(state): State<AppState>,
     Json(body): Json<serde_json::Value>,
-) -> Json<serde_json::Value> {
+) -> ApiResult<Json<serde_json::Value>> {
     let stage_id = body
         .get("stageId")
         .or_else(|| body.get("mode"))
@@ -884,15 +884,21 @@ async fn roblox_stage(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("next");
+    let stage_id = stage_id.to_ascii_lowercase();
+    let stage_id = match stage_id.as_str() {
+        "sunset_beach" => "sunny_beach",
+        "auto" | "next" | "cyber_street" | "subway" | "sunny_beach" | "concert_runway" | "park_lake" => &stage_id,
+        _ => return Err(P9xError::BadRequest("Ese escenario no está disponible en el Bridge.".into()).into()),
+    };
     let event = state.roblox.trigger_stage_change(stage_id);
-    Json(serde_json::json!({
+    Ok(Json(serde_json::json!({
         "ok": true,
         "success": true,
         "stageId": stage_id,
         "mode": stage_id,
         "event": event,
         "state": state.roblox.get_state_snapshot(),
-    }))
+    })))
 }
 
 async fn roblox_connect(

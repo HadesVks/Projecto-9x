@@ -16,6 +16,14 @@ pub struct MonitorRuntime {
     pub last_title: String,
 }
 
+impl MonitorRuntime {
+    fn missing_target(&mut self) {
+        self.state = "missing_target_account".into();
+        self.last_message = "Cuenta destino inexistente. Edita el monitor y reasigna su cuenta.".into();
+        self.active_stream_id = None;
+    }
+}
+
 impl Default for MonitorRuntime {
     fn default() -> Self {
         Self {
@@ -72,8 +80,12 @@ impl ChannelMonitor {
                     .as_ref()
                     .and_then(|g| g.get(&m.id).cloned())
                     .unwrap_or_default();
-                if !m.enabled {
+                if self.store.get_account_raw(&m.account_id).is_none() {
+                    rt.missing_target();
+                } else if !m.enabled {
                     rt.state = "paused".to_string();
+                } else if rt.state == "missing_target_account" {
+                    rt = MonitorRuntime::default();
                 }
                 MonitorWithRuntime {
                     monitor: m,
@@ -106,6 +118,13 @@ impl ChannelMonitor {
             .unwrap_or_default();
         rt.last_checked_at = Some(Utc::now().to_rfc3339());
 
+        if self.store.get_account_raw(&mon.account_id).is_none() {
+            rt.missing_target();
+            self.set_runtime(id, rt.clone());
+            self.emit_update();
+            return Ok(rt);
+        }
+
         if !mon.enabled {
             rt.state = "paused".to_string();
             rt.last_message = "Monitor pausado".to_string();
@@ -120,30 +139,7 @@ impl ChannelMonitor {
                     rt.state = "live".to_string();
                     rt.last_message = "Directo detectado; cuenta ya en emisión".to_string();
                 } else if let Some(account) = self.store.get_account_raw(&mon.account_id) {
-                    let title = if mon.title_template.trim().is_empty() {
-                        item.title.clone()
-                    } else {
-                        mon.title_template.replace("{title}", &item.title)
-                    };
-                    let cfg = StreamConfig {
-                        account_id: account.id.clone(),
-                        source_url: item.url.clone(),
-                        tiktok_title: title,
-                        mode: if mon.mode.is_empty() {
-                            "vertical_blur".into()
-                        } else {
-                            mon.mode.clone()
-                        },
-                        quality: if mon.quality.is_empty() {
-                            "1080p30".into()
-                        } else {
-                            mon.quality.clone()
-                        },
-                        auto_reconnect: true,
-                        anti_restriction: account.platform == "tiktok",
-                        donation: self.store.snapshot().donation_defaults,
-                        ..Default::default()
-                    };
+                    let cfg = monitor_stream_config(&mon, &item, &account, self.store.snapshot().donation_defaults);
                     match self.manager.create_and_start_stream(cfg, account).await {
                         Ok(summary) => {
                             rt.state = "streaming".to_string();
@@ -155,6 +151,8 @@ impl ChannelMonitor {
                             rt.last_message = format!("Error iniciando stream: {e}");
                         }
                     }
+                } else {
+                    rt.missing_target();
                 }
             }
             Ok(_) => {
@@ -175,6 +173,53 @@ impl ChannelMonitor {
     fn set_runtime(&self, id: &str, rt: MonitorRuntime) {
         if let Ok(mut g) = self.runtime.write() {
             g.insert(id.to_string(), rt);
+        }
+    }
+}
+
+fn monitor_stream_config(
+    mon: &AutoMonitor,
+    item: &crate::youtube_scraper::YouTubeLiveItem,
+    account: &p9x_core::Account,
+    donation: p9x_core::DonationDefaults,
+) -> StreamConfig {
+    let title = if mon.title_template.trim().is_empty() {
+        item.title.clone()
+    } else {
+        mon.title_template.replace("{title}", &item.title)
+    };
+    StreamConfig {
+        account_id: account.id.clone(),
+        source_url: item.url.clone(),
+        tiktok_title: title,
+        mode: if mon.mode.is_empty() {
+            "vertical_blur".into()
+        } else {
+            mon.mode.clone()
+        },
+        quality: if mon.quality.is_empty() {
+            "1080p30".into()
+        } else {
+            mon.quality.clone()
+        },
+        use_vpn: mon.use_vpn,
+        auto_reconnect: true,
+        anti_restriction: account.platform == "tiktok",
+        donation,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn monitor_preserves_the_three_vpn_choices() {
+        for use_vpn in [Some(true), Some(false), None] {
+            let mon = AutoMonitor { use_vpn, ..Default::default() };
+            let cfg = monitor_stream_config(&mon, &Default::default(), &Default::default(), Default::default());
+            assert_eq!(cfg.use_vpn, use_vpn);
         }
     }
 }

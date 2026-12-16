@@ -148,9 +148,134 @@ enum IngestPacket {
     Reset { generation: u64 },
 }
 
+// The Windows sender supplies Annex B H.264 inside MPEG-TS. Look for a
+// random-access picture with parameter sets on one uninterrupted video PID.
+const VIDEO_FRESHNESS: Duration = Duration::from_secs(8);
+
+#[derive(Default)]
+struct VideoProbe {
+    pending: Vec<u8>,
+    video_pid: Option<u16>,
+    continuity: Option<u8>,
+    zeros: u8,
+    nal_header: bool,
+    sps: bool,
+    pps: bool,
+    last_picture: Option<Instant>,
+}
+
+impl VideoProbe {
+    fn feed(&mut self, bytes: &[u8]) {
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.extend_from_slice(bytes);
+        let (packets, remainder) = pending.as_chunks::<MPEG_TS_PACKET_SIZE>();
+        for packet in packets {
+            self.packet(packet);
+        }
+        pending.drain(..pending.len() - remainder.len());
+        self.pending = pending;
+    }
+
+    fn packet(&mut self, packet: &[u8]) {
+        if packet[0] != MPEG_TS_SYNC {
+            self.invalidate();
+            return;
+        }
+        let pid = u16::from_be_bytes([packet[1] & 0x1f, packet[2]]);
+        let start = packet[1] & 0x40 != 0;
+        let counter = packet[3] & 0x0f;
+        if packet[1] & 0x80 != 0 || packet[3] & 0xc0 != 0 {
+            if self.video_pid == Some(pid) {
+                self.invalidate();
+            }
+            return;
+        }
+        if packet[3] & 0x10 == 0 || pid == 0x1fff {
+            return;
+        }
+        let offset = if packet[3] & 0x20 != 0 {
+            5 + usize::from(packet[4])
+        } else {
+            4
+        };
+        let Some(payload) = packet.get(offset..) else {
+            if self.video_pid == Some(pid) {
+                self.invalidate();
+            }
+            return;
+        };
+        let video = if start {
+            if !matches!(payload, [0, 0, 1, 0xe0..=0xef, _, _, flags, _, _, ..] if flags & 0xc0 == 0x80)
+            {
+                return;
+            }
+            let Some(video) = payload.get(9 + usize::from(payload[8])..) else {
+                return;
+            };
+            if self.video_pid != Some(pid) {
+                self.invalidate();
+                self.video_pid = Some(pid);
+            }
+            video
+        } else if self.video_pid == Some(pid) && self.continuity.is_some() {
+            payload
+        } else {
+            return;
+        };
+        if let Some(previous) = self.continuity {
+            if counter == previous {
+                return; // Duplicate TS packet.
+            }
+            if counter != (previous + 1) & 0x0f {
+                self.invalidate();
+                if !start {
+                    return;
+                }
+            }
+        }
+        self.continuity = Some(counter);
+        for &byte in video {
+            if self.nal_header {
+                self.nal_header = false;
+                if byte & 0x80 == 0 && byte & 0x60 != 0 {
+                    match byte & 0x1f {
+                        7 => {
+                            self.sps = true;
+                            self.pps = false;
+                        }
+                        8 if self.sps => self.pps = true,
+                        5 if self.pps => self.last_picture = Some(Instant::now()),
+                        _ => {}
+                    }
+                }
+            } else if byte == 1 && self.zeros >= 2 {
+                self.nal_header = true;
+            }
+            self.zeros = if byte == 0 {
+                self.zeros.saturating_add(1)
+            } else {
+                0
+            };
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.continuity = None;
+        self.last_picture = None;
+        self.zeros = 0;
+        self.nal_header = false;
+        self.sps = false;
+        self.pps = false;
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct IngestSnapshot {
     connected: bool,
+    pending_tcp: usize,
+    last_picture: Option<Instant>,
+    streaming: bool,
+    live_epoch: u64,
     kbps: u32,
     remote_ip: String,
     port: u16,
@@ -164,6 +289,19 @@ struct IngestSnapshot {
     proxy_port: Option<u16>,
     encoder: String,
     extra_routes: Vec<serde_json::Value>,
+}
+
+impl IngestSnapshot {
+    fn tcp_connected(&self) -> bool {
+        self.connected || self.pending_tcp > 0
+    }
+
+    fn video_ready(&self) -> bool {
+        self.connected
+            && self
+                .last_picture
+                .is_some_and(|at| at.elapsed() < VIDEO_FRESHNESS)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -400,20 +538,8 @@ impl RobloxIngestHub {
         Arc::new(Self {
             bus,
             state: Mutex::new(IngestSnapshot {
-                connected: false,
-                kbps: 0,
-                remote_ip: String::new(),
                 port,
-                conn_generation: 0,
-                last_data_at: None,
-                live: false,
-                account_name: String::new(),
-                last_error: String::new(),
-                requested_route: String::new(),
-                effective_route: String::new(),
-                proxy_port: None,
-                encoder: String::new(),
-                extra_routes: Vec::new(),
+                ..IngestSnapshot::default()
             }),
             tx,
             active_live: tokio::sync::Mutex::new(None),
@@ -421,11 +547,27 @@ impl RobloxIngestHub {
         })
     }
 
+    pub(crate) fn require_video(&self) -> P9xResult<()> {
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.video_ready() {
+            return Ok(());
+        }
+        let detail = if s.tcp_connected() {
+            "TCP conectado sin vídeo H.264 válido en :19550; verifica OBS/capturadora antes de iniciar."
+        } else {
+            "Captura de vídeo no detectada en :19550; ejecuta Iniciar_Roblox_Live.bat y verifica OBS/capturadora."
+        };
+        Err(P9xError::BadRequest(detail.into()))
+    }
+
     pub fn status_json(&self) -> serde_json::Value {
         let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         serde_json::json!({
             "ok": true,
             "connected": s.connected,
+            "tcpConnected": s.tcp_connected(),
+            "videoReady": s.video_ready(),
+            "streaming": s.streaming,
             "kbps": s.kbps,
             "remoteIp": s.remote_ip,
             "port": s.port,
@@ -495,6 +637,7 @@ impl RobloxIngestHub {
                     let accepted_generation = generation;
                     let read_timeout = self.read_timeout;
                     let expected_tok = expected_token.clone();
+                    let hub = Arc::clone(&self);
                     probes.spawn(async move {
                         if let Some(tok) = expected_tok {
                             let expected_prefix = format!("P9X1:{tok}\n");
@@ -503,28 +646,42 @@ impl RobloxIngestHub {
                                 tokio::time::timeout(read_timeout, socket.read_exact(&mut prefix_buf)).await,
                                 Ok(Ok(_))
                             ) || !p9x_core::util::constant_time_eq(&prefix_buf, expected_prefix.as_bytes()) {
-                                return (peer_ip, None);
+                                return (peer_ip, false, None);
                             }
                         }
+                        {
+                            let mut state = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+                            state.pending_tcp += 1;
+                        }
+                        hub.emit_status();
                         // A connectivity probe or a wrong protocol must not replace a live capture.
                         let mut header = vec![0; MPEG_TS_PACKET_SIZE + 1];
                         if !matches!(
                             tokio::time::timeout(read_timeout, socket.read_exact(&mut header)).await,
                             Ok(Ok(_))
                         ) || header[0] != MPEG_TS_SYNC || header[MPEG_TS_PACKET_SIZE] != MPEG_TS_SYNC {
-                            return (peer_ip, None);
+                            return (peer_ip, true, None);
                         }
-                        (peer_ip, Some((socket, peer, accepted_generation, header)))
+                        (peer_ip, true, Some((socket, peer, accepted_generation, header)))
                     });
                     continue;
                 }
                 ready = probes.join_next(), if !probes.is_empty() => {
-                    let Some(Ok((peer_ip, maybe_conn))) = ready else { continue };
+                    let Some(Ok((peer_ip, pending, maybe_conn))) = ready else { continue };
                     ip_tracker.release(peer_ip);
+                    if pending {
+                        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                        state.pending_tcp -= 1;
+                    }
+                    if maybe_conn.is_none() {
+                        self.emit_status();
+                    }
                     let Some(connection) = maybe_conn else { continue };
                     connection
                 }
             };
+            let mut video = VideoProbe::default();
+            video.feed(&header);
             let _ = socket.set_nodelay(true);
             let remote_ip = peer.ip().to_string();
             {
@@ -546,6 +703,8 @@ impl RobloxIngestHub {
                     continue;
                 }
                 s.connected = true;
+                s.last_picture = video.last_picture;
+                s.streaming = false;
                 s.kbps = 0;
                 s.remote_ip = remote_ip.clone();
                 s.last_data_at = Some(Instant::now());
@@ -567,24 +726,50 @@ impl RobloxIngestHub {
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut window_bytes: u64 = 0;
                 let mut last_tick = Instant::now();
+                let mut read_deadline = last_tick + read_timeout;
 
                 loop {
+                    let expires_at = video.last_picture.map(|at| at + VIDEO_FRESHNESS);
                     tokio::select! {
+                        _ = async {
+                            if let Some(at) = expires_at {
+                                tokio::time::sleep_until(at).await;
+                            } else {
+                                std::future::pending::<()>().await;
+                            }
+                        } => {
+                            video.last_picture = None;
+                            let mut state = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+                            if state.conn_generation != my_gen {
+                                break;
+                            }
+                            state.last_picture = None;
+                            drop(state);
+                            hub.emit_status();
+                        }
                         _ = &mut cancel_rx => {
                             tracing::info!("Roblox PC capture superseded ({remote_ip}, gen={my_gen})");
                             break;
                         }
-                        read_res = tokio::time::timeout(read_timeout, socket.read(&mut buf)) => {
+                        read_res = tokio::time::timeout_at(read_deadline, socket.read(&mut buf)) => {
                             match read_res {
                                 Ok(Ok(0)) => break,
                                 Ok(Ok(n)) => {
-                                    {
+                                    read_deadline = Instant::now() + read_timeout;
+                                    video.feed(&buf[..n]);
+                                    let readiness_changed = {
                                         let mut s = hub.state.lock().unwrap_or_else(|e| e.into_inner());
                                         if s.conn_generation != my_gen {
                                             break;
                                         }
+                                        let was_ready = s.last_picture.is_some();
+                                        s.last_picture = video.last_picture.filter(|at| at.elapsed() < VIDEO_FRESHNESS);
                                         s.last_data_at = Some(Instant::now());
                                         let _ = hub.tx.send(IngestPacket::Data(buf[..n].to_vec()));
+                                        was_ready != s.last_picture.is_some()
+                                    };
+                                    if readiness_changed {
+                                        hub.emit_status();
                                     }
                                     window_bytes += n as u64;
                                     let elapsed = last_tick.elapsed().as_secs_f64();
@@ -624,6 +809,9 @@ impl RobloxIngestHub {
                     let mut s = hub.state.lock().unwrap_or_else(|e| e.into_inner());
                     if s.conn_generation == my_gen {
                         s.connected = false;
+                        s.last_picture = None;
+                        s.streaming = false;
+                        s.last_data_at = None;
                         s.kbps = 0;
                         s.remote_ip.clear();
                         let _ = hub.tx.send(IngestPacket::Reset { generation: my_gen });
@@ -648,13 +836,7 @@ impl RobloxIngestHub {
         global_use_vpn: bool,
         req: RobloxGoLiveRequest,
     ) -> P9xResult<serde_json::Value> {
-        let is_connected = self.state.lock().unwrap_or_else(|e| e.into_inner()).connected;
-        if !is_connected {
-            return Err(P9xError::BadRequest(
-                "No se detecta la captura de PC en puerto 19550. Ejecuta Iniciar_Roblox_Live.bat primero."
-                    .into(),
-            ));
-        }
+        self.require_video()?;
 
         // Detener cualquier directo previo de Roblox respetando su propia ruta
         self.stop_live(Arc::clone(&tiktok), Arc::clone(&vpn), global_use_vpn)
@@ -744,7 +926,10 @@ impl RobloxIngestHub {
                             .filter(|p| p.is_file()),
                         should_end_remote: ex_res.used_vpn
                             || (extra_acc.platform == "tiktok"
-                                && matches!(extra_acc.auth_type.as_str(), "cookies" | "streamlabs")),
+                                && matches!(
+                                    extra_acc.auth_type.as_str(),
+                                    "cookies" | "streamlabs"
+                                )),
                         used_vpn: ex_res.used_vpn,
                     });
                 }
@@ -763,14 +948,21 @@ impl RobloxIngestHub {
             }
         }
 
+        if let Err(error) = self.require_video() {
+            cleanup_remote_sessions(&tiktok, &vpn, &primary_cleanup, &extra_cleanups).await;
+            return Err(error);
+        }
+
         let initial_vaapi = resolve_use_vaapi(&req.encoder, detect_vaapi_supported());
         let (stop_tx, mut stop_rx) = oneshot::channel::<()>();
         let remote_ended = Arc::new(AtomicBool::new(false));
         let mut rx = self.tx.subscribe();
 
-        {
+        let live_epoch = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.live = true;
+            s.streaming = false;
+            s.live_epoch += 1;
             s.account_name = req.account.name.clone();
             s.last_error.clear();
             s.requested_route = resolved.requested_route;
@@ -782,7 +974,8 @@ impl RobloxIngestHub {
                 "libx264".into()
             };
             s.extra_routes = extra_routes_json;
-        }
+            s.live_epoch
+        };
         self.emit_status();
 
         {
@@ -838,9 +1031,10 @@ impl RobloxIngestHub {
                 }
 
                 let mut child = match Command::new("ffmpeg")
+                    .args(["-nostats", "-progress", "pipe:1"])
                     .args(&ff_args)
                     .stdin(Stdio::piped())
-                    .stdout(Stdio::null())
+                    .stdout(Stdio::piped())
                     .stderr(Stdio::piped())
                     .kill_on_drop(true)
                     .spawn()
@@ -854,6 +1048,8 @@ impl RobloxIngestHub {
                     }
                 };
 
+                let stdout = child.stdout.take().expect("progress output piped");
+                let mut progress = BufReader::new(stdout).lines();
                 let recent_stderr = Arc::new(Mutex::new(VecDeque::<String>::with_capacity(32)));
                 let stderr_task = child.stderr.take().map(|stderr| {
                     let hub_err = Arc::clone(&hub);
@@ -884,9 +1080,11 @@ impl RobloxIngestHub {
                     break 'outer;
                 };
 
+                let capture_generation = hub.state.lock().unwrap_or_else(|e| e.into_inner()).conn_generation;
                 let run_started = Instant::now();
                 let mut resync_requested = false;
                 let mut stopped_manually = false;
+                let mut progress_open = true;
                 let mut last_lag_warn: Option<Instant> = None;
                 let mut lag_skipped_accum: u64 = 0;
 
@@ -900,6 +1098,15 @@ impl RobloxIngestHub {
                             _ = &mut stop_rx => {
                                 stopped_manually = true;
                                 break;
+                            }
+                            line = progress.next_line(), if progress_open => {
+                                if let Ok(Some(line)) = line {
+                                    if line.strip_prefix("frame=").and_then(|n| n.trim().parse::<u64>().ok()).is_some_and(|n| n > 0) {
+                                        hub.set_streaming(live_epoch, capture_generation, true);
+                                    }
+                                } else {
+                                    progress_open = false;
+                                }
                             }
                             pkt = rx.recv() => {
                                 match classify_ingest_recv(pkt) {
@@ -936,6 +1143,7 @@ impl RobloxIngestHub {
                     }
                 }
 
+                hub.set_streaming(live_epoch, capture_generation, false);
                 drop(stdin);
                 let _ = child.kill().await;
                 let status = child.wait().await;
@@ -1008,20 +1216,44 @@ impl RobloxIngestHub {
             }
 
             if !remote_ended.swap(true, Ordering::AcqRel) {
-                cleanup_remote_sessions(&tiktok_clone, &vpn_clone, &primary_cleanup, &extra_cleanups)
-                    .await;
+                cleanup_remote_sessions(
+                    &tiktok_clone,
+                    &vpn_clone,
+                    &primary_cleanup,
+                    &extra_cleanups,
+                )
+                .await;
             }
 
             {
                 let mut s = hub.state.lock().unwrap_or_else(|e| e.into_inner());
-                s.live = false;
-                s.proxy_port = None;
-                s.extra_routes.clear();
+                if s.live_epoch == live_epoch {
+                    s.live = false;
+                    s.streaming = false;
+                    s.proxy_port = None;
+                    s.extra_routes.clear();
+                }
             }
             hub.emit_status();
         });
 
         Ok(self.status_json())
+    }
+
+    fn set_streaming(&self, epoch: u64, capture_generation: u64, streaming: bool) {
+        let changed = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let streaming = streaming && s.connected && s.conn_generation == capture_generation;
+            if s.live_epoch != epoch || !s.live || s.streaming == streaming {
+                false
+            } else {
+                s.streaming = streaming;
+                true
+            }
+        };
+        if changed {
+            self.emit_status();
+        }
     }
 
     pub async fn stop_live(
@@ -1045,6 +1277,8 @@ impl RobloxIngestHub {
         {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             s.live = false;
+            s.streaming = false;
+            s.live_epoch += 1;
             s.proxy_port = None;
             s.extra_routes.clear();
         }
@@ -1180,6 +1414,82 @@ mod tests {
         assert_eq!(hub.status_json()["connected"], false);
 
         drop(pc2);
+        accept_task.abort();
+    }
+
+    #[tokio::test]
+    async fn video_readiness_requires_h264_recovers_after_disconnect_and_expires() {
+        use tokio::net::TcpStream;
+
+        let output = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=s=32x32:r=10",
+                "-frames:v",
+                "3",
+                "-c:v",
+                "libx264",
+                "-threads",
+                "1",
+                "-g",
+                "2",
+                "-f",
+                "mpegts",
+                "pipe:1",
+            ])
+            .output()
+            .expect("ffmpeg fixture");
+        assert!(output.status.success());
+        let ts = output.stdout;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub = RobloxIngestHub::with_read_timeout(
+            EventBus::new(32),
+            addr.port(),
+            Duration::from_secs(2),
+        );
+        let accept_task = tokio::spawn(Arc::clone(&hub).run_accept_loop(listener));
+        async fn wait(hub: &RobloxIngestHub, tcp: bool, video: bool) {
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let status = hub.status_json();
+                    if status["tcpConnected"] == tcp && status["videoReady"] == video {
+                        assert_eq!(status["streaming"], false);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("capture state");
+        }
+        let mut pc = TcpStream::connect(addr).await.unwrap();
+        wait(&hub, true, false).await;
+        assert!(hub.require_video().is_err());
+        let mut garbage = [0; MPEG_TS_PACKET_SIZE * 2];
+        garbage[0] = MPEG_TS_SYNC;
+        garbage[MPEG_TS_PACKET_SIZE] = MPEG_TS_SYNC;
+        pc.write_all(&garbage).await.unwrap();
+        wait(&hub, true, false).await;
+        assert!(hub.require_video().is_err());
+        for chunk in ts.chunks(137) {
+            pc.write_all(chunk).await.unwrap();
+        }
+        wait(&hub, true, true).await;
+        assert!(hub.require_video().is_ok());
+        hub.state.lock().unwrap().last_picture = Some(Instant::now() - VIDEO_FRESHNESS);
+        wait(&hub, true, false).await;
+        drop(pc);
+        wait(&hub, false, false).await;
+        let mut pc = TcpStream::connect(addr).await.unwrap();
+        pc.write_all(&ts).await.unwrap();
+        wait(&hub, true, true).await;
         accept_task.abort();
     }
 

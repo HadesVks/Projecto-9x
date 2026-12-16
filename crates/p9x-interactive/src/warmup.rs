@@ -764,6 +764,7 @@ impl WarmupEngine {
         let today_key = local_date_key_at(now);
         let mut guard = self.inner.lock().expect("warmup lock");
         let mut changed = false;
+        let mut reconciled = false;
         let mut new_idx = 0usize;
 
         for item in &discovered {
@@ -843,6 +844,18 @@ impl WarmupEngine {
                     extra: HashMap::new(),
                 };
                 if let Some(existing) = guard.state.accounts.get_mut(&item.account_id) {
+                    if existing.enabled
+                        && existing.consecutive_errors >= CAPTCHA_CIRCUIT_BREAKER_THRESHOLD
+                    {
+                        existing.enabled = false;
+                        existing.use_vpn_override = true;
+                        existing.last_status = "needs_manual_review".into();
+                        existing.cooldown_reason = "needs_manual_review".into();
+                        existing.last_error = "Estado heredado reconciliado: se alcanzó el umbral de errores consecutivos. Requiere revisión manual.".into();
+                        existing.cooldown_until = None;
+                        existing.next_run_at = None;
+                        reconciled = true;
+                    }
                     if existing.handle != item.handle {
                         existing.handle = item.handle.clone();
                         changed = true;
@@ -882,7 +895,7 @@ impl WarmupEngine {
             changed = true;
         }
 
-        if changed && save_if_changed {
+        if reconciled || (changed && save_if_changed) {
             self.save_state_locked(&guard.state);
         }
         discovered
@@ -930,7 +943,7 @@ impl WarmupEngine {
                     let Some(rec) = guard.state.accounts.get(&item.account_id) else {
                         continue;
                     };
-                    if !rec.enabled {
+                    if !rec.enabled || rec.consecutive_errors >= CAPTCHA_CIRCUIT_BREAKER_THRESHOLD {
                         continue;
                     }
                     if rec.sessions_today >= rec.sessions_per_day.clamp(1, 8) {
@@ -1068,6 +1081,9 @@ impl WarmupEngine {
                     ))
                 })?;
 
+            if rec.cooldown_reason == "needs_manual_review" {
+                return Err(P9xError::Conflict("Desbloquea la cuenta tras revisión manual.".into()));
+            }
             if captcha_cooldown_active(rec) {
                 return Err(P9xError::Conflict("La cuenta está en cooldown por CAPTCHA. Requiere revisión manual.".into()));
             }
@@ -1638,6 +1654,9 @@ impl WarmupEngine {
                         ))
                     })?;
                 if let Some(v) = obj.get("enabled").and_then(|v| v.as_bool()) {
+                    if v && rec.cooldown_reason == "needs_manual_review" {
+                        return Err(P9xError::Conflict("Desbloquea la cuenta tras revisión manual.".into()));
+                    }
                     rec.enabled = v;
                 }
                 if let Some(v) = obj.get("intensity").and_then(|v| v.as_str()) {
@@ -1805,6 +1824,9 @@ impl WarmupEngine {
             }
             let was_auto_paused = rec.last_status == "needs_manual_review"
                 || rec.cooldown_reason == "needs_manual_review";
+            if was_auto_paused && !force {
+                return Err(P9xError::Conflict("Desbloquea la cuenta tras revisión manual.".into()));
+            }
             rec.cooldown_until = None;
             rec.cooldown_reason.clear();
             rec.consecutive_errors = 0;
@@ -2140,6 +2162,61 @@ mod tests {
         assert_eq!(unlocked["accounts"][0]["consecutiveErrors"], 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn legacy_warmup_state_is_reconciled_before_dispatch() {
+        let dir = std::env::temp_dir().join(format!("p9x_wu_legacy_{}", short_id("w")));
+        let paths = AppPaths::new(&dir);
+        paths.ensure_runtime_dirs().unwrap();
+        let store = Arc::new(AccountStore::load(paths.clone()).unwrap());
+        store.update_config(|cfg| {
+            for id in ["legacy", "backoff"] {
+                let cookies = paths.account_cookies_path(id);
+                fs::create_dir_all(cookies.parent().unwrap()).unwrap();
+                fs::write(cookies, "[]").unwrap();
+                cfg.accounts.push(Account {
+                    id: id.into(), platform: "tiktok".into(), username: id.into(),
+                    ..Default::default()
+                });
+            }
+            Ok(())
+        }).unwrap();
+        let until = (Utc::now() + ChronoDuration::hours(1)).to_rfc3339();
+        atomic_write_json(&paths.warmup_state_json, &serde_json::json!({
+            "enabled": true, "activeHoursStart": 0, "activeHoursEnd": 23,
+            "lastRouteRunAt": {"direct": "2020-01-01T00:00:00Z"},
+            "accounts": {
+                "legacy": {"accountId":"legacy", "enabled":true, "useVpn":true, "lastStatus":"captcha_cooldown",
+                    "consecutiveErrors":8, "cooldownReason":"captcha_required", "legacyField":true},
+                "backoff": {"accountId":"backoff", "enabled":true, "useVpn":false, "lastStatus":"captcha_cooldown",
+                    "consecutiveErrors":2, "cooldownReason":"captcha_required", "cooldownUntil":until}
+            }
+        }), Some(0o600)).unwrap();
+        let runner = Arc::new(MockRunner { stdout: r#"{"ok":true,"videos_watched":1}"#.into() });
+        let engine = WarmupEngine::load(store, None, Some(runner), None, EventBus::new(32));
+        engine.tick().await;
+        let saved = load_state_file(&paths.warmup_state_json);
+        let legacy = &saved.accounts["legacy"];
+        assert!(!legacy.enabled);
+        assert!(legacy.use_vpn);
+        assert_eq!(legacy.last_status, "needs_manual_review");
+        assert_eq!(legacy.total_sessions, 0);
+        assert!(legacy.next_run_at.is_none());
+        assert_eq!(legacy.extra["legacyField"], true);
+        assert_eq!(saved.last_route_run_at["direct"], "2020-01-01T00:00:00Z");
+        let backoff = &saved.accounts["backoff"];
+        assert!(backoff.enabled);
+        assert!(!backoff.use_vpn);
+        assert_eq!(backoff.cooldown_until.as_deref(), Some(until.as_str()));
+        assert!(engine.reset_cooldown("legacy").is_err());
+        assert!(matches!(engine.run_account_now("legacy", true).await, Err(P9xError::Conflict(_))));
+        engine.reset_cooldown_with_options("legacy", true).unwrap();
+        engine.sync_accounts(true);
+        let saved = load_state_file(&paths.warmup_state_json);
+        assert!(saved.accounts["legacy"].enabled && saved.accounts["legacy"].use_vpn);
+        assert_eq!(saved.accounts["legacy"].consecutive_errors, 0);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

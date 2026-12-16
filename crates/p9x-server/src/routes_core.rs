@@ -1220,6 +1220,9 @@ async fn create_monitor(
     State(state): State<AppState>,
     Json(mon): Json<AutoMonitor>,
 ) -> ApiResult<Json<serde_json::Value>> {
+    if state.store.get_account_raw(&mon.account_id).is_none() {
+        return Err(ApiError(P9xError::BadRequest("Cuenta destino inexistente. Selecciona una cuenta válida.".into())));
+    }
     let saved = state.store.upsert_monitor(mon)?;
     state.monitors.emit_update();
     Ok(Json(serde_json::json!({ "ok": true, "monitor": saved })))
@@ -1231,6 +1234,9 @@ async fn update_monitor(
     Json(mut mon): Json<AutoMonitor>,
 ) -> ApiResult<Json<serde_json::Value>> {
     mon.id = id;
+    if state.store.get_account_raw(&mon.account_id).is_none() {
+        return Err(ApiError(P9xError::BadRequest("Cuenta destino inexistente. Selecciona una cuenta válida.".into())));
+    }
     let saved = state.store.upsert_monitor(mon)?;
     state.monitors.emit_update();
     Ok(Json(serde_json::json!({ "ok": true, "monitor": saved })))
@@ -1340,6 +1346,7 @@ async fn discovery_radar(
         "ok": true,
         "creators": creators,
         "radar": creators,
+        "channelErrors": res.channel_errors,
         "live": res.items,
         "items": res.items,
     })))

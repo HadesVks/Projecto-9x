@@ -23,7 +23,6 @@ use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::process::Command;
 
-pub const MAX_SAVED_CLIPS: usize = 30;
 pub const MAX_PUBLISH_HISTORY: usize = 120;
 pub const MAX_ACTIVITY_LOGS: usize = 60;
 pub const FONT_PATH: &str = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
@@ -458,6 +457,10 @@ pub struct GrowthClip {
     #[serde(default)]
     pub series_title: String,
     #[serde(default)]
+    pub series_id: String,
+    #[serde(default)]
+    pub part: Option<usize>,
+    #[serde(default)]
     pub topic_used: String,
     #[serde(default)]
     pub auto_generated: bool,
@@ -501,6 +504,13 @@ pub struct GrowthClip {
     pub created_at: String,
     #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl GrowthClip {
+    fn is_cdrama(&self) -> bool {
+        !self.series_id.is_empty() || self.part.is_some()
+            || matches!(self.source_mode.as_str(), "cdrama_narrated" | "epic_moments")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -928,6 +938,7 @@ pub struct GrowthStudio {
     search_provider: Option<Arc<dyn ClipSearchProvider>>,
     upload_provider: Option<Arc<dyn TikTokUploadProvider>>,
     inner: Arc<Mutex<InnerGrowth>>,
+    publication_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl GrowthStudio {
@@ -982,6 +993,7 @@ impl GrowthStudio {
             global_state_path,
             search_provider,
             upload_provider,
+            publication_lock: Arc::default(),
             inner: Arc::new(Mutex::new(InnerGrowth {
                 clips,
                 publish_history,
@@ -1081,7 +1093,6 @@ impl GrowthStudio {
         let mut state = self.inner.lock().unwrap();
         let mut clips = state.clips.clone();
         clips.insert(0, clip.clone());
-        clips.truncate(MAX_SAVED_CLIPS);
         atomic_write_json(&self.clips_index_path, &clips, None)?;
         state.clips = clips;
         drop(state);
@@ -1094,25 +1105,26 @@ impl GrowthStudio {
     }
 
     pub fn mark_clip_posted(&self, clip_id: &str) -> P9xResult<GrowthClip> {
-        let updated = {
-            let mut g = self.inner.lock().unwrap();
-            let c = g
-                .clips
-                .iter_mut()
-                .find(|x| x.id == clip_id)
-                .ok_or_else(|| P9xError::NotFound("Clip no encontrado.".into()))?;
-            let previous = c.clone();
-            c.posted = true;
-            c.upload_status = "posted".to_string();
-            let cloned = c.clone();
-            if let Err(error) = atomic_write_json(&self.clips_index_path, &g.clips, None) {
-                if let Some(clip) = g.clips.iter_mut().find(|clip| clip.id == clip_id) {
-                    *clip = previous;
-                }
-                return Err(error);
+        self.update_clip(clip_id, |clip| {
+            if clip.is_cdrama() {
+                return Err(P9xError::Conflict("La parte C-Drama requiere confirmación de TikTok.".into()));
             }
-            cloned
-        };
+            clip.posted = true;
+            clip.upload_status = "posted".into();
+            Ok(())
+        })
+    }
+
+    fn update_clip(&self, id: &str, update: impl FnOnce(&mut GrowthClip) -> P9xResult<()>) -> P9xResult<GrowthClip> {
+        let mut state = self.inner.lock().unwrap();
+        let mut clips = state.clips.clone();
+        let clip = clips.iter_mut().find(|clip| clip.id == id)
+            .ok_or_else(|| P9xError::NotFound("Clip no encontrado.".into()))?;
+        update(clip)?;
+        let updated = clip.clone();
+        atomic_write_json(&self.clips_index_path, &clips, None)?;
+        state.clips = clips;
+        drop(state);
         self.emit_state();
         Ok(updated)
     }
@@ -1125,6 +1137,9 @@ impl GrowthStudio {
                 .iter()
                 .position(|x| x.id == clip_id)
                 .ok_or_else(|| P9xError::NotFound("Clip no encontrado.".into()))?;
+            if matches!(g.clips[pos].upload_status.as_str(), "uploading" | "confirmed_pending_queue") {
+                return Err(P9xError::Conflict("La publicación tiene una confirmación pendiente.".into()));
+            }
             let rem = g.clips.remove(pos);
             let _ = atomic_write_json(&self.clips_index_path, &g.clips, None);
             rem.filename
@@ -1229,7 +1244,7 @@ impl GrowthStudio {
         let root = self.clips_dir.canonicalize()?;
         let path = root.join(&clip.filename).canonicalize()
             .map_err(|_| P9xError::NotFound("Archivo MP4 no encontrado en disco.".into()))?;
-        if !path.starts_with(&root) || !path.is_file()
+        if !path.starts_with(&root) || !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
             || !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")) {
             return Err(P9xError::BadRequest("Ruta de clip inválida.".into()));
         }
@@ -1241,10 +1256,28 @@ impl GrowthStudio {
         clip_id: &str,
         options: &GrowthUploadOptions,
     ) -> P9xResult<serde_json::Value> {
-        let (clip, video_path) = self.clip_for_upload(clip_id)?;
+        let _guard = self.publication_lock.try_lock()
+            .map_err(|_| P9xError::Conflict("Ya hay una publicación de clips en curso.".into()))?;
+        let clip = self.list_clips().into_iter().find(|clip| clip.id == clip_id)
+            .ok_or_else(|| P9xError::NotFound("Clip no encontrado.".into()))?;
+        let identity = match (clip.series_id.as_str(), clip.part) {
+            (id, Some(part)) if !id.is_empty() && part > 0 => Some((id, part)),
+            _ if clip.is_cdrama() && !options.dry_run => return Err(P9xError::Conflict(
+                "Clip C-Drama heredado sin serie y parte verificadas.".into()
+            )),
+            _ => None,
+        };
+        if !options.dry_run && let Some((series, part)) = identity
+            && clip.upload_status == "confirmed_pending_queue"
+        {
+            self.complete_cdrama_publication(clip_id, series, part)?;
+            return Ok(serde_json::json!({"ok": true, "posted": true, "reconciled": true}));
+        }
         if clip.posted && !options.dry_run {
             return Err(P9xError::Conflict("El clip ya figura como publicado.".into()));
         }
+
+        let (_, video_path) = self.clip_for_upload(clip_id)?;
         let target_id = if options.target_id.is_empty() { &clip.target_id } else { &options.target_id };
         let config = self.store.snapshot();
         let target = config.growth_targets.iter().find(|t| &t.id == target_id)
@@ -1252,12 +1285,55 @@ impl GrowthStudio {
         let up = self.upload_provider.as_ref().ok_or_else(|| P9xError::ServiceUnavailable(
             "Proveedor de subida TikTok no conectado.".into()
         ))?;
+        let episode = identity.filter(|_| !options.dry_run);
+        if let Some((series, part)) = episode {
+            if self.cdrama.publication_part_uploaded(series, part, &target.handle)? {
+                return Err(P9xError::Conflict("La parte C-Drama ya se publicó.".into()));
+            }
+            let clips = self.list_clips();
+            let edition = |other: &&GrowthClip| other.series_id == series && other.part == Some(part);
+            if clips.iter().filter(edition).any(|clip| clip.posted) {
+                return Err(P9xError::Conflict("La parte C-Drama ya se publicó.".into()));
+            }
+            if clips.iter().filter(edition).any(|other|
+                matches!(other.upload_status.as_str(), "uploading" | "confirmed_pending_queue"))
+            {
+                return Err(P9xError::Conflict("La parte tiene una publicación pendiente de verificar en TikTok.".into()));
+            }
+            self.update_clip(clip_id, |clip| {
+                clip.upload_status = "uploading".into();
+                Ok(())
+            })?;
+        }
         let (caption, _) = build_clean_tiktok_upload_payload(&clip, &target.handle);
         let result = up.upload_clip(&target.account_id, &video_path, &caption, options).await?;
-        if !options.dry_run && publication_confirmed(&result) {
+        if let Some((series, part)) = episode {
+            if publication_confirmed(&result) {
+                self.update_clip(clip_id, |clip| {
+                    clip.upload_status = "confirmed_pending_queue".into();
+                    Ok(())
+                })?;
+                self.complete_cdrama_publication(clip_id, series, part)?;
+            } else if result["ok"] == false && result["posted"] != true {
+                self.update_clip(clip_id, |clip| {
+                    clip.upload_status = "error".into();
+                    Ok(())
+                })?;
+            }
+        } else if !options.dry_run && publication_confirmed(&result) {
             self.mark_clip_posted(clip_id)?;
         }
         Ok(result)
+    }
+
+    fn complete_cdrama_publication(&self, id: &str, series: &str, part: usize) -> P9xResult<()> {
+        self.cdrama.record_published_part(series, part)?;
+        self.update_clip(id, |clip| {
+            clip.posted = true;
+            clip.upload_status = "posted".into();
+            Ok(())
+        })?;
+        Ok(())
     }
 
     /// Download via `yt-dlp`, optionally dub+SFX, and encode vertical 9:16 MP4 via FFmpeg.
@@ -1575,6 +1651,36 @@ impl GrowthStudio {
         self.register_rendered_clip(clip)
     }
 
+    fn clip_library(&self, indexed: &[GrowthClip], series: &[crate::cdrama::CdramaSeries]) -> serde_json::Value {
+        let files: std::collections::BTreeMap<_, _> = std::fs::read_dir(&self.clips_dir).into_iter().flatten()
+            .flatten().filter_map(|entry| {
+                let filename = entry.file_name().into_string().ok()?;
+                let metadata = entry.metadata().ok()?;
+                (entry.file_type().ok()?.is_file() && metadata.len() > 0
+                    && Path::new(&filename).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mp4")))
+                    .then_some((filename, metadata.len()))
+            }).collect();
+        let names: HashSet<_> = indexed.iter().map(|clip| clip.filename.as_str()).collect();
+        let mut clips: Vec<_> = indexed.iter().map(|clip| {
+            let mut item = serde_json::json!(clip);
+            item["fileStatus"] = serde_json::json!(if files.contains_key(&clip.filename) { "present" } else { "missing" });
+            item["queueStatus"] = serde_json::json!(if clip.is_cdrama() {
+                if let (id, Some(part)) = (clip.series_id.as_str(), clip.part) {
+                    series.iter().find(|series| series.id == id)
+                        .and_then(|series| series.parts.iter().find(|item| item.part == part))
+                        .map_or("unavailable", |part| if part.uploaded { "published" } else { "pending" })
+                } else { "unlinked" }
+            } else { "" });
+            item
+        }).collect();
+        clips.extend(files.into_iter().filter(|(filename, _)| !names.contains(filename.as_str()))
+            .map(|(filename, bytes)| serde_json::json!({
+                "id": format!("unindexed:{filename}"), "filename": filename, "sourceTitle": filename,
+                "fileStatus": "unindexed", "sizeMB": (bytes as f64 / 10485.76).round() / 100.0,
+            })));
+        serde_json::json!(clips)
+    }
+
     pub fn get_state_snapshot(&self) -> serde_json::Value {
         let cfg = self.store.snapshot();
         let g = self.inner.lock().unwrap();
@@ -1593,16 +1699,17 @@ impl GrowthStudio {
             })
             .collect();
 
+        let series = self.cdrama.list_series();
         serde_json::json!({
             "globalPaused": g.global_paused,
             "targets": targets,
             "funnel": cfg.growth_funnel,
-            "clips": g.clips,
+            "clips": self.clip_library(&g.clips, &series),
             "activeJobs": g.active_jobs.values().collect::<Vec<_>>(),
             "activityLogs": g.activity_logs,
             "publishHistory": g.publish_history.iter().take(40).collect::<Vec<_>>(),
             "storage": self.get_storage_status(),
-            "cdramaSeries": self.cdrama.list_series(),
+            "cdramaSeries": series,
         })
     }
 
@@ -1614,6 +1721,69 @@ impl GrowthStudio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clip_library_preserves_legacy_index_and_classifies_files() {
+        let root = std::env::temp_dir().join(short_id("p9x-clip-library"));
+        let paths = AppPaths::new(&root);
+        let studio = GrowthStudio::new(
+            paths.clone(), Arc::new(AccountStore::load(paths).unwrap()),
+            EventBus::new(8), LlmClient::default(), TtsClient::default(), None, None,
+        );
+        let index = r#"[{"id":"old","filename":"indexed.mp4","sourceMode":"cdrama_narrated"},{"id":"lost","filename":"missing.mp4"}]"#;
+        std::fs::write(&studio.clips_index_path, index).unwrap();
+        for file in ["indexed.mp4", "unindexed.mp4"] {
+            std::fs::write(studio.clips_dir.join(file), b"fixture").unwrap();
+        }
+        std::fs::write(studio.clips_dir.join("empty.mp4"), b"").unwrap();
+        let indexed = serde_json::from_str::<Vec<GrowthClip>>(index).unwrap();
+        let clips = studio.clip_library(&indexed, &[]);
+        assert_eq!(clips.as_array().unwrap().len(), 3);
+        assert_eq!(clips[0]["fileStatus"], "present");
+        assert_eq!(clips[0]["queueStatus"], "unlinked");
+        assert_eq!(clips[1]["fileStatus"], "missing");
+        assert_eq!(clips[2]["fileStatus"], "unindexed");
+        assert_eq!(std::fs::read_to_string(&studio.clips_index_path).unwrap(), index);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn confirmed_cdrama_upload_recovers_without_remote_retry_or_moving_other_part() {
+        let root = std::env::temp_dir().join(short_id("p9x-cdrama-confirmed"));
+        let paths = AppPaths::new(&root);
+        let data = paths.cdrama_series_queue_json.parent().unwrap();
+        std::fs::create_dir_all(data).unwrap();
+        std::fs::write(&paths.cdrama_series_queue_json, r#"{
+            "series":[{"id":"series","status":"active","total_parts":3,"next_part":3,"uploaded_parts":0,
+                "parts":[{"part":1,"start_sec":0,"end_sec":1},{"part":2,"start_sec":1,"end_sec":2},
+                {"part":3,"start_sec":2,"end_sec":3}]}]
+        }"#).unwrap();
+        let clips = root.join("growth_clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        std::fs::write(clips.join("clips_index.json"), r#"[
+            {"id":"clip","filename":"clip.mp4","seriesId":"series","part":1,
+            "uploadStatus":"confirmed_pending_queue"}
+        ]"#).unwrap();
+        let studio = GrowthStudio::new(
+            paths.clone(), Arc::new(AccountStore::load(paths.clone()).unwrap()),
+            EventBus::new(8), LlmClient::default(), TtsClient::default(), None, None,
+        );
+        let result = studio.upload_clip_to_tiktok("clip", &GrowthUploadOptions::default()).await.unwrap();
+        assert_eq!(result["reconciled"], true);
+        assert!(studio.list_clips()[0].posted);
+        let series = &studio.cdrama.list_series()[0];
+        assert_eq!((series.uploaded_parts, series.next_part), (1, 3));
+        assert!(series.parts[0].uploaded);
+        assert!(!series.parts[2].uploaded);
+        let queue = std::fs::read(&paths.cdrama_series_queue_json).unwrap();
+        studio.cdrama.record_published_part("series", 1).unwrap();
+        assert_eq!(std::fs::read(&paths.cdrama_series_queue_json).unwrap(), queue);
+        studio.cdrama.record_published_part("series", 3).unwrap();
+        let series = &studio.cdrama.list_series()[0];
+        assert_eq!((series.uploaded_parts, series.next_part), (2, 2));
+        assert_eq!(series.status, "active");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn test_growth_helpers_and_scrubbing() {

@@ -66,7 +66,7 @@
         <button type="button" id="vpnPill" class="sys-pill sys-pill-btn" title="Ver estado y ajustes de la VPN">VPN: ...</button>
         <button type="button" id="sysDetailsToggleBtn" class="sys-pill sys-pill-btn" aria-expanded="false" aria-controls="sysTechTray" title="Ver detalles técnicos del servidor">Servidor ▾</button>
         <button type="button" id="themeToggleBtn" class="sys-pill sys-pill-btn theme-toggle-btn" aria-pressed="false" title="Cambiar entre tema oscuro y tema claro">Tema: Oscuro</button>
-        <button type="button" id="pinBtn" class="sys-pill sys-pill-btn" aria-label="Seguridad del panel">Seguridad</button>
+        <button type="button" id="pinBtn" aria-haspopup="dialog" aria-controls="pinConfigModal" class="sys-pill sys-pill-btn" aria-label="Seguridad del panel">Seguridad</button>
       </div>
     </header>
 
@@ -3350,10 +3350,11 @@
                 </div>
 
                 <div class="inline-actions-row" style="gap:8px;flex-wrap:wrap;align-items:center;">
-                  <button type="button" id="rbxGoLiveBtn" class="btn btn-sm btn-primary"><svg class="ico" aria-hidden="true"><use href="#ico-play"/></svg> Poner Roblox en Vivo</button>
+                  <button type="button" id="rbxGoLiveBtn" disabled aria-describedby="rbxStartLiveHint" class="btn btn-sm btn-primary"><svg class="ico" aria-hidden="true"><use href="#ico-play"/></svg> Poner Roblox en Vivo</button>
                   <button type="button" id="rbxStopLiveBtn" class="btn btn-sm btn-danger-sm" disabled><svg class="ico" aria-hidden="true"><use href="#ico-stop"/></svg> Detener Vivo</button>
                   <span id="rbxStopLiveHint" class="hint">No hay una emisión activa</span>
                 </div>
+                <p id="rbxStartLiveHint" class="hint" role="status" hidden></p>
                 <details class="adv-drawer" style="margin-top:8px;">
                   <summary>Configuración de capturadora para Windows</summary>
                   <div class="adv-drawer-body">
@@ -4435,39 +4436,39 @@
   </div>
 
   <!-- Modal Bloqueo por PIN -->
-  <div id="pinLockModal" class="pin-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pinLockTitle">
+  <div id="pinLockModal" tabindex="-1" class="pin-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pinLockTitle">
     <div class="pin-modal-card">
       <h2 id="pinLockTitle">Acceso Protegido — Projecto 9x</h2>
       <p class="hint">Ingresa tu PIN para administrar cuentas y transmisiones.</p>
       <div class="form-group">
         <label class="sr-only" for="pinUnlockInput">PIN de acceso</label>
         <div class="input-pw-wrap">
-          <input type="password" id="pinUnlockInput" placeholder="PIN de acceso..." autocomplete="current-password" />
+          <input type="password" id="pinUnlockInput" aria-describedby="pinUnlockError" placeholder="PIN de acceso..." autocomplete="current-password" />
           <button type="button" class="pw-toggle-btn" data-toggle-pw="pinUnlockInput" title="Mostrar u ocultar" aria-label="Mostrar u ocultar PIN">
             <svg class="ico" aria-hidden="true"><use href="#ico-eye"/></svg>
           </button>
         </div>
       </div>
-      <div id="pinUnlockError" class="error-text" style="display: none;"></div>
+      <div id="pinUnlockError" role="alert" class="error-text" style="display: none;"></div>
       <button type="button" id="pinUnlockBtn" class="btn btn-primary">Desbloquear Panel</button>
     </div>
   </div>
 
   <!-- Modal Configuración de PIN -->
-  <div id="pinConfigModal" class="pin-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pinConfigTitle">
+  <div id="pinConfigModal" tabindex="-1" class="pin-modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pinConfigTitle">
     <div class="pin-modal-card">
       <h2 id="pinConfigTitle">Seguridad del Panel (PIN)</h2>
       <p class="hint">Protege el acceso en red local o Tailscale (mínimo 4 caracteres; déjalo vacío al pulsar Quitar PIN).</p>
       <div class="form-group">
         <label for="pinConfigInput">Nuevo PIN</label>
         <div class="input-pw-wrap">
-          <input type="password" id="pinConfigInput" placeholder="Mínimo 4 caracteres..." />
+          <input type="password" id="pinConfigInput" aria-describedby="pinConfigError" placeholder="Mínimo 4 caracteres..." />
           <button type="button" class="pw-toggle-btn" data-toggle-pw="pinConfigInput" title="Mostrar u ocultar" aria-label="Mostrar u ocultar PIN">
             <svg class="ico" aria-hidden="true"><use href="#ico-eye"/></svg>
           </button>
         </div>
       </div>
-      <div id="pinConfigError" class="error-text" style="display: none;"></div>
+      <div id="pinConfigError" role="alert" class="error-text" style="display: none;"></div>
       <div class="pin-modal-actions">
         <button type="button" id="pinSaveBtn" class="btn btn-sm btn-accent-sm">Guardar PIN</button>
         <button type="button" id="pinDisableBtn" class="btn btn-sm btn-danger-sm">Quitar PIN</button>

@@ -2589,6 +2589,30 @@ impl KidsShortsBridge {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn oauth_writer_creates_and_replaces_credentials_with_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("p9x_oauth_{}", uuid::Uuid::new_v4()));
+        let mut paths = AppPaths::new(&root);
+        paths.kids_shorts_base_dir = root.join("kids");
+        let bridge = KidsShortsBridge::new(&paths, EventBus::default(), None);
+        let credentials = serde_json::Map::new();
+        let mode = || std::fs::metadata(&bridge.oauth_file).unwrap().permissions().mode() & 0o777;
+
+        bridge.write_oauth_raw(&credentials).unwrap();
+        assert_eq!(mode(), 0o600);
+
+        std::fs::set_permissions(&bridge.oauth_file, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let replacement = serde_json::json!({ "hades": { "oauth_expired": false } });
+        bridge.write_oauth_raw(replacement.as_object().unwrap()).unwrap();
+        assert_eq!(mode(), 0o600);
+        assert_eq!(bridge.read_oauth_raw(), *replacement.as_object().unwrap());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[tokio::test]
     async fn oauth_patch_preserves_legacy_fields_and_rejects_mismatched_state() {
         let root = std::env::temp_dir().join(format!("p9x_oauth_{}", uuid::Uuid::new_v4()));

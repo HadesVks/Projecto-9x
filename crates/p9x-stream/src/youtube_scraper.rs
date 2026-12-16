@@ -43,6 +43,10 @@ pub struct DiscoveryResponse {
     pub items: Vec<YouTubeLiveItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub channel_errors: HashMap<String, String>,
 }
 
 /// Normalizes a YouTube handle, channel ID, or URL to a canonical `/live` or `/watch?v=` URL.
@@ -323,6 +327,23 @@ impl YouTubeDiscoveryService {
         }
     }
 
+    async fn fetch_youtube_html(&self, url: Url) -> Result<String, (&'static str, String)> {
+        let network_error = |_| ("network_error", "No se pudo completar la consulta a YouTube.".into());
+        let response = self.http.get(url)
+            .header("Accept-Language", "es-419,es;q=0.9,en;q=0.8")
+            .send().await.map_err(network_error)?;
+        let status = response.status();
+        classify_youtube_status(status.as_u16())?;
+        if response.url().path().starts_with("/sorry/") {
+            return Err(("blocked", "YouTube solicitó una verificación temporal.".into()));
+        }
+        let html = response.text().await.map_err(network_error)?;
+        if html.contains("id=\"captcha-form\"") || html.contains("action=\"/sorry/") {
+            return Err(("blocked", "YouTube solicitó una verificación temporal.".into()));
+        }
+        Ok(html)
+    }
+
     pub async fn search_live(
         &self,
         query: &str,
@@ -337,23 +358,20 @@ impl YouTubeDiscoveryService {
         let mut url = Url::parse("https://www.youtube.com/results")?;
         url.query_pairs_mut()
             .append_pair("search_query", query.trim())
-            .append_pair("sp", "EgJAAQ%3D%3D"); // YouTube Live filter
+            .append_pair("sp", "EgJAAQ=="); // YouTube Live filter
 
-        let html = self
-            .http
-            .get(url)
-            .header("Accept-Language", "es-419,es;q=0.9,en;q=0.8")
-            .send()
-            .await?
-            .text()
-            .await?;
-
+        let page = self.fetch_youtube_html(url).await;
+        let data = match page.and_then(|html| parse_search_data(&html)) {
+            Ok(data) => data,
+            Err((code, error)) => return Ok(DiscoveryResponse {
+                blocked: code == "blocked",
+                code: Some(code.into()),
+                error: Some(error),
+                ..Default::default()
+            }),
+        };
         let mut items = Vec::new();
-        if let Some(data) = extract_json_assignment(&html, "var ytInitialData =")
-            .or_else(|| extract_json_assignment(&html, "ytInitialData ="))
-        {
-            collect_video_renderers(&data, &mut items, true);
-        }
+        collect_video_renderers(&data, &mut items, true);
         items.retain(|i| i.viewers >= min_viewers);
         items.sort_by_key(|a| std::cmp::Reverse(a.viewers));
         items.truncate(limit.clamp(1, 50));
@@ -363,7 +381,7 @@ impl YouTubeDiscoveryService {
             blocked: false,
             cached: false,
             items,
-            error: None,
+            ..Default::default()
         };
         self.put_cached(key, self.cache_ttl, resp.clone());
         Ok(resp)
@@ -399,19 +417,18 @@ impl YouTubeDiscoveryService {
         let Some(url) = extract_youtube_target(raw_target) else {
             return Ok(None);
         };
-        let html = self
-            .http
-            .get(&url)
-            .header("Accept-Language", "es-419,es;q=0.9,en;q=0.8")
-            .send()
-            .await?
-            .text()
-            .await?;
+        let html = self.fetch_youtube_html(Url::parse(&url)?).await
+            .map_err(|(_, message)| p9x_core::P9xError::BadGateway(message))?;
 
         let Some(pr) = extract_json_assignment(&html, "var ytInitialPlayerResponse =")
             .or_else(|| extract_json_assignment(&html, "ytInitialPlayerResponse ="))
         else {
-            return Ok(None);
+            if extract_json_assignment(&html, "var ytInitialData =").is_some()
+                || extract_json_assignment(&html, "ytInitialData =").is_some()
+            {
+                return Ok(None);
+            }
+            return Err(p9x_core::P9xError::BadGateway("YouTube devolvió un formato de canal que el panel no reconoce.".into()));
         };
         let vd = match pr.get("videoDetails") {
             Some(v) => v,
@@ -478,27 +495,57 @@ impl YouTubeDiscoveryService {
             return Ok(hit);
         }
         let creators = self.store.list_radar();
-        let items: Vec<YouTubeLiveItem> = stream::iter(creators)
-            .map(|c| async move {
-                self.lookup_target(&c.handle)
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|item| item.is_live)
+        let results: Vec<_> = stream::iter(creators)
+            .map(|creator| async move {
+                let result = self.lookup_target(&creator.handle).await;
+                (creator.handle, result)
             })
             .buffer_unordered(4)
-            .filter_map(|v| async move { v })
             .collect()
             .await;
 
-        let resp = DiscoveryResponse {
-            success: true,
-            blocked: false,
-            cached: false,
-            items,
-            error: None,
-        };
-        self.put_cached(key, self.radar_ttl, resp.clone());
+        let mut resp = DiscoveryResponse { success: true, ..Default::default() };
+        for (handle, result) in results {
+            match result {
+                Ok(Some(item)) if item.is_live => resp.items.push(item),
+                Err(err) => { resp.channel_errors.insert(handle, err.to_string()); }
+                _ => {}
+            }
+        }
+        if resp.channel_errors.is_empty() {
+            self.put_cached(key, self.radar_ttl, resp.clone());
+        }
         Ok(resp)
+    }
+}
+
+fn classify_youtube_status(status: u16) -> Result<(), (&'static str, String)> {
+    match status {
+        200..=299 => Ok(()),
+        401 | 403 | 429 => Err(("blocked", format!("YouTube bloqueó temporalmente la consulta (HTTP {status})."))),
+        _ => Err(("http_error", format!("YouTube respondió con HTTP {status}."))),
+    }
+}
+
+fn parse_search_data(html: &str) -> Result<serde_json::Value, (&'static str, String)> {
+    extract_json_assignment(html, "var ytInitialData =")
+        .or_else(|| extract_json_assignment(html, "ytInitialData ="))
+        .ok_or(("format_changed", "YouTube devolvió un formato de búsqueda que el panel no reconoce.".into()))
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_empty_search_from_http_and_format_errors() {
+        assert_eq!(classify_youtube_status(403).unwrap_err().0, "blocked");
+        assert_eq!(classify_youtube_status(429).unwrap_err().0, "blocked");
+        assert_eq!(classify_youtube_status(503).unwrap_err().0, "http_error");
+        assert_eq!(parse_search_data("<html></html>").unwrap_err().0, "format_changed");
+        let data = parse_search_data("<script>var ytInitialData = {\"contents\":[]};</script>").unwrap();
+        let mut items = Vec::new();
+        collect_video_renderers(&data, &mut items, true);
+        assert!(items.is_empty());
     }
 }

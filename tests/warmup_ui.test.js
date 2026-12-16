@@ -306,6 +306,12 @@ describe('Warmup UI — errores visibles y bloqueo de Quitar Cooldown', () => {
     assert.ok(fs.existsSync(CHROME_BIN), `Chromium no encontrado en ${CHROME_BIN}`);
 
     const fixture = buildFixtureSnapshot();
+    fixture.lastRouteRunAt = { vpn: new Date().toISOString() };
+    fixture.accounts.push({
+      ...fixture.accounts[0], accountId: 'legacy-review', handle: 'legacy-review',
+      enabled: false, lastStatus: 'needs_manual_review', cooldownReason: 'needs_manual_review',
+      cooldownUntil: null, lastError: 'Estado heredado reconciliado', consecutiveErrors: 8,
+    });
     const server = http.createServer((req, res) => {
       if (req.url === '/style.css') {
         res.writeHead(200, { 'Content-Type': 'text/css; charset=utf-8' });
@@ -471,6 +477,8 @@ describe('Warmup UI — errores visibles y bloqueo de Quitar Cooldown', () => {
 
             return {
               overflow,
+              review: document.querySelector('[data-account-id="legacy-review"]').innerText,
+              direct: document.querySelector('[data-account-id="acc-captcha-expired"] .wu-run-summary').innerText,
               active,
               expired,
               backoff,
@@ -481,6 +489,11 @@ describe('Warmup UI — errores visibles y bloqueo de Quitar Cooldown', () => {
         });
 
         const data = evalRes.result.value;
+        assert.match(data.review, /Ruta verificada\s+VPN/);
+        assert.match(data.direct, /Ruta verificada\s+Directa/);
+        assert.match(data.review, /Última sesión por esta ruta/);
+        assert.match(data.review, /Estado heredado reconciliado/);
+        assert.match(data.review, /Desbloquear tras revisión/);
         assert.ok(data.overflow <= 1, `${width}x${height}: overflow horizontal de ${data.overflow}px`);
 
         // CAPTCHA activo
