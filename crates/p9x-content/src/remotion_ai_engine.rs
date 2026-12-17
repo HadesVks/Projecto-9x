@@ -7,10 +7,10 @@
 use chrono::Utc;
 use hound::{SampleFormat, WavSpec, WavWriter};
 use p9x_core::{
-    AppPaths, ChatMessage, IsolatedCommandSpec, IsolationMode, LlmClient, P9xError, P9xResult,
-    ProcessTreeGuard, StageMetricRecord, StageOutcome, TtsClient, WorkerStage,
-    apply_worker_thread_env, atomic_write_json, global_resource_budget, resolve_node_bin,
-    run_isolated_command, sample_pgroup_rss_kb, terminate_process_group,
+    AppPaths, ChatMessage, FailureReason, IsolatedCommandSpec, IsolationMode, LlmClient, P9xError,
+    P9xResult, ProcessGroupSampler, ProcessTreeGuard, StageMetricRecord, StageOutcome, TtsClient,
+    WorkerRuntime, WorkerStage, apply_worker_thread_env, atomic_write_json, global_resource_budget,
+    resolve_node_bin, run_isolated_command, terminate_process_group,
 };
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -1114,29 +1114,25 @@ impl RemotionAiEngine {
             .spawn()
             .map_err(|e| P9xError::Internal(format!("remotion render spawn failed: {e}")))?;
         let child_pid = child.id();
-        let mut pg_guard = ProcessTreeGuard::new(child_pid, None).with_cancel_metric(
-            global_resource_budget().clone(),
-            WorkerStage::Render,
-            "remotion.render".into(),
-            started,
-            queue_wait_ms,
-            IsolationMode::ProcessGroup,
-        );
-
-        let peak_rss = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-        let rss_sampler = child_pid.map(|pgid| {
-            let peak_clone = peak_rss.clone();
-            tokio::spawn(async move {
-                loop {
-                    if let Some(kb) = sample_pgroup_rss_kb(pgid) {
-                        peak_clone.fetch_max(kb, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                }
-            })
-        });
+        let sampler = child_pid.map(ProcessGroupSampler::start);
+        let mut pg_guard = ProcessTreeGuard::new(child_pid, None)
+            .with_cancel_metric(
+                global_resource_budget().clone(),
+                WorkerStage::Render,
+                "remotion.render".into(),
+                started,
+                queue_wait_ms,
+                IsolationMode::ProcessGroup,
+            )
+            .with_cancel_runtime(WorkerRuntime::Chromium);
+        if let Some(ref s) = sampler {
+            pg_guard = pg_guard.with_cancel_sampler(s.state());
+        }
+        let media_duration_ms = (total_frames > 0).then_some((total_frames as u64 * 1000) / 30);
+        let first_output_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX));
 
         // Drain stderr concurrently to prevent >64KB pipe deadlock.
+        let first_out_err = first_output_ms.clone();
         let stderr_drain = child.stderr.take().map(|stderr| {
             tokio::spawn(async move {
                 let mut err_lines = BufReader::new(stderr).lines();
@@ -1144,6 +1140,12 @@ impl RemotionAiEngine {
                 while let Ok(Some(line)) = err_lines.next_line().await {
                     let trimmed = line.trim();
                     if !trimmed.is_empty() {
+                        let _ = first_out_err.compare_exchange(
+                            u64::MAX,
+                            started.elapsed().as_millis() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         tail = trimmed.chars().take(240).collect();
                     }
                 }
@@ -1152,10 +1154,19 @@ impl RemotionAiEngine {
         });
 
         let mut last_pct = 70_u32;
+        let first_out_std = first_output_ms.clone();
         let render_res = tokio::time::timeout(Duration::from_secs(900), async {
             if let Some(stdout) = child.stdout.take() {
                 let mut lines = BufReader::new(stdout).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
+                    if !line.trim().is_empty() {
+                        let _ = first_out_std.compare_exchange(
+                            u64::MAX,
+                            started.elapsed().as_millis() as u64,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
+                    }
                     if let Some(cap) = RE_RENDER_FRAMES.captures(&line) {
                         let cur: u32 = cap
                             .get(1)
@@ -1191,12 +1202,10 @@ impl RemotionAiEngine {
         })
         .await;
 
-        if let Some(h) = rss_sampler {
-            h.abort();
-        }
-        let sampled_rss = {
-            let v = peak_rss.load(std::sync::atomic::Ordering::Relaxed);
-            if v > 0 { Some(v) } else { None }
+        let sampled = sampler.map(ProcessGroupSampler::finish).unwrap_or_default();
+        let ttfo = {
+            let v = first_output_ms.load(std::sync::atomic::Ordering::Relaxed);
+            (v != u64::MAX).then_some(v)
         };
 
         let status = match render_res {
@@ -1210,15 +1219,26 @@ impl RemotionAiEngine {
             Ok(Err(e)) => {
                 pg_guard.terminate_now();
                 let _ = child.wait().await;
+                let duration_ms = started.elapsed().as_millis() as u64;
                 global_resource_budget().record_metric(StageMetricRecord {
                     timestamp: Utc::now().to_rfc3339(),
                     stage: WorkerStage::Render,
+                    runtime: WorkerRuntime::Chromium,
                     job_name: "remotion.render".into(),
-                    duration_ms: started.elapsed().as_millis() as u64,
+                    duration_ms,
                     queue_wait_ms,
-                    peak_rss_kb: sampled_rss,
+                    time_to_first_output_ms: ttfo,
+                    external_wait_ms: 0,
+                    cpu_user_ms: sampled.cpu_user_ms,
+                    cpu_sys_ms: sampled.cpu_sys_ms,
+                    peak_rss_kb: sampled.peak_rss_kb,
+                    peak_pss_kb: sampled.peak_pss_kb,
+                    temp_bytes: None,
+                    media_duration_ms,
+                    rtf: StageMetricRecord::compute_rtf(duration_ms, media_duration_ms),
                     exit_code: None,
                     outcome: StageOutcome::Failed,
+                    failure_reason: FailureReason::SpawnError,
                     isolation_mode: IsolationMode::ProcessGroup,
                     reason: Some("wait_error".into()),
                 });
@@ -1227,15 +1247,26 @@ impl RemotionAiEngine {
             Err(_) => {
                 pg_guard.terminate_now();
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                let duration_ms = started.elapsed().as_millis() as u64;
                 global_resource_budget().record_metric(StageMetricRecord {
                     timestamp: Utc::now().to_rfc3339(),
                     stage: WorkerStage::Render,
+                    runtime: WorkerRuntime::Chromium,
                     job_name: "remotion.render".into(),
-                    duration_ms: started.elapsed().as_millis() as u64,
+                    duration_ms,
                     queue_wait_ms,
-                    peak_rss_kb: sampled_rss,
+                    time_to_first_output_ms: ttfo,
+                    external_wait_ms: 0,
+                    cpu_user_ms: sampled.cpu_user_ms,
+                    cpu_sys_ms: sampled.cpu_sys_ms,
+                    peak_rss_kb: sampled.peak_rss_kb,
+                    peak_pss_kb: sampled.peak_pss_kb,
+                    temp_bytes: None,
+                    media_duration_ms,
+                    rtf: StageMetricRecord::compute_rtf(duration_ms, media_duration_ms),
                     exit_code: None,
                     outcome: StageOutcome::Timeout,
+                    failure_reason: FailureReason::Timeout,
                     isolation_mode: IsolationMode::ProcessGroup,
                     reason: Some("timeout_900s".into()),
                 });
@@ -1253,18 +1284,33 @@ impl RemotionAiEngine {
         } else {
             String::new()
         };
+        let duration_ms = started.elapsed().as_millis() as u64;
         global_resource_budget().record_metric(StageMetricRecord {
             timestamp: Utc::now().to_rfc3339(),
             stage: WorkerStage::Render,
+            runtime: WorkerRuntime::Chromium,
             job_name: "remotion.render".into(),
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms,
             queue_wait_ms,
-            peak_rss_kb: sampled_rss,
+            time_to_first_output_ms: ttfo,
+            external_wait_ms: 0,
+            cpu_user_ms: sampled.cpu_user_ms,
+            cpu_sys_ms: sampled.cpu_sys_ms,
+            peak_rss_kb: sampled.peak_rss_kb,
+            peak_pss_kb: sampled.peak_pss_kb,
+            temp_bytes: std::fs::metadata(out_mp4).ok().map(|m| m.len()),
+            media_duration_ms,
+            rtf: StageMetricRecord::compute_rtf(duration_ms, media_duration_ms),
             exit_code: status.code(),
             outcome: if status.success() {
                 StageOutcome::Ok
             } else {
                 StageOutcome::Failed
+            },
+            failure_reason: if status.success() {
+                FailureReason::Completed
+            } else {
+                FailureReason::NonzeroExit
             },
             isolation_mode: IsolationMode::ProcessGroup,
             reason: if status.success() {

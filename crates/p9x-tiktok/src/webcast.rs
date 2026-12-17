@@ -7,6 +7,7 @@
 
 use flate2::read::GzDecoder;
 use futures_util::{SinkExt, StreamExt};
+use p9x_core::{RapidApiBudgetPolicy, RapidApiQuotaStore, SignerOperation, SignerPriority};
 use prost::Message as ProstMessage;
 use regex::Regex;
 use reqwest::header::{COOKIE, HeaderMap, HeaderValue, USER_AGENT};
@@ -167,6 +168,8 @@ pub struct ProtoGiftMessage {
     pub user: Option<ProtoUser>,
     #[prost(int32, tag = "9")]
     pub repeat_end: i32,
+    #[prost(int64, tag = "11")]
+    pub group_id: i64,
     #[prost(message, optional, tag = "15")]
     pub gift: Option<ProtoGiftStruct>,
 }
@@ -263,6 +266,10 @@ pub enum WebcastEvent {
     Connected {
         room_id: String,
     },
+    Reconnecting {
+        attempt: u32,
+        reason: String,
+    },
     Disconnected {
         reason: String,
     },
@@ -277,22 +284,34 @@ pub enum WebcastEvent {
         total_user: i64,
     },
     Member {
+        #[serde(default)]
+        msg_id: String,
         user: WebcastUser,
         member_count: i64,
     },
     Like {
+        #[serde(default)]
+        msg_id: String,
         user: WebcastUser,
         like_count: i64,
         total_like_count: i64,
     },
     Follow {
+        #[serde(default)]
+        msg_id: String,
         user: WebcastUser,
         follow_count: i64,
     },
     Share {
+        #[serde(default)]
+        msg_id: String,
         user: WebcastUser,
     },
     Gift {
+        #[serde(default)]
+        msg_id: String,
+        #[serde(default)]
+        group_id: String,
         user: WebcastUser,
         gift_id: i64,
         gift_name: String,
@@ -344,15 +363,100 @@ pub fn build_ack_frame(log_id: u64, internal_ext: &str) -> Vec<u8> {
     ack.encode_to_vec()
 }
 
+/// Encode a `WebcastResponse` into Protobuf bytes (helper for offline fixtures/tests).
+pub fn encode_webcast_response(resp: &WebcastResponse) -> Vec<u8> {
+    resp.encode_to_vec()
+}
+
+/// Encode a `WebcastEnvelopeMessage` payload from any `prost::Message` (helper for offline fixtures/tests).
+pub fn encode_proto_envelope(method: &str, msg_id: i64, payload: Vec<u8>) -> WebcastEnvelopeMessage {
+    WebcastEnvelopeMessage {
+        method: method.to_string(),
+        payload,
+        msg_id,
+        msg_type: 1,
+    }
+}
+
+/// Build an encoded Chat/Gift/RoomUser/PushFrame fixture without requiring `prost`/`flate2` in downstream tests.
+pub fn encode_gzip_push_frame(messages: Vec<WebcastEnvelopeMessage>, log_id: u64, need_ack: bool) -> Vec<u8> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+    let resp = WebcastResponse {
+        messages,
+        cursor: "c1".into(),
+        fetch_interval: 1000,
+        now: 1700000000,
+        internal_ext: "ext".into(),
+        fetch_type: 1,
+        route_params: Default::default(),
+        heartbeat_duration: 10,
+        need_ack,
+        push_server: String::new(),
+    };
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    let _ = gz.write_all(&resp.encode_to_vec());
+    let compressed = gz.finish().unwrap_or_default();
+    PushFrame {
+        seq_id: 1,
+        log_id,
+        service: 0,
+        method: 0,
+        headers: vec![PushHeader {
+            key: "compress_type".into(),
+            value: "gzip".into(),
+        }],
+        payload_encoding: "pb".into(),
+        payload_type: "msg".into(),
+        payload: compressed,
+    }
+    .encode_to_vec()
+}
+
+/// Encode a `ProtoChatMessage`, `ProtoGiftMessage`, or `ProtoRoomUserSeqMessage` to bytes.
+pub fn encode_proto_chat(msg: &ProtoChatMessage) -> Vec<u8> {
+    msg.encode_to_vec()
+}
+
+pub fn encode_proto_gift(msg: &ProtoGiftMessage) -> Vec<u8> {
+    msg.encode_to_vec()
+}
+
+pub fn encode_proto_room_user(msg: &ProtoRoomUserSeqMessage) -> Vec<u8> {
+    msg.encode_to_vec()
+}
+
+/// Accept a single WebSocket client on `stream`, send `frame`, and hold open until client closes.
+pub async fn serve_mock_ws_session(stream: tokio::net::TcpStream, frame: Vec<u8>) {
+    if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+        let _ = ws.send(WsMessage::Binary(frame.into())).await;
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(msg, WsMessage::Close(_)) {
+                break;
+            }
+        }
+    }
+}
+
+fn extract_msg_id(common: Option<&ProtoCommon>, envelope_msg_id: i64) -> String {
+    if let Some(c) = common
+        && c.msg_id > 0
+    {
+        return c.msg_id.to_string();
+    }
+    if envelope_msg_id > 0 {
+        envelope_msg_id.to_string()
+    } else {
+        String::new()
+    }
+}
+
 pub fn decode_webcast_message(msg: &WebcastEnvelopeMessage, room_id: &str) -> Option<WebcastEvent> {
     match msg.method.as_str() {
         "WebcastChatMessage" => {
             let m = ProtoChatMessage::decode(&msg.payload[..]).ok()?;
-            let msg_id = m
-                .common
-                .as_ref()
-                .map(|c| c.msg_id.to_string())
-                .unwrap_or_else(|| msg.msg_id.to_string());
+            let msg_id = extract_msg_id(m.common.as_ref(), msg.msg_id);
             Some(WebcastEvent::Chat {
                 msg_id,
                 user: m.user.map(Into::into).unwrap_or_default(),
@@ -361,8 +465,10 @@ pub fn decode_webcast_message(msg: &WebcastEnvelopeMessage, room_id: &str) -> Op
         }
         "WebcastGiftMessage" => {
             let m = ProtoGiftMessage::decode(&msg.payload[..]).ok()?;
-            let (gift_name, diamond_count, gift_type, gift_pic) = match m.gift {
+            let msg_id = extract_msg_id(m.common.as_ref(), msg.msg_id);
+            let (gift_struct_id, gift_name, diamond_count, gift_type, gift_pic) = match m.gift {
                 Some(g) => (
+                    g.id,
                     g.name,
                     g.diamond_count,
                     g.gift_type,
@@ -370,16 +476,24 @@ pub fn decode_webcast_message(msg: &WebcastEnvelopeMessage, room_id: &str) -> Op
                         .and_then(|i| i.url_list.into_iter().next())
                         .unwrap_or_default(),
                 ),
-                None => (String::new(), 0, 0, String::new()),
+                None => (0, String::new(), 0, 0, String::new()),
             };
+            let gift_id = if m.gift_id > 0 { m.gift_id } else { gift_struct_id };
             let repeat_count = if m.repeat_count > 0 {
                 m.repeat_count
             } else {
                 m.combo_count.max(1)
             };
+            let group_id = if m.group_id > 0 {
+                m.group_id.to_string()
+            } else {
+                "streak".to_string()
+            };
             Some(WebcastEvent::Gift {
+                msg_id,
+                group_id,
                 user: m.user.map(Into::into).unwrap_or_default(),
-                gift_id: m.gift_id,
+                gift_id,
                 gift_name,
                 diamond_count,
                 repeat_count,
@@ -390,7 +504,9 @@ pub fn decode_webcast_message(msg: &WebcastEnvelopeMessage, room_id: &str) -> Op
         }
         "WebcastLikeMessage" => {
             let m = ProtoLikeMessage::decode(&msg.payload[..]).ok()?;
+            let msg_id = extract_msg_id(m.common.as_ref(), msg.msg_id);
             Some(WebcastEvent::Like {
+                msg_id,
                 user: m.user.map(Into::into).unwrap_or_default(),
                 like_count: m.count,
                 total_like_count: m.total,
@@ -398,6 +514,7 @@ pub fn decode_webcast_message(msg: &WebcastEnvelopeMessage, room_id: &str) -> Op
         }
         "WebcastSocialMessage" => {
             let m = ProtoSocialMessage::decode(&msg.payload[..]).ok()?;
+            let msg_id = extract_msg_id(m.common.as_ref(), msg.msg_id);
             let user: WebcastUser = m.user.map(Into::into).unwrap_or_default();
             let display = m
                 .common
@@ -405,9 +522,10 @@ pub fn decode_webcast_message(msg: &WebcastEnvelopeMessage, room_id: &str) -> Op
                 .map(|c| c.display_text.to_ascii_lowercase())
                 .unwrap_or_default();
             if m.action == 3 || display.contains("share") {
-                Some(WebcastEvent::Share { user })
+                Some(WebcastEvent::Share { msg_id, user })
             } else {
                 Some(WebcastEvent::Follow {
+                    msg_id,
                     user,
                     follow_count: m.follow_count,
                 })
@@ -415,7 +533,9 @@ pub fn decode_webcast_message(msg: &WebcastEnvelopeMessage, room_id: &str) -> Op
         }
         "WebcastMemberMessage" => {
             let m = ProtoMemberMessage::decode(&msg.payload[..]).ok()?;
+            let msg_id = extract_msg_id(m.common.as_ref(), msg.msg_id);
             Some(WebcastEvent::Member {
+                msg_id,
                 user: m.user.map(Into::into).unwrap_or_default(),
                 member_count: m.member_count,
             })
@@ -465,16 +585,54 @@ pub fn decode_push_frame(raw: &[u8], room_id: &str) -> Result<(Vec<WebcastEvent>
 // Live Connection Client
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WebcastConnectOptions {
     pub unique_id: String,
     pub room_id: Option<String>,
     pub cookie_header: Option<String>,
     pub sign_server_url: Option<String>,
+    pub sign_api_key: Option<String>,
+    pub max_reconnects: u32,
+    pub reconnect_delay_ms: u64,
+    pub quota_store: Option<Arc<RapidApiQuotaStore>>,
+    pub room_info_url_override: Option<String>,
+}
+
+impl std::fmt::Debug for WebcastConnectOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebcastConnectOptions")
+            .field("unique_id", &self.unique_id)
+            .field("room_id", &self.room_id)
+            .field("cookie_header", &self.cookie_header.as_ref().map(|_| "<redacted>"))
+            .field("sign_server_url", &self.sign_server_url)
+            .field("sign_api_key", &self.sign_api_key.as_ref().map(|_| "<redacted>"))
+            .field("max_reconnects", &self.max_reconnects)
+            .field("reconnect_delay_ms", &self.reconnect_delay_ms)
+            .field("has_quota_store", &self.quota_store.is_some())
+            .field("room_info_url_override", &self.room_info_url_override)
+            .finish()
+    }
+}
+
+impl Default for WebcastConnectOptions {
+    fn default() -> Self {
+        Self {
+            unique_id: String::new(),
+            room_id: None,
+            cookie_header: None,
+            sign_server_url: None,
+            sign_api_key: None,
+            max_reconnects: 0,
+            reconnect_delay_ms: 1500,
+            quota_store: None,
+            room_info_url_override: None,
+        }
+    }
 }
 
 pub struct WebcastConnection {
     stop_tx: watch::Sender<bool>,
+    closed_rx: watch::Receiver<bool>,
     connected: Arc<AtomicBool>,
     events_tx: broadcast::Sender<WebcastEvent>,
     pub room_id: String,
@@ -492,15 +650,31 @@ impl WebcastConnection {
     pub fn disconnect(&self) {
         let _ = self.stop_tx.send(true);
     }
+
+    pub async fn wait_closed(&self) {
+        let mut rx = self.closed_rx.clone();
+        if *rx.borrow() {
+            return;
+        }
+        let _ = rx.wait_for(|closed| *closed).await;
+    }
 }
 
-/// Fetch live `room_id` from `https://www.tiktok.com/@<unique_id>/live` HTML or room_info API.
+/// Fetch live `room_id` from `https://www.tiktok.com/@<unique_id>/live` HTML or override URL.
 pub async fn fetch_room_id(
     unique_id: &str,
     cookie_header: Option<&str>,
 ) -> Result<String, String> {
+    fetch_room_id_with_override(unique_id, cookie_header, None).await
+}
+
+async fn fetch_room_id_with_override(
+    unique_id: &str,
+    cookie_header: Option<&str>,
+    url_override: Option<&str>,
+) -> Result<String, String> {
     let clean = unique_id.trim().trim_start_matches('@');
-    if clean.is_empty() {
+    if clean.is_empty() && url_override.is_none() {
         return Err("unique_id vacío".to_string());
     }
     let client = reqwest::Client::new();
@@ -513,7 +687,10 @@ pub async fn fetch_room_id(
         headers.insert(COOKIE, v);
     }
 
-    let url = format!("https://www.tiktok.com/@{clean}/live");
+    let url = url_override
+        .filter(|s| !s.trim().is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("https://www.tiktok.com/@{clean}/live"));
     let html = client
         .get(&url)
         .headers(headers)
@@ -542,6 +719,37 @@ pub async fn fetch_im_initial(
     cookie_header: Option<&str>,
     sign_server_url: Option<&str>,
 ) -> Result<(WebcastResponse, String), String> {
+    fetch_im_initial_with_quota(
+        room_id,
+        cookie_header,
+        sign_server_url,
+        None,
+        None,
+        SignerPriority::NewRoom,
+        SignerOperation::Start,
+    )
+    .await
+}
+
+async fn fetch_im_initial_with_quota(
+    room_id: &str,
+    cookie_header: Option<&str>,
+    sign_server_url: Option<&str>,
+    sign_api_key: Option<&str>,
+    quota_store: Option<&RapidApiQuotaStore>,
+    priority: SignerPriority,
+    operation: SignerOperation,
+) -> Result<(WebcastResponse, String), String> {
+    let uses_sign_server = sign_server_url.is_some_and(|s| !s.trim().is_empty());
+    let policy = RapidApiBudgetPolicy::default();
+    if uses_sign_server
+        && let Some(quota) = quota_store
+    {
+        quota
+            .check_admission(priority, &policy)
+            .map_err(|denied| denied.to_string())?;
+    }
+
     let client = reqwest::Client::new();
     let mut headers = HeaderMap::new();
     headers.insert(USER_AGENT, HeaderValue::from_static(WEBCAST_USER_AGENT));
@@ -550,6 +758,12 @@ pub async fn fetch_im_initial(
         && let Ok(v) = HeaderValue::from_str(ck.trim())
     {
         headers.insert(COOKIE, v);
+    }
+    if uses_sign_server
+        && let Some(key) = sign_api_key.map(str::trim).filter(|k| !k.is_empty())
+        && let Ok(v) = HeaderValue::from_str(key)
+    {
+        headers.insert("x-api-key", v);
     }
 
     let url = if let Some(sign_url) = sign_server_url.filter(|s| !s.trim().is_empty()) {
@@ -563,16 +777,41 @@ pub async fn fetch_im_initial(
         )
     };
 
-    let resp = client
+    let started = Instant::now();
+    let resp = match client
         .get(&url)
         .headers(headers)
         .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| format!("im/fetch HTTP error: {e}"))?;
+    {
+        Ok(r) => r,
+        Err(e) => {
+            if uses_sign_server && let Some(quota) = quota_store {
+                quota.record_operation(operation, started.elapsed().as_millis() as u64, false);
+            }
+            return Err(format!("im/fetch HTTP error: {e}"));
+        }
+    };
+
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if uses_sign_server && let Some(quota) = quota_store {
+        quota.update_from_headers(resp.headers(), "webcast_sign");
+    }
 
     if !resp.status().is_success() {
         let code = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<f64>().ok());
+        if uses_sign_server && let Some(quota) = quota_store {
+            if code == 429 {
+                let _ = quota.note_rate_limited_backoff(retry_after, &policy);
+            }
+            quota.record_operation(operation, elapsed_ms, false);
+        }
         let detail = resp.text().await.unwrap_or_default();
         let snippet: String = detail.trim().chars().take(180).collect();
         return Err(format!(
@@ -583,6 +822,11 @@ pub async fn fetch_im_initial(
                 format!(": {snippet}")
             }
         ));
+    }
+
+    if uses_sign_server && let Some(quota) = quota_store {
+        quota.clear_rate_limit();
+        quota.record_operation(operation, elapsed_ms, true);
     }
 
     let set_cookies: Vec<String> = resp
@@ -636,28 +880,22 @@ pub fn build_webcast_ws_url(resp: &WebcastResponse, room_id: &str) -> Result<Str
     Ok(url.to_string())
 }
 
-/// Connect to a TikTok Live room's Webcast WebSocket and stream decoded `WebcastEvent`s.
-pub async fn connect_webcast(opts: WebcastConnectOptions) -> Result<WebcastConnection, String> {
-    let room_id = match opts.room_id.filter(|s| !s.trim().is_empty()) {
-        Some(id) => id,
-        None => fetch_room_id(&opts.unique_id, opts.cookie_header.as_deref()).await?,
-    };
-
-    let (initial, ws_cookie) = fetch_im_initial(
-        &room_id,
-        opts.cookie_header.as_deref(),
-        opts.sign_server_url.as_deref(),
-    )
-    .await?;
-    let ws_url = build_webcast_ws_url(&initial, &room_id)?;
-
+async fn open_webcast_ws(
+    ws_url: &str,
+    ws_cookie: &str,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    String,
+> {
     let mut req = ws_url
         .into_client_request()
         .map_err(|e| format!("WS request build error: {e}"))?;
     req.headers_mut()
         .insert("User-Agent", HeaderValue::from_static(WEBCAST_USER_AGENT));
     if !ws_cookie.is_empty()
-        && let Ok(val) = HeaderValue::from_str(&ws_cookie)
+        && let Ok(val) = HeaderValue::from_str(ws_cookie)
     {
         req.headers_mut().insert("Cookie", val);
     }
@@ -665,9 +903,40 @@ pub async fn connect_webcast(opts: WebcastConnectOptions) -> Result<WebcastConne
     let (ws_stream, _) = tokio_tungstenite::connect_async(req)
         .await
         .map_err(|e| format!("Webcast WS connect failed: {e}"))?;
+    Ok(ws_stream)
+}
+
+/// Connect to a TikTok Live room's Webcast WebSocket and stream decoded `WebcastEvent`s.
+/// Supports bounded automatic reconnection (respecting `RapidApiQuotaStore`) and clean shutdown.
+pub async fn connect_webcast(opts: WebcastConnectOptions) -> Result<WebcastConnection, String> {
+    let room_id = match opts.room_id.clone().filter(|s| !s.trim().is_empty()) {
+        Some(id) => id,
+        None => {
+            fetch_room_id_with_override(
+                &opts.unique_id,
+                opts.cookie_header.as_deref(),
+                opts.room_info_url_override.as_deref(),
+            )
+            .await?
+        }
+    };
+
+    let (initial, ws_cookie) = fetch_im_initial_with_quota(
+        &room_id,
+        opts.cookie_header.as_deref(),
+        opts.sign_server_url.as_deref(),
+        opts.sign_api_key.as_deref(),
+        opts.quota_store.as_deref(),
+        SignerPriority::NewRoom,
+        SignerOperation::Start,
+    )
+    .await?;
+    let ws_url = build_webcast_ws_url(&initial, &room_id)?;
+    let initial_ws = open_webcast_ws(&ws_url, &ws_cookie).await?;
 
     let (events_tx, _) = broadcast::channel(512);
     let (stop_tx, mut stop_rx) = watch::channel(false);
+    let (closed_tx, closed_rx) = watch::channel(false);
     let connected = Arc::new(AtomicBool::new(true));
 
     let _ = events_tx.send(WebcastEvent::Connected {
@@ -682,67 +951,171 @@ pub async fn connect_webcast(opts: WebcastConnectOptions) -> Result<WebcastConne
     let tx_clone = events_tx.clone();
     let conn_flag = Arc::clone(&connected);
     let rid = room_id.clone();
+    let reconnect_opts = opts.clone();
+    let max_reconnects = opts.max_reconnects;
+    let reconnect_delay = Duration::from_millis(opts.reconnect_delay_ms.max(20));
 
     tokio::spawn(async move {
-        let (mut write, mut read) = ws_stream.split();
-        let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(10));
+        let mut current_ws = Some(initial_ws);
+        let mut reconnect_attempts: u32 = 0;
+        let mut final_reason = "closed".to_string();
 
-        loop {
-            tokio::select! {
-                _ = stop_rx.changed() => {
-                    let _ = write.close().await;
-                    break;
-                }
-                _ = ping_interval.tick() => {
-                    // TikTok Webcast heartbeat ping payload: hex 3a026862 (":\x02hb")
-                    if write.send(WsMessage::Binary(vec![0x3A, 0x02, 0x68, 0x62].into())).await.is_err() {
-                        break;
+        'outer: while let Some(ws_stream) = current_ws.take() {
+            let (mut write, mut read) = ws_stream.split();
+            let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(10));
+            let mut saw_stream_end = false;
+            let mut manual_stop = false;
+            let mut drop_reason = "disconnected".to_string();
+
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            manual_stop = true;
+                            final_reason = "manual".to_string();
+                            let _ = write.close().await;
+                            break;
+                        }
                     }
-                }
-                next_msg = read.next() => {
-                    match next_msg {
-                        Some(Ok(WsMessage::Binary(data))) => {
-                            match decode_push_frame(&data, &rid) {
-                                Ok((events, ack_opt)) => {
-                                    if let Some(ack_bytes) = ack_opt {
-                                        let _ = write.send(WsMessage::Binary(ack_bytes.into())).await;
-                                    }
-                                    for ev in events {
-                                        let is_end = matches!(ev, WebcastEvent::StreamEnd { .. });
-                                        let _ = tx_clone.send(ev);
-                                        if is_end {
+                    _ = ping_interval.tick() => {
+                        // TikTok Webcast heartbeat ping payload: hex 3a026862 (":\x02hb")
+                        if write.send(WsMessage::Binary(vec![0x3A, 0x02, 0x68, 0x62].into())).await.is_err() {
+                            drop_reason = "ping_failed".to_string();
+                            break;
+                        }
+                    }
+                    next_msg = read.next() => {
+                        match next_msg {
+                            Some(Ok(WsMessage::Binary(data))) => {
+                                match decode_push_frame(&data, &rid) {
+                                    Ok((events, ack_opt)) => {
+                                        if let Some(ack_bytes) = ack_opt {
+                                            let _ = write.send(WsMessage::Binary(ack_bytes.into())).await;
+                                        }
+                                        for ev in events {
+                                            let is_end = matches!(ev, WebcastEvent::StreamEnd { .. });
+                                            let _ = tx_clone.send(ev);
+                                            if is_end {
+                                                saw_stream_end = true;
+                                                final_reason = "stream_end".to_string();
+                                                break;
+                                            }
+                                        }
+                                        if saw_stream_end {
+                                            let _ = write.close().await;
                                             break;
                                         }
                                     }
-                                }
-                                Err(err) => {
-                                    let _ = tx_clone.send(WebcastEvent::Error { message: err });
+                                    Err(err) => {
+                                        let _ = tx_clone.send(WebcastEvent::Error { message: err });
+                                    }
                                 }
                             }
+                            Some(Ok(WsMessage::Close(_))) | None => {
+                                drop_reason = "disconnected".to_string();
+                                break;
+                            }
+                            Some(Err(err)) => {
+                                drop_reason = format!("ws_read_error: {err}");
+                                let _ = tx_clone.send(WebcastEvent::Error {
+                                    message: format!("WS read error: {err}"),
+                                });
+                                break;
+                            }
+                            _ => {}
                         }
-                        Some(Ok(WsMessage::Close(_))) | None => {
-                            break;
-                        }
-                        Some(Err(err)) => {
-                            let _ = tx_clone.send(WebcastEvent::Error {
-                                message: format!("WS read error: {err}"),
-                            });
-                            break;
-                        }
-                        _ => {}
                     }
+                }
+            }
+
+            if manual_stop || saw_stream_end || *stop_rx.borrow() {
+                break 'outer;
+            }
+
+            if reconnect_attempts >= max_reconnects {
+                final_reason = drop_reason;
+                break 'outer;
+            }
+
+            reconnect_attempts = reconnect_attempts.saturating_add(1);
+            conn_flag.store(false, Ordering::Relaxed);
+            let _ = tx_clone.send(WebcastEvent::Reconnecting {
+                attempt: reconnect_attempts,
+                reason: drop_reason.clone(),
+            });
+
+            // Bounded backoff delay with immediate cancellation on stop_rx.
+            tokio::select! {
+                _ = stop_rx.changed() => {
+                    if *stop_rx.borrow() {
+                        final_reason = "manual".to_string();
+                        break 'outer;
+                    }
+                }
+                _ = tokio::time::sleep(reconnect_delay) => {}
+            }
+
+            if *stop_rx.borrow() {
+                final_reason = "manual".to_string();
+                break 'outer;
+            }
+
+            match fetch_im_initial_with_quota(
+                &rid,
+                reconnect_opts.cookie_header.as_deref(),
+                reconnect_opts.sign_server_url.as_deref(),
+                reconnect_opts.sign_api_key.as_deref(),
+                reconnect_opts.quota_store.as_deref(),
+                SignerPriority::ActiveRoom,
+                SignerOperation::Reconnect,
+            )
+            .await
+            {
+                Ok((re_initial, re_cookie)) => match build_webcast_ws_url(&re_initial, &rid) {
+                    Ok(re_ws_url) => match open_webcast_ws(&re_ws_url, &re_cookie).await {
+                        Ok(new_ws) => {
+                            conn_flag.store(true, Ordering::Relaxed);
+                            reconnect_attempts = 0;
+                            let _ = tx_clone.send(WebcastEvent::Connected {
+                                room_id: rid.clone(),
+                            });
+                            for msg in &re_initial.messages {
+                                if let Some(ev) = decode_webcast_message(msg, &rid) {
+                                    let _ = tx_clone.send(ev);
+                                }
+                            }
+                            current_ws = Some(new_ws);
+                        }
+                        Err(err) => {
+                            let _ = tx_clone.send(WebcastEvent::Error { message: err });
+                            final_reason = "reconnect_failed".to_string();
+                            break 'outer;
+                        }
+                    },
+                    Err(err) => {
+                        let _ = tx_clone.send(WebcastEvent::Error { message: err });
+                        final_reason = "reconnect_failed".to_string();
+                        break 'outer;
+                    }
+                },
+                Err(err) => {
+                    let _ = tx_clone.send(WebcastEvent::Error { message: err });
+                    final_reason = "reconnect_failed".to_string();
+                    break 'outer;
                 }
             }
         }
 
         conn_flag.store(false, Ordering::Relaxed);
         let _ = tx_clone.send(WebcastEvent::Disconnected {
-            reason: "closed".to_string(),
+            reason: final_reason,
         });
+        let _ = closed_tx.send(true);
     });
 
     Ok(WebcastConnection {
         stop_tx,
+        closed_rx,
         connected,
         events_tx,
         room_id,
@@ -804,29 +1177,78 @@ impl RoomEventDeduplicator {
         let key = match event {
             WebcastEvent::Chat { msg_id, .. } if !msg_id.is_empty() => format!("chat:{msg_id}"),
             WebcastEvent::Like {
+                msg_id,
                 user,
                 like_count,
                 total_like_count,
-            } => format!("like:{}:{}:{}", user.unique_id, like_count, total_like_count),
-            WebcastEvent::Follow { user, .. } => format!("follow:{}", user.unique_id),
-            WebcastEvent::Member { user, .. } => format!("member:{}", user.unique_id),
-            WebcastEvent::Share { user, .. } => format!("share:{}", user.unique_id),
+            } => {
+                if !msg_id.is_empty() {
+                    format!("like:{msg_id}")
+                } else {
+                    format!("like:{}:{}:{}", user.unique_id, like_count, total_like_count)
+                }
+            }
+            WebcastEvent::Follow { msg_id, user, .. } => {
+                if !msg_id.is_empty() {
+                    format!("follow:{msg_id}")
+                } else {
+                    format!("follow:{}", user.unique_id)
+                }
+            }
+            WebcastEvent::Member { msg_id, user, .. } => {
+                if !msg_id.is_empty() {
+                    format!("member:{msg_id}")
+                } else {
+                    format!("member:{}", user.unique_id)
+                }
+            }
+            WebcastEvent::Share { msg_id, user } => {
+                if !msg_id.is_empty() {
+                    format!("share:{msg_id}")
+                } else {
+                    format!("share:{}", user.unique_id)
+                }
+            }
             WebcastEvent::Gift {
+                msg_id,
+                group_id,
                 user,
                 gift_id,
                 repeat_count,
                 repeat_end,
                 ..
-            } => format!(
-                "gift:{}:{}:{}:{}",
-                user.unique_id,
-                gift_id,
-                repeat_count,
-                if *repeat_end { "end" } else { "step" }
-            ),
+            } => {
+                if !msg_id.is_empty() {
+                    format!("gift:msg:{msg_id}")
+                } else {
+                    let user_key = if !user.unique_id.is_empty() {
+                        user.unique_id.as_str()
+                    } else {
+                        user.nickname.as_str()
+                    };
+                    let grp = if group_id.is_empty() {
+                        "streak"
+                    } else {
+                        group_id.as_str()
+                    };
+                    format!(
+                        "gift:{}:{}:{}:{}:{}",
+                        user_key,
+                        gift_id,
+                        grp,
+                        repeat_count,
+                        if *repeat_end { "end" } else { "step" }
+                    )
+                }
+            }
             _ => return true,
         };
         self.accept_key(key)
+    }
+
+    pub fn clear(&mut self) {
+        self.seen.clear();
+        self.order.clear();
     }
 
     pub fn len(&self) -> usize {
@@ -835,6 +1257,196 @@ impl RoomEventDeduplicator {
 
     pub fn is_empty(&self) -> bool {
         self.seen.is_empty()
+    }
+}
+
+/// Outcome of processing a single `WebcastEvent` through deduplication and gift combo tracking.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum RoomEventOutcome {
+    Accepted(WebcastEvent),
+    DroppedDuplicate,
+    DroppedStaleCombo,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveComboState {
+    count: i32,
+    updated_at: Instant,
+}
+
+/// Parity processor matching `roblox_chat_listener.js`:
+/// - Bounded TTL + ring-buffer deduplication (`RoomEventDeduplicator`)
+/// - Incremental gift combo tracking by `(user, giftId, groupId)` with `repeatEnd` closure
+/// - Out-of-order / post-reconnect stale combo suppression and TTL expiry for orphaned combos
+/// - Deterministic state clearing on session close
+pub struct RoomEventProcessor {
+    dedup: RoomEventDeduplicator,
+    combos: HashMap<String, ActiveComboState>,
+    combo_order: VecDeque<String>,
+    max_combos: usize,
+    combo_ttl: Duration,
+    pub processed: u64,
+    pub dropped_duplicates: u64,
+    pub dropped_stale_combos: u64,
+}
+
+impl Default for RoomEventProcessor {
+    fn default() -> Self {
+        Self::new(2000, Duration::from_secs(120), 400, Duration::from_secs(120))
+    }
+}
+
+impl RoomEventProcessor {
+    pub fn new(
+        dedup_max_entries: usize,
+        dedup_ttl: Duration,
+        max_combos: usize,
+        combo_ttl: Duration,
+    ) -> Self {
+        Self {
+            dedup: RoomEventDeduplicator::new(dedup_max_entries, dedup_ttl),
+            combos: HashMap::new(),
+            combo_order: VecDeque::new(),
+            max_combos: max_combos.max(16),
+            combo_ttl: combo_ttl.max(Duration::from_secs(5)),
+            processed: 0,
+            dropped_duplicates: 0,
+            dropped_stale_combos: 0,
+        }
+    }
+
+    fn prune_expired_combos(&mut self, now: Instant) {
+        self.combos
+            .retain(|_, state| now.duration_since(state.updated_at) < self.combo_ttl);
+        while let Some(front) = self.combo_order.front() {
+            if !self.combos.contains_key(front) {
+                self.combo_order.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn set_combo(&mut self, combo_key: String, count: i32, now: Instant) {
+        let is_new = !self.combos.contains_key(&combo_key);
+        self.combos.insert(
+            combo_key.clone(),
+            ActiveComboState {
+                count,
+                updated_at: now,
+            },
+        );
+        if is_new {
+            self.combo_order.push_back(combo_key);
+        }
+        while self.combos.len() > self.max_combos {
+            if let Some(oldest) = self.combo_order.pop_front() {
+                self.combos.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn process(&mut self, event: WebcastEvent) -> RoomEventOutcome {
+        if !self.dedup.accept_event(&event) {
+            self.dropped_duplicates = self.dropped_duplicates.saturating_add(1);
+            return RoomEventOutcome::DroppedDuplicate;
+        }
+
+        match event {
+            WebcastEvent::Gift {
+                msg_id,
+                group_id,
+                user,
+                gift_id,
+                gift_name,
+                diamond_count,
+                repeat_count,
+                repeat_end,
+                gift_type,
+                gift_picture_url,
+            } => {
+                let now = Instant::now();
+                self.prune_expired_combos(now);
+
+                let user_key = if !user.unique_id.is_empty() {
+                    user.unique_id.as_str()
+                } else {
+                    user.nickname.as_str()
+                };
+                let grp = if group_id.is_empty() {
+                    "streak".to_string()
+                } else {
+                    group_id
+                };
+                let combo_key = format!("{user_key}:{gift_id}:{grp}");
+                let is_combo = gift_type == 1;
+                let count = repeat_count.max(1);
+
+                let previous = self
+                    .combos
+                    .get(&combo_key)
+                    .filter(|st| now.duration_since(st.updated_at) < self.combo_ttl)
+                    .map(|st| st.count)
+                    .unwrap_or(0);
+
+                let delta = if is_combo {
+                    if count < previous {
+                        self.dropped_stale_combos = self.dropped_stale_combos.saturating_add(1);
+                        return RoomEventOutcome::DroppedStaleCombo;
+                    }
+                    count - previous
+                } else {
+                    count
+                };
+
+                if is_combo && !repeat_end {
+                    self.set_combo(combo_key, count, now);
+                } else {
+                    self.combos.remove(&combo_key);
+                }
+
+                if delta <= 0 {
+                    // Combo closed with same count already delivered; state cleared without duplicate emit.
+                    self.dropped_stale_combos = self.dropped_stale_combos.saturating_add(1);
+                    return RoomEventOutcome::DroppedStaleCombo;
+                }
+
+                self.processed = self.processed.saturating_add(1);
+                RoomEventOutcome::Accepted(WebcastEvent::Gift {
+                    msg_id,
+                    group_id: grp,
+                    user,
+                    gift_id,
+                    gift_name,
+                    diamond_count,
+                    repeat_count: delta,
+                    repeat_end,
+                    gift_type,
+                    gift_picture_url,
+                })
+            }
+            other => {
+                self.processed = self.processed.saturating_add(1);
+                RoomEventOutcome::Accepted(other)
+            }
+        }
+    }
+
+    pub fn active_combos(&self) -> usize {
+        self.combos.len()
+    }
+
+    pub fn dedup_len(&self) -> usize {
+        self.dedup.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.dedup.clear();
+        self.combos.clear();
+        self.combo_order.clear();
     }
 }
 
@@ -877,6 +1489,7 @@ mod tests {
             combo_count: 5,
             user: Some(user.clone()),
             repeat_end: 1,
+            group_id: 9001,
             gift: Some(ProtoGiftStruct {
                 image: None,
                 describe: "Rose".into(),
@@ -1013,6 +1626,8 @@ mod tests {
         assert!(!dedup.accept_event(&chat1), "duplicate chat after reconnect must be dropped");
 
         let gift_step1 = WebcastEvent::Gift {
+            msg_id: String::new(),
+            group_id: "grp-1".into(),
             user: user.clone(),
             gift_id: 5655,
             gift_name: "Rose".into(),
@@ -1023,6 +1638,8 @@ mod tests {
             gift_type: 1,
         };
         let gift_step2 = WebcastEvent::Gift {
+            msg_id: String::new(),
+            group_id: "grp-1".into(),
             user,
             gift_id: 5655,
             gift_name: "Rose".into(),
@@ -1066,5 +1683,363 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("HTTP 429"), "expected explicit HTTP 429 error, got: {err}");
         srv.abort();
+    }
+
+    #[test]
+    fn room_event_processor_matches_js_listener_combos_dedup_and_clear() {
+        let mut proc = RoomEventProcessor::default();
+        let user = WebcastUser {
+            user_id: "42".into(),
+            unique_id: "gifter1".into(),
+            nickname: "Gifter".into(),
+            profile_picture_url: String::new(),
+            sec_uid: String::new(),
+        };
+
+        // Chat + duplicate
+        let chat = WebcastEvent::Chat {
+            msg_id: "chat-42".into(),
+            user: user.clone(),
+            comment: "hola mundo".into(),
+        };
+        assert!(matches!(proc.process(chat.clone()), RoomEventOutcome::Accepted(_)));
+        assert!(matches!(proc.process(chat), RoomEventOutcome::DroppedDuplicate));
+
+        // Combo step 2 -> dup 2 -> stale 1 -> reconnect continuation 5 (end) -> dup 5 (end)
+        let gift = |count: i32, end: bool, msg_id: &str| WebcastEvent::Gift {
+            msg_id: msg_id.into(),
+            group_id: "grp-1".into(),
+            user: user.clone(),
+            gift_id: 5655,
+            gift_name: "Rose".into(),
+            diamond_count: 1,
+            repeat_count: count,
+            repeat_end: end,
+            gift_type: 1,
+            gift_picture_url: String::new(),
+        };
+
+        match proc.process(gift(2, false, "")) {
+            RoomEventOutcome::Accepted(WebcastEvent::Gift { repeat_count, .. }) => {
+                assert_eq!(repeat_count, 2);
+            }
+            other => panic!("expected delta 2, got {other:?}"),
+        }
+        assert!(matches!(proc.process(gift(2, false, "")), RoomEventOutcome::DroppedDuplicate));
+        assert!(matches!(proc.process(gift(1, false, "m-stale")), RoomEventOutcome::DroppedStaleCombo));
+
+        match proc.process(gift(5, true, "")) {
+            RoomEventOutcome::Accepted(WebcastEvent::Gift { repeat_count, repeat_end, .. }) => {
+                assert_eq!(repeat_count, 3, "delta after reconnect must be 5 - 2 = 3");
+                assert!(repeat_end);
+            }
+            other => panic!("expected delta 3, got {other:?}"),
+        }
+        assert_eq!(proc.active_combos(), 0, "repeatEnd must clear combo entry");
+        assert!(matches!(proc.process(gift(5, true, "")), RoomEventOutcome::DroppedDuplicate));
+
+        // RepeatEnd with same count as previously delivered clears combo without emitting delta 0
+        let _ = proc.process(WebcastEvent::Gift {
+            msg_id: "m-open".into(),
+            group_id: "grp-2".into(),
+            user: user.clone(),
+            gift_id: 5655,
+            gift_name: "Rose".into(),
+            diamond_count: 1,
+            repeat_count: 4,
+            repeat_end: false,
+            gift_type: 1,
+            gift_picture_url: String::new(),
+        });
+        assert_eq!(proc.active_combos(), 1);
+        assert!(matches!(
+            proc.process(WebcastEvent::Gift {
+                msg_id: "m-close-same".into(),
+                group_id: "grp-2".into(),
+                user,
+                gift_id: 5655,
+                gift_name: "Rose".into(),
+                diamond_count: 1,
+                repeat_count: 4,
+                repeat_end: true,
+                gift_type: 1,
+                gift_picture_url: String::new(),
+            }),
+            RoomEventOutcome::DroppedStaleCombo
+        ));
+        assert_eq!(proc.active_combos(), 0);
+
+        proc.clear();
+        assert_eq!(proc.dedup_len(), 0);
+        assert_eq!(proc.active_combos(), 0);
+    }
+
+    fn encode_test_push_frame(messages: Vec<WebcastEnvelopeMessage>) -> Vec<u8> {
+        let resp = WebcastResponse {
+            messages,
+            cursor: "c1".into(),
+            fetch_interval: 1000,
+            now: 1700000000,
+            internal_ext: "ext".into(),
+            fetch_type: 1,
+            route_params: Default::default(),
+            heartbeat_duration: 10,
+            need_ack: true,
+            push_server: String::new(),
+        };
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&resp.encode_to_vec()).unwrap();
+        let compressed = gz.finish().unwrap();
+        let push = PushFrame {
+            seq_id: 1,
+            log_id: 10,
+            service: 0,
+            method: 0,
+            headers: vec![PushHeader {
+                key: "compress_type".into(),
+                value: "gzip".into(),
+            }],
+            payload_encoding: "pb".into(),
+            payload_type: "msg".into(),
+            payload: compressed,
+        };
+        push.encode_to_vec()
+    }
+
+    #[tokio::test]
+    async fn connect_webcast_reconnects_over_mock_ws_without_duplicates_and_respects_quota() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "p9x-webcast-reconnect-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let quota_path = tmp.join("rapidapi_quota.json");
+        let _ = std::fs::remove_file(&quota_path);
+        let quota = Arc::new(RapidApiQuotaStore::new(quota_path));
+
+        // 1. Mock WebSocket server accepting 2 sequential connections (drop + reconnect)
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_addr = ws_listener.local_addr().unwrap();
+
+        let user = ProtoUser {
+            user_id: 77,
+            nickname: "Gifter".into(),
+            avatar_thumb: None,
+            unique_id: "gifter1".into(),
+            sec_uid: String::new(),
+        };
+        let chat_env = WebcastEnvelopeMessage {
+            method: "WebcastChatMessage".into(),
+            payload: ProtoChatMessage {
+                common: Some(ProtoCommon {
+                    method: "WebcastChatMessage".into(),
+                    msg_id: 4201,
+                    room_id: 880011,
+                    create_time: 1700000000,
+                    display_text: String::new(),
+                }),
+                user: Some(user.clone()),
+                content: "hola offline".into(),
+            }
+            .encode_to_vec(),
+            msg_id: 4201,
+            msg_type: 1,
+        };
+        let gift_step2 = WebcastEnvelopeMessage {
+            method: "WebcastGiftMessage".into(),
+            payload: ProtoGiftMessage {
+                common: None,
+                gift_id: 5655,
+                repeat_count: 2,
+                combo_count: 2,
+                user: Some(user.clone()),
+                repeat_end: 0,
+                group_id: 901,
+                gift: Some(ProtoGiftStruct {
+                    image: None,
+                    describe: "Rose".into(),
+                    id: 5655,
+                    diamond_count: 1,
+                    name: "Rose".into(),
+                    gift_type: 1,
+                }),
+            }
+            .encode_to_vec(),
+            msg_id: 0,
+            msg_type: 1,
+        };
+        let gift_step5_end = WebcastEnvelopeMessage {
+            method: "WebcastGiftMessage".into(),
+            payload: ProtoGiftMessage {
+                common: None,
+                gift_id: 5655,
+                repeat_count: 5,
+                combo_count: 5,
+                user: Some(user),
+                repeat_end: 1,
+                group_id: 901,
+                gift: Some(ProtoGiftStruct {
+                    image: None,
+                    describe: "Rose".into(),
+                    id: 5655,
+                    diamond_count: 1,
+                    name: "Rose".into(),
+                    gift_type: 1,
+                }),
+            }
+            .encode_to_vec(),
+            msg_id: 0,
+            msg_type: 1,
+        };
+
+        let frame1 = encode_test_push_frame(vec![chat_env.clone(), gift_step2.clone()]);
+        let frame2 = encode_test_push_frame(vec![chat_env, gift_step2, gift_step5_end]);
+
+        let ws_srv = tokio::spawn(async move {
+            // Connection 1: send frame1 and drop socket abruptly
+            if let Ok((stream, _)) = ws_listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                let _ = ws.send(WsMessage::Binary(frame1.into())).await;
+                let _ = ws.close(None).await;
+            }
+            // Connection 2: send replayed chat+gift2 plus final gift5
+            if let Ok((stream, _)) = ws_listener.accept().await
+                && let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await
+            {
+                let _ = ws.send(WsMessage::Binary(frame2.into())).await;
+                // Keep socket open until client disconnects
+                while let Some(Ok(msg)) = ws.next().await {
+                    if matches!(msg, WsMessage::Close(_)) {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // 2. Mock HTTP sign server returning WebcastResponse pointing to ws_addr
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let ws_url_str = format!("ws://{ws_addr}/webcast/im/push/");
+        let http_srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = http_listener.accept().await {
+                    let mut buf = [0_u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let body = WebcastResponse {
+                        messages: Vec::new(),
+                        cursor: "c0".into(),
+                        fetch_interval: 1000,
+                        now: 1700000000,
+                        internal_ext: "ext".into(),
+                        fetch_type: 1,
+                        route_params: Default::default(),
+                        heartbeat_duration: 10,
+                        need_ack: false,
+                        push_server: ws_url_str.clone(),
+                    }
+                    .encode_to_vec();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.shutdown().await;
+                }
+            }
+        });
+
+        let conn = connect_webcast(WebcastConnectOptions {
+            unique_id: "sala_mock".into(),
+            room_id: Some("880011".into()),
+            sign_server_url: Some(format!("http://{http_addr}/sign")),
+            max_reconnects: 1,
+            reconnect_delay_ms: 40,
+            quota_store: Some(Arc::clone(&quota)),
+            ..Default::default()
+        })
+        .await
+        .expect("connect_webcast mock");
+
+        let mut rx = conn.subscribe();
+        let mut proc = RoomEventProcessor::default();
+        let mut chats = 0usize;
+        let mut gift_deltas = Vec::new();
+        let mut reconnects = 0usize;
+
+        let deadline = tokio::time::sleep(Duration::from_secs(3));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                _ = &mut deadline => break,
+                ev = rx.recv() => {
+                    let Ok(ev) = ev else { break };
+                    if let RoomEventOutcome::Accepted(ev) = proc.process(ev) {
+                        match ev {
+                            WebcastEvent::Chat { .. } => chats += 1,
+                            WebcastEvent::Gift { repeat_count, repeat_end, .. } => {
+                                gift_deltas.push((repeat_count, repeat_end));
+                                if repeat_end {
+                                    break;
+                                }
+                            }
+                            WebcastEvent::Reconnecting { .. } => reconnects += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        conn.disconnect();
+        conn.wait_closed().await;
+        assert!(!conn.is_connected());
+        assert_eq!(chats, 1, "replayed chat after reconnect must be deduplicated");
+        assert_eq!(reconnects, 1, "must emit Reconnecting once");
+        assert_eq!(gift_deltas, vec![(2, false), (3, true)]);
+        assert_eq!(proc.active_combos(), 0);
+
+        let snap = quota.snapshot();
+        assert_eq!(snap.operations.get("start").map(|s| s.count), Some(1));
+        assert_eq!(snap.operations.get("reconnect").map(|s| s.count), Some(1));
+
+        ws_srv.abort();
+        http_srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn connect_webcast_refuses_new_room_when_rapidapi_reserve_active() {
+        let tmp = std::env::temp_dir().join(format!(
+            "p9x-webcast-reserve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let quota_path = tmp.join("rapidapi_quota.json");
+        std::fs::write(
+            &quota_path,
+            r#"{"limit":100,"remaining":5,"reset":9999999999}"#,
+        )
+        .unwrap();
+        let quota = Arc::new(RapidApiQuotaStore::new(quota_path));
+
+        let err = connect_webcast(WebcastConnectOptions {
+            unique_id: "sala_blocked".into(),
+            room_id: Some("880022".into()),
+            sign_server_url: Some("http://127.0.0.1:9/sign".into()),
+            quota_store: Some(quota),
+            ..Default::default()
+        })
+        .await
+        .err()
+        .expect("reserve must block new room before HTTP");
+        assert!(
+            err.contains("reserve") || err.contains("quota"),
+            "expected explicit reserve error, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

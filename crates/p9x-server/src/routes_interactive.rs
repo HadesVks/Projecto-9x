@@ -8,7 +8,12 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use p9x_core::{P9xError, TtsConfig, TtsSynthesizeRequest, atomic_write_bytes};
+use p9x_core::{
+    DEFAULT_LAUNCHER_HOST, DEFAULT_LAUNCHER_PLACE_ID, DEFAULT_LAUNCHER_PORT, FailureReason,
+    IsolationMode, LauncherQuality, P9xError, StageMetricRecord, StageOutcome, TtsConfig,
+    TtsSynthesizeRequest, WindowsLauncherOptions, WorkerRuntime, WorkerStage, atomic_write_bytes,
+    render_windows_launcher_bat, validate_batch_host, validate_place_id,
+};
 use p9x_interactive::GiftDonationInput;
 use std::collections::HashMap;
 use std::fs;
@@ -359,10 +364,141 @@ async fn alerts_test(
     Ok(Json(serde_json::json!({ "ok": true, "outcome": outcome })))
 }
 
+fn resolve_webcast_sign_url(body: &serde_json::Value) -> Option<String> {
+    body["signServerUrl"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var("P9X_WEBCAST_SIGN_URL")
+                .or_else(|_| std::env::var("TIKTOK_WEBCAST_SIGN_URL"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn resolve_webcast_sign_api_key(body: &serde_json::Value) -> Option<String> {
+    body["signApiKey"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| {
+            std::env::var("P9X_ROOM_SIGN_API_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn webcast_event_to_live_event(
+    stream_id: &str,
+    target: &str,
+    event: p9x_tiktok::WebcastEvent,
+) -> Option<(p9x_interactive::TikTokLiveEvent, Option<String>)> {
+    use p9x_tiktok::WebcastEvent;
+    let mut live_event = p9x_interactive::TikTokLiveEvent {
+        stream_id: stream_id.to_string(),
+        target: target.to_string(),
+        event_type: String::new(),
+        user: String::new(),
+        nickname: String::new(),
+        avatar_url: String::new(),
+        following_count: 0,
+        follower_count: 0,
+        count: 0,
+        text: String::new(),
+        gift_id: String::new(),
+        gift_name: String::new(),
+        coins: 0,
+        repeat_count: 0,
+        source: "tiktok_webcast".into(),
+    };
+    let (user_opt, msg_id) = match event {
+        WebcastEvent::Chat {
+            msg_id,
+            user,
+            comment,
+        } => {
+            live_event.event_type = "chat".into();
+            live_event.text = comment;
+            (Some(user), (!msg_id.is_empty()).then_some(msg_id))
+        }
+        WebcastEvent::Like {
+            msg_id,
+            user,
+            like_count,
+            ..
+        } => {
+            live_event.event_type = "like".into();
+            live_event.count = like_count.max(1) as u64;
+            (Some(user), (!msg_id.is_empty()).then_some(msg_id))
+        }
+        WebcastEvent::Follow { msg_id, user, .. } => {
+            live_event.event_type = "follow".into();
+            (Some(user), (!msg_id.is_empty()).then_some(msg_id))
+        }
+        WebcastEvent::Member { msg_id, user, .. } => {
+            live_event.event_type = "member".into();
+            (Some(user), (!msg_id.is_empty()).then_some(msg_id))
+        }
+        WebcastEvent::Gift {
+            msg_id,
+            user,
+            gift_id,
+            gift_name,
+            diamond_count,
+            repeat_count,
+            ..
+        } => {
+            live_event.event_type = "gift".into();
+            live_event.gift_id = if gift_id > 0 {
+                gift_id.to_string()
+            } else {
+                String::new()
+            };
+            live_event.gift_name = if gift_name.is_empty() {
+                "Gift".to_string()
+            } else {
+                gift_name
+            };
+            live_event.coins = diamond_count.max(1) as u64;
+            live_event.repeat_count = repeat_count.max(1) as u64;
+            (Some(user), (!msg_id.is_empty()).then_some(msg_id))
+        }
+        WebcastEvent::RoomUser { viewer_count, .. } => {
+            live_event.event_type = "viewers".into();
+            live_event.count = viewer_count.max(0) as u64;
+            (None, None)
+        }
+        _ => return None,
+    };
+    if let Some(user) = user_opt {
+        let handle = if !user.unique_id.is_empty() {
+            user.unique_id
+        } else {
+            user.nickname.clone()
+        };
+        let nick = if !user.nickname.is_empty() {
+            user.nickname
+        } else {
+            handle.clone()
+        };
+        live_event.user = handle;
+        live_event.nickname = nick;
+        live_event.avatar_url = user.profile_picture_url;
+    }
+    Some((live_event, msg_id))
+}
+
 async fn alerts_connect(
     State(state): State<AppState>, Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    use p9x_tiktok::{WebcastConnectOptions, WebcastEvent, connect_webcast};
+    use p9x_tiktok::{
+        RoomEventOutcome, RoomEventProcessor, WebcastConnectOptions, WebcastEvent, connect_webcast,
+    };
 
     let key = body["key"].as_str().unwrap_or("manual").trim().to_string();
     let target = body["target"].as_str().unwrap_or_default().trim().trim_start_matches('@').to_string();
@@ -389,23 +525,21 @@ async fn alerts_connect(
     {
         return Err(P9xError::Conflict("La clave está en uso o se alcanzó el límite de chats manuales.".into()).into());
     }
-    let explicit_sign_url = body["signServerUrl"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .or_else(|| {
-            std::env::var("P9X_WEBCAST_SIGN_URL")
-                .or_else(|_| std::env::var("TIKTOK_WEBCAST_SIGN_URL"))
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+    let explicit_sign_url = resolve_webcast_sign_url(&body);
+    let sign_api_key = resolve_webcast_sign_api_key(&body);
+    let quota_store = std::sync::Arc::new(p9x_core::RapidApiQuotaStore::new(
+        state.paths.rapidapi_quota_json.clone(),
+    ));
     let options = WebcastConnectOptions {
         unique_id: target.clone(),
         room_id: room,
         cookie_header: None,
         sign_server_url: explicit_sign_url,
+        sign_api_key,
+        max_reconnects: body["maxReconnects"].as_u64().unwrap_or(0).min(5) as u32,
+        reconnect_delay_ms: body["reconnectDelayMs"].as_u64().unwrap_or(1500).clamp(50, 30_000),
+        quota_store: Some(quota_store),
+        room_info_url_override: None,
     };
     let connection = tokio::time::timeout(std::time::Duration::from_secs(20), connect_webcast(options)).await
         .map_err(|_| {
@@ -445,27 +579,31 @@ async fn alerts_connect(
         None
     };
     tokio::spawn(async move {
-        let mut dedup = p9x_tiktok::RoomEventDeduplicator::default();
+        let mut processor = RoomEventProcessor::default();
         let mut disconnect_reason: Option<String> = None;
         while disconnect_reason.is_none() {
             match events.recv().await {
                 Ok(ev) => {
-                    if !dedup.accept_event(&ev) {
-                        continue;
-                    }
+                    let ev = match processor.process(ev) {
+                        RoomEventOutcome::Accepted(e) => e,
+                        RoomEventOutcome::DroppedDuplicate | RoomEventOutcome::DroppedStaleCombo => continue,
+                    };
                     match ev {
-                        WebcastEvent::Chat { msg_id, user, comment } => {
-                            let chats = state.manual_chats.lock().await;
-                            if !chats.get(&key).is_some_and(|current| std::sync::Arc::ptr_eq(current, &connection)) {
-                                break;
-                            }
-                            state.alerts.ingest_tiktok_event(p9x_interactive::TikTokLiveEvent {
-                                stream_id: key.clone(), target: target.clone(), event_type: "chat".into(),
-                                user: user.unique_id, nickname: user.nickname, avatar_url: user.profile_picture_url,
-                                following_count: 0, follower_count: 0, count: 0, text: comment,
-                                gift_id: String::new(), gift_name: String::new(), coins: 0, repeat_count: 0,
-                                source: "tiktok_webcast".into(),
-                            }, Some(&msg_id));
+                        WebcastEvent::Reconnecting { reason, .. } => {
+                            state.alerts.update_listener_state(
+                                &key,
+                                "reconnecting",
+                                Some(&connection.room_id),
+                                Some(&reason),
+                            );
+                        }
+                        WebcastEvent::Connected { room_id } => {
+                            state.alerts.update_listener_state(
+                                &key,
+                                "connected",
+                                Some(&room_id),
+                                None,
+                            );
                         }
                         WebcastEvent::Disconnected { reason } => {
                             disconnect_reason = Some(reason);
@@ -476,57 +614,18 @@ async fn alerts_connect(
                         WebcastEvent::Error { message } => {
                             disconnect_reason = Some(format!("webcast_error: {message}"));
                         }
-                        event if key == "roblox" => {
-                            let mut live_event = p9x_interactive::TikTokLiveEvent {
-                                stream_id: key.clone(), target: target.clone(), event_type: String::new(),
-                                user: String::new(), nickname: String::new(), avatar_url: String::new(),
-                                following_count: 0, follower_count: 0, count: 0, text: String::new(),
-                                gift_id: String::new(), gift_name: String::new(), coins: 0, repeat_count: 0,
-                                source: "tiktok_webcast".into(),
-                            };
-                            let user = match event {
-                                WebcastEvent::Like { user, like_count, .. } => {
-                                    live_event.event_type = "like".into();
-                                    live_event.count = like_count.max(0) as u64;
-                                    Some(user)
-                                }
-                                WebcastEvent::Follow { user, .. } => {
-                                    live_event.event_type = "follow".into();
-                                    Some(user)
-                                }
-                                WebcastEvent::Member { user, .. } => {
-                                    live_event.event_type = "member".into();
-                                    Some(user)
-                                }
-                                WebcastEvent::Gift { user, gift_id, gift_name, diamond_count, repeat_count, repeat_end, gift_type, .. }
-                                    if gift_type != 1 || repeat_end => {
-                                    live_event.event_type = "gift".into();
-                                    live_event.gift_id = gift_id.to_string();
-                                    live_event.gift_name = gift_name;
-                                    live_event.coins = diamond_count.max(0) as u64;
-                                    live_event.repeat_count = repeat_count.max(1) as u64;
-                                    Some(user)
-                                }
-                                WebcastEvent::RoomUser { viewer_count, .. } => {
-                                    live_event.event_type = "viewers".into();
-                                    live_event.count = viewer_count.max(0) as u64;
-                                    None
-                                }
-                                _ => None,
-                            };
-                            if let Some(user) = user {
-                                live_event.user = user.unique_id;
-                                live_event.nickname = user.nickname;
-                                live_event.avatar_url = user.profile_picture_url;
-                            }
-                            if !live_event.event_type.is_empty() {
+                        other => {
+                            let is_chat = matches!(other, WebcastEvent::Chat { .. });
+                            if (is_chat || key == "roblox")
+                                && let Some((live_event, msg_id)) = webcast_event_to_live_event(&key, &target, other)
+                            {
                                 let chats = state.manual_chats.lock().await;
-                                if chats.get(&key).is_some_and(|current| std::sync::Arc::ptr_eq(current, &connection)) {
-                                    state.alerts.ingest_tiktok_event(live_event, None);
+                                if !chats.get(&key).is_some_and(|current| std::sync::Arc::ptr_eq(current, &connection)) {
+                                    break;
                                 }
+                                state.alerts.ingest_tiktok_event(live_event, msg_id.as_deref());
                             }
                         }
-                        _ => {}
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -537,6 +636,7 @@ async fn alerts_connect(
                 }
             }
         }
+        processor.clear();
         connection.disconnect();
         if let Some(forwarder) = roblox_forwarder {
             forwarder.abort();
@@ -652,7 +752,14 @@ async fn roblox_avatar(
 }
 
 async fn roblox_state(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(serde_json::to_value(state.roblox.get_state_snapshot()).unwrap_or_default())
+    let mut payload = serde_json::to_value(state.roblox.get_state_snapshot()).unwrap_or_default();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "chatMetrics".into(),
+            serde_json::to_value(state.roblox.chat_metrics_snapshot()).unwrap_or_default(),
+        );
+    }
+    Json(payload)
 }
 
 async fn roblox_ingest(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -809,73 +916,101 @@ async fn roblox_stop_live(State(state): State<AppState>) -> Json<serde_json::Val
 }
 
 async fn roblox_launcher_bat(
-    State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
+    let started = std::time::Instant::now();
     let req_host = headers
         .get(HOST)
         .and_then(|v| v.to_str().ok())
         .map(|h| h.split(':').next().unwrap_or("").trim().to_string())
         .unwrap_or_default();
-    let host = q
-        .get("host")
-        .cloned()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            if !req_host.is_empty() && req_host != "localhost" && req_host != "127.0.0.1" {
+
+    let host = match q.get("host").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(explicit_host) => match validate_batch_host(explicit_host) {
+            Ok(valid) => valid.to_string(),
+            Err(err) => return ApiError(err).into_response(),
+        },
+        None => {
+            if !req_host.is_empty()
+                && req_host != "localhost"
+                && req_host != "127.0.0.1"
+                && validate_batch_host(&req_host).is_ok()
+            {
                 req_host
             } else {
-                "10.0.0.8".to_string()
+                DEFAULT_LAUNCHER_HOST.to_string()
             }
-        });
-    let port: u16 = q.get("port").and_then(|s| s.parse().ok()).unwrap_or(19550);
-    let quality = q.get("quality").map(String::as_str).unwrap_or("720p30");
-    let script = "import { buildWindowsLauncherBat } from './windows_launcher.js'; \
-        const [host, port, quality] = process.argv.slice(1); \
-        process.stdout.write(buildWindowsLauncherBat(host, Number(port), '109216433193290', { quality }));";
-    let mut cmd = tokio::process::Command::new("node");
-    cmd.current_dir(&state.paths.root)
-        .args([
-            "--input-type=module",
-            "-e",
-            script,
-            "--",
-            &host,
-            &port.to_string(),
-            quality,
-        ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(5), cmd.output()).await;
-    let bat = match output {
-        Ok(Ok(out)) if out.status.success() && !out.stdout.is_empty() => Some(out.stdout),
-        Ok(Ok(out)) => {
-            tracing::warn!(
-                "Roblox launcher generation failed: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
-            );
-            None
         }
-        Ok(Err(err)) => {
-            tracing::warn!("Roblox launcher generator unavailable: {err}");
-            None
-        }
-        Err(_) => {
-            tracing::warn!("Roblox launcher generator timed out after 5s");
-            None
-        }
-    };
-    let Some(bat) = bat else {
-        return ApiError(P9xError::ServiceUnavailable(
-            "No se pudo generar la capturadora de Windows.".into(),
-        ))
-        .into_response();
     };
 
-    let mut resp = bat.into_response();
+    let port: u16 = match q.get("port").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        Some(raw_port) => match raw_port.parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                return ApiError(P9xError::BadRequest(
+                    "El parámetro 'port' debe ser un entero entre 1 y 65535.".into(),
+                ))
+                .into_response();
+            }
+        },
+        None => DEFAULT_LAUNCHER_PORT,
+    };
+
+    let place_id = match q
+        .get("placeId")
+        .or_else(|| q.get("place_id"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw_place) => match validate_place_id(raw_place) {
+            Ok(valid) => valid.to_string(),
+            Err(err) => return ApiError(err).into_response(),
+        },
+        None => DEFAULT_LAUNCHER_PLACE_ID.to_string(),
+    };
+
+    let quality = match LauncherQuality::parse_strict(q.get("quality").map(String::as_str)) {
+        Ok(parsed) => parsed,
+        Err(err) => return ApiError(err).into_response(),
+    };
+
+    let options = WindowsLauncherOptions {
+        host,
+        port,
+        place_id,
+        quality,
+    };
+    let bat = match render_windows_launcher_bat(&options) {
+        Ok(script) => script,
+        Err(err) => return ApiError(err).into_response(),
+    };
+
+    let duration_ms = started.elapsed().as_millis() as u64;
+    p9x_core::global_resource_budget().record_metric(StageMetricRecord {
+        timestamp: chrono::Utc::now().to_rfc3339(),
+        stage: WorkerStage::Spawn,
+        runtime: WorkerRuntime::Rust,
+        job_name: "roblox.launcher_bat".into(),
+        duration_ms,
+        queue_wait_ms: 0,
+        time_to_first_output_ms: Some(duration_ms),
+        external_wait_ms: 0,
+        cpu_user_ms: None,
+        cpu_sys_ms: None,
+        peak_rss_kb: None,
+        peak_pss_kb: None,
+        temp_bytes: Some(0),
+        media_duration_ms: None,
+        rtf: None,
+        exit_code: Some(0),
+        outcome: StageOutcome::Ok,
+        failure_reason: FailureReason::Completed,
+        isolation_mode: IsolationMode::InProcess,
+        reason: None,
+    });
+
+    let mut resp = bat.into_bytes().into_response();
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
     resp.headers_mut().insert(
@@ -953,124 +1088,490 @@ async fn roblox_connect(
     State(state): State<AppState>,
     Json(body): Json<serde_json::Value>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    use tokio::io::{AsyncBufReadExt, BufReader};
+    use p9x_interactive::RobloxChatDispatcher;
+    use p9x_tiktok::{
+        RoomEventOutcome, RoomEventProcessor, WebcastConnectOptions, WebcastEvent, connect_webcast,
+    };
     use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
 
-    let target = body.get("target").and_then(|value| value.as_str()).unwrap_or("")
-        .trim().trim_start_matches('@').to_string();
-    if target.is_empty() || target.len() > 64
-        || !target.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    let target = body
+        .get("target")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim()
+        .trim_start_matches('@')
+        .to_string();
+    let room_override = body
+        .get("roomId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    if target.len() > 64
+        || !target
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        || room_override
+            .as_ref()
+            .is_some_and(|id| id.len() > 22 || !id.bytes().all(|b| b.is_ascii_digit()))
+        || (target.is_empty() && room_override.is_none())
     {
         return Err(P9xError::BadRequest("Indica un usuario TikTok válido.".into()).into());
     }
-    {
-        let chats = state
-            .manual_chats
-            .try_lock()
-            .map_err(|_| P9xError::Conflict("Ya hay una operación de chat en curso.".into()))?;
-        if chats.contains_key("roblox") {
-            return Err(P9xError::Conflict("El chat de Roblox ya está conectado.".into()).into());
+
+    let replace_existing = body
+        .get("replace")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if replace_existing {
+        {
+            let mut active = state.roblox_chat.lock().await;
+            if let Some(stop) = active.take() {
+                state
+                    .roblox_chat_generation
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = stop.send(());
+            }
+        }
+        {
+            let mut chats = state.manual_chats.lock().await;
+            if let Some(connection) = chats.remove("roblox") {
+                connection.disconnect();
+            }
+        }
+        state.alerts.disconnect_chat("roblox");
+    } else {
+        {
+            let chats = state
+                .manual_chats
+                .try_lock()
+                .map_err(|_| P9xError::Conflict("Ya hay una operación de chat en curso.".into()))?;
+            if chats.contains_key("roblox") {
+                return Err(P9xError::Conflict("El chat de Roblox ya está conectado.".into()).into());
+            }
         }
     }
-    let mut active = state.roblox_chat.try_lock()
+
+    let mut active = state
+        .roblox_chat
+        .try_lock()
         .map_err(|_| P9xError::Conflict("Ya hay una operación de chat en curso.".into()))?;
     if active.is_some() {
         return Err(P9xError::Conflict("El chat de Roblox ya está conectado.".into()).into());
     }
-    let mut child = tokio::process::Command::new("node")
-        .arg(state.paths.root.join("roblox_chat_listener.js"))
-        .arg(&target)
-        .current_dir(&state.paths.root)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|error| P9xError::ServiceUnavailable(format!("No se pudo iniciar el conector TikTok: {error}")))?;
-    let _child_stdin = child.stdin.take();
-    let mut lines = BufReader::new(child.stdout.take().expect("stdout piped")).lines();
-    let stderr = child.stderr.take().expect("stderr piped");
-    tokio::spawn(async move {
-        let mut errors = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = errors.next_line().await {
-            tracing::warn!("Conector TikTok: {}", line.chars().take(240).collect::<String>());
-        }
-    });
-    let room = loop {
-        let line = tokio::time::timeout(std::time::Duration::from_secs(20), lines.next_line())
-            .await.map_err(|_| P9xError::ServiceUnavailable("TikTok LIVE no respondió a tiempo.".into()))?
-            .map_err(|error| P9xError::BadGateway(format!("Conector TikTok: {error}")))?
-            .ok_or_else(|| P9xError::BadGateway("El conector TikTok terminó antes de conectar.".into()))?;
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-        match value["type"].as_str() {
-            Some("connected") => break value["roomId"].as_str().unwrap_or("").to_string(),
-            Some("error") => {
-                let detail = value["error"].as_str().unwrap_or("Error del conector TikTok");
-                tracing::warn!("Chat TikTok: {detail}");
-                return Err(P9xError::BadGateway(format!("TikTok LIVE no abrió el chat: {detail}")).into());
+
+    let use_node_fallback = body
+        .get("backend")
+        .and_then(|v| v.as_str())
+        .is_some_and(|b| b.eq_ignore_ascii_case("node"))
+        || std::env::var("P9X_ROBLOX_CHAT_BACKEND")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("node"));
+
+    let queue_capacity = body
+        .get("queueCapacity")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(256)
+        .clamp(8, 2048) as usize;
+
+    if use_node_fallback {
+        let mut child = tokio::process::Command::new("node")
+            .arg(state.paths.root.join("roblox_chat_listener.js"))
+            .arg(&target)
+            .current_dir(&state.paths.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|error| {
+                P9xError::ServiceUnavailable(format!("No se pudo iniciar el conector TikTok: {error}"))
+            })?;
+        let _child_stdin = child.stdin.take();
+        let mut lines = BufReader::new(child.stdout.take().expect("stdout piped")).lines();
+        let stderr = child.stderr.take().expect("stderr piped");
+        tokio::spawn(async move {
+            let mut errors = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = errors.next_line().await {
+                tracing::warn!(
+                    "Conector TikTok: {}",
+                    line.chars().take(240).collect::<String>()
+                );
             }
-            _ => continue,
+        });
+        let room = loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(20), lines.next_line())
+                .await
+                .map_err(|_| P9xError::ServiceUnavailable("TikTok LIVE no respondió a tiempo.".into()))?
+                .map_err(|error| P9xError::BadGateway(format!("Conector TikTok: {error}")))?
+                .ok_or_else(|| {
+                    P9xError::BadGateway("El conector TikTok terminó antes de conectar.".into())
+                })?;
+            let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            match value["type"].as_str() {
+                Some("connected") => break value["roomId"].as_str().unwrap_or("").to_string(),
+                Some("error") => {
+                    let detail = value["error"].as_str().unwrap_or("Error del conector TikTok");
+                    tracing::warn!("Chat TikTok: {detail}");
+                    return Err(
+                        P9xError::BadGateway(format!("TikTok LIVE no abrió el chat: {detail}")).into(),
+                    );
+                }
+                _ => continue,
+            }
+        };
+        if room.is_empty() {
+            return Err(
+                P9xError::BadGateway("TikTok no devolvió el identificador de sala.".into()).into(),
+            );
         }
-    };
-    if room.is_empty() {
-        return Err(P9xError::BadGateway("TikTok no devolvió el identificador de sala.".into()).into());
-    }
-    state.alerts.register_listener("roblox", &target, &room, false, true)?;
-    state.alerts.update_listener_state("roblox", "connected", Some(&room), None);
-    let generation = state.roblox_chat_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-    let (stop, mut stopped) = tokio::sync::oneshot::channel();
-    *active = Some(stop);
-    drop(active);
-    let status = state.alerts.get_status_snapshot();
-    let roblox_state = state.roblox.get_state_snapshot();
-    tokio::spawn(async move {
-        let _keep_stdin_alive = _child_stdin;
-        let mut dedup = p9x_tiktok::RoomEventDeduplicator::default();
-        loop {
-            tokio::select! {
-                _ = &mut stopped => break,
-                next = lines.next_line() => {
-                    let Ok(Some(line)) = next else { break };
-                    let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
-                    if json["type"] == "reconnecting" {
-                        let reason = json["reason"].as_str().unwrap_or("reconnecting");
-                        state.alerts.update_listener_state("roblox", "reconnecting", Some(&room), Some(reason));
-                        continue;
-                    }
-                    if json["type"] == "disconnected" { break; }
-                    let message_id = json["msgId"].as_str().filter(|id| !id.is_empty()).map(str::to_string);
-                    if let Some(ref mid) = message_id {
-                        let etype = json["type"].as_str().unwrap_or("event");
-                        if !dedup.accept_key(format!("{etype}:{mid}")) {
+        state.alerts.register_listener("roblox", &target, &room, false, true)?;
+        state
+            .alerts
+            .update_listener_state("roblox", "connected", Some(&room), None);
+        let telemetry = state.roblox.chat_telemetry();
+        telemetry.begin_session("node", &target, &room, queue_capacity);
+        let generation = state
+            .roblox_chat_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        let (stop, mut stopped) = tokio::sync::oneshot::channel();
+        *active = Some(stop);
+        drop(active);
+        let status = state.alerts.get_status_snapshot();
+        let roblox_state = state.roblox.get_state_snapshot();
+        let chat_metrics = telemetry.snapshot();
+        let dispatcher = RobloxChatDispatcher::spawn(
+            state.roblox.clone(),
+            Some(state.alerts.clone()),
+            telemetry.clone(),
+            queue_capacity,
+        );
+        tokio::spawn(async move {
+            let _keep_stdin_alive = _child_stdin;
+            let mut dedup = p9x_tiktok::RoomEventDeduplicator::default();
+            let mut last_error: Option<String> = None;
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    next = lines.next_line() => {
+                        let Ok(Some(line)) = next else { break };
+                        let Ok(mut json) = serde_json::from_str::<serde_json::Value>(&line) else { continue };
+                        if json["type"] == "reconnecting" {
+                            telemetry.record_reconnect();
+                            let reason = json["reason"].as_str().unwrap_or("reconnecting");
+                            state.alerts.update_listener_state("roblox", "reconnecting", Some(&room), Some(reason));
                             continue;
                         }
-                    }
-                    json["streamId"] = "roblox".into();
-                    json["target"] = target.clone().into();
-                    json["source"] = "tiktok_webcast".into();
-                    if let Ok(event) = serde_json::from_value::<p9x_interactive::TikTokLiveEvent>(json) {
-                        if event.event_type == "chat" {
-                            state.alerts.ingest_tiktok_event(event.clone(), message_id.as_deref());
+                        if json["type"] == "error" {
+                            last_error = json["error"].as_str().map(ToString::to_string);
+                            continue;
                         }
-                        state.roblox.handle_tiktok_event(&event);
+                        if json["type"] == "disconnected" { break; }
+                        let message_id = json["msgId"].as_str().filter(|id| !id.is_empty()).map(str::to_string);
+                        if let Some(ref mid) = message_id {
+                            let etype = json["type"].as_str().unwrap_or("event");
+                            if !dedup.accept_key(format!("{etype}:{mid}")) {
+                                telemetry.record_duplicate_drop();
+                                continue;
+                            }
+                        }
+                        json["streamId"] = "roblox".into();
+                        json["target"] = target.clone().into();
+                        json["source"] = "tiktok_webcast".into();
+                        if let Ok(event) = serde_json::from_value::<p9x_interactive::TikTokLiveEvent>(json) {
+                            let _ = dispatcher.try_dispatch(event, message_id);
+                        }
                     }
                 }
             }
+            dedup.clear();
+            dispatcher.shutdown().await;
+            drop(_keep_stdin_alive);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            telemetry.end_session(last_error);
+            let mut active = state.roblox_chat.lock().await;
+            if state
+                .roblox_chat_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == generation
+            {
+                active.take();
+                state.alerts.disconnect_chat("roblox");
+            }
+        });
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "success": true,
+            "backend": "node",
+            "status": status,
+            "state": roblox_state,
+            "chatMetrics": chat_metrics,
+        })));
+    }
+
+    // Native Rust Webcast path (default)
+    let started = std::time::Instant::now();
+    let explicit_sign_url = resolve_webcast_sign_url(&body);
+    let sign_api_key = resolve_webcast_sign_api_key(&body);
+    let max_reconnects = body
+        .get("maxReconnects")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            std::env::var("P9X_CHAT_MAX_RECONNECTS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .unwrap_or(2)
+        .min(5) as u32;
+    let reconnect_delay_ms = body
+        .get("reconnectDelayMs")
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            std::env::var("P9X_CHAT_RECONNECT_DELAY_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+        })
+        .unwrap_or(1500)
+        .clamp(20, 30_000);
+    let quota_store = std::sync::Arc::new(p9x_core::RapidApiQuotaStore::new(
+        state.paths.rapidapi_quota_json.clone(),
+    ));
+    let options = WebcastConnectOptions {
+        unique_id: target.clone(),
+        room_id: room_override,
+        cookie_header: None,
+        sign_server_url: explicit_sign_url,
+        sign_api_key,
+        max_reconnects,
+        reconnect_delay_ms,
+        quota_store: Some(quota_store),
+        room_info_url_override: None,
+    };
+
+    let record_connect_metric = |elapsed: u64,
+                                 outcome: StageOutcome,
+                                 failure_reason: FailureReason,
+                                 exit_code: Option<i32>,
+                                 reason: Option<String>| {
+        p9x_core::global_resource_budget().record_metric(StageMetricRecord {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            stage: WorkerStage::Discovery,
+            runtime: WorkerRuntime::Rust,
+            job_name: "roblox.webcast_connect".into(),
+            duration_ms: elapsed,
+            queue_wait_ms: 0,
+            time_to_first_output_ms: (outcome == StageOutcome::Ok).then_some(elapsed),
+            external_wait_ms: elapsed,
+            cpu_user_ms: None,
+            cpu_sys_ms: None,
+            peak_rss_kb: None,
+            peak_pss_kb: None,
+            temp_bytes: Some(0),
+            media_duration_ms: None,
+            rtf: None,
+            exit_code,
+            outcome,
+            failure_reason,
+            isolation_mode: IsolationMode::InProcess,
+            reason,
+        });
+    };
+
+    let connection = match tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        connect_webcast(options),
+    )
+    .await
+    {
+        Ok(Ok(conn)) => {
+            record_connect_metric(
+                started.elapsed().as_millis() as u64,
+                StageOutcome::Ok,
+                FailureReason::Completed,
+                Some(0),
+                None,
+            );
+            conn
         }
-        drop(_keep_stdin_alive);
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        Ok(Err(error)) => {
+            let detail = error
+                .split(" (https://")
+                .next()
+                .unwrap_or("error sin detalles");
+            record_connect_metric(
+                started.elapsed().as_millis() as u64,
+                StageOutcome::Failed,
+                FailureReason::ExternalError,
+                None,
+                Some(detail.to_string()),
+            );
+            tracing::warn!("Chat TikTok Roblox (Rust): {detail}");
+            return Err(
+                P9xError::BadGateway(format!("TikTok LIVE no abrió el chat: {detail}")).into(),
+            );
+        }
+        Err(_) => {
+            record_connect_metric(
+                started.elapsed().as_millis() as u64,
+                StageOutcome::Timeout,
+                FailureReason::Timeout,
+                None,
+                Some("webcast connect timeout (20s)".to_string()),
+            );
+            tracing::warn!("Chat TikTok Roblox (Rust): conexión agotó el plazo de 20 segundos");
+            return Err(
+                P9xError::ServiceUnavailable("TikTok LIVE no respondió a tiempo.".into()).into(),
+            );
+        }
+    };
+
+    let room = connection.room_id.clone();
+    if room.is_empty() {
+        connection.disconnect();
+        return Err(
+            P9xError::BadGateway("TikTok no devolvió el identificador de sala.".into()).into(),
+        );
+    }
+
+    let mut events = connection.subscribe();
+    state
+        .alerts
+        .register_listener("roblox", &target, &room, false, true)?;
+    state
+        .alerts
+        .update_listener_state("roblox", "connected", Some(&room), None);
+
+    let telemetry = state.roblox.chat_telemetry();
+    telemetry.begin_session("rust", &target, &room, queue_capacity);
+    let generation = state
+        .roblox_chat_generation
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        + 1;
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    *active = Some(stop);
+    drop(active);
+
+    let status = state.alerts.get_status_snapshot();
+    let roblox_state = state.roblox.get_state_snapshot();
+    let chat_metrics = telemetry.snapshot();
+    let dispatcher = RobloxChatDispatcher::spawn(
+        state.roblox.clone(),
+        Some(state.alerts.clone()),
+        telemetry.clone(),
+        queue_capacity,
+    );
+
+    tokio::spawn(async move {
+        let mut processor = RoomEventProcessor::default();
+        let disconnect_reason: Option<String> = loop {
+            tokio::select! {
+                _ = &mut stopped => {
+                    break Some("manual".to_string());
+                }
+                recv = events.recv() => {
+                    match recv {
+                        Ok(ev) => {
+                            let ev = match processor.process(ev) {
+                                RoomEventOutcome::Accepted(e) => e,
+                                RoomEventOutcome::DroppedDuplicate => {
+                                    telemetry.record_duplicate_drop();
+                                    continue;
+                                }
+                                RoomEventOutcome::DroppedStaleCombo => {
+                                    telemetry.record_stale_combo_drop();
+                                    continue;
+                                }
+                            };
+                            match ev {
+                                WebcastEvent::Reconnecting { reason, .. } => {
+                                    telemetry.record_reconnect();
+                                    state.alerts.update_listener_state(
+                                        "roblox",
+                                        "reconnecting",
+                                        Some(&room),
+                                        Some(&reason),
+                                    );
+                                }
+                                WebcastEvent::Connected { room_id } => {
+                                    state.alerts.update_listener_state(
+                                        "roblox",
+                                        "connected",
+                                        Some(&room_id),
+                                        None,
+                                    );
+                                }
+                                WebcastEvent::Disconnected { reason } => {
+                                    break Some(reason);
+                                }
+                                WebcastEvent::StreamEnd { room_id } => {
+                                    break Some(format!("stream_end:{room_id}"));
+                                }
+                                WebcastEvent::Error { message } => {
+                                    telemetry.record_error(message.clone());
+                                }
+                                other => {
+                                    if let Some((live_event, msg_id)) =
+                                        webcast_event_to_live_event("roblox", &target, other)
+                                    {
+                                        let _ = dispatcher.try_dispatch(live_event, msg_id);
+                                    }
+                                }
+                            }
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            break Some("channel_closed".to_string());
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                            for _ in 0..skipped {
+                                telemetry.record_backpressure_drop();
+                            }
+                            tracing::warn!(
+                                "Chat TikTok Roblox (Rust): buffer lagged ({skipped} eventos omitidos)"
+                            );
+                        }
+                    }
+                }
+            }
+        };
+        connection.disconnect();
+        connection.wait_closed().await;
+        processor.clear();
+        dispatcher.shutdown().await;
+        let err_opt = disconnect_reason
+            .as_deref()
+            .filter(|r| !matches!(*r, "manual" | "closed" | "disconnected" | "stream_end"))
+            .map(ToString::to_string);
+        telemetry.end_session(err_opt);
+
         let mut active = state.roblox_chat.lock().await;
-        if state.roblox_chat_generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
+        if state
+            .roblox_chat_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == generation
+        {
             active.take();
+            state.alerts.update_listener_state(
+                "roblox",
+                "disconnected",
+                None,
+                disconnect_reason.as_deref(),
+            );
             state.alerts.disconnect_chat("roblox");
         }
     });
+
     Ok(Json(serde_json::json!({
         "ok": true,
         "success": true,
+        "backend": "rust",
         "status": status,
         "state": roblox_state,
+        "chatMetrics": chat_metrics,
     })))
 }
 
@@ -1538,4 +2039,100 @@ async fn warmup_reset_cooldown(
         .unwrap_or(false);
     let snap = state.warmup.reset_cooldown_with_options(&account_id, force)?;
     Ok(Json(snap))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::StatusCode;
+
+    async fn body_string(resp: Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("collect body");
+        String::from_utf8(bytes.to_vec()).expect("utf8 body")
+    }
+
+    #[tokio::test]
+    async fn roblox_launcher_bat_serves_exact_bat_without_node() {
+        let mut headers = HeaderMap::new();
+        headers.insert(HOST, HeaderValue::from_static("10.0.0.3:9090"));
+        let mut query = HashMap::new();
+        query.insert("quality".into(), "1080p30".into());
+
+        let resp = roblox_launcher_bat(headers, Query(query)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+            Some("application/octet-stream")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some("attachment; filename=\"Iniciar_Roblox_Live.bat\"")
+        );
+
+        let body = body_string(resp).await;
+        let expected = p9x_core::build_windows_launcher_bat(
+            "10.0.0.3",
+            19550,
+            "109216433193290",
+            Some("1080p30"),
+        );
+        assert_eq!(body, expected);
+        assert!(body.contains("set \"PANEL_HOST=10.0.0.3\"\r\n"));
+        assert!(body.contains("set \"CAP_EDGE=1920\"\r\n"));
+        assert!(body.contains("set \"CAP_RATE=6000k\"\r\n"));
+
+        let snap = p9x_core::global_resource_budget().snapshot();
+        assert!(snap.by_stage_runtime.contains_key("spawn:rust"));
+    }
+
+    #[tokio::test]
+    async fn roblox_launcher_bat_falls_back_from_localhost_and_rejects_bad_params() {
+        let mut local_headers = HeaderMap::new();
+        local_headers.insert(HOST, HeaderValue::from_static("localhost:9090"));
+        let resp = roblox_launcher_bat(local_headers, Query(HashMap::new())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        assert!(body.contains("set \"PANEL_HOST=10.0.0.8\"\r\n"));
+        assert!(body.contains("set \"CAP_EDGE=1280\"\r\n"));
+
+        let mut bad_host = HashMap::new();
+        bad_host.insert("host".into(), "10.0.0.8&calc.exe".into());
+        assert_eq!(
+            roblox_launcher_bat(HeaderMap::new(), Query(bad_host))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut bad_port = HashMap::new();
+        bad_port.insert("port".into(), "0".into());
+        assert_eq!(
+            roblox_launcher_bat(HeaderMap::new(), Query(bad_port))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut bad_quality = HashMap::new();
+        bad_quality.insert("quality".into(), "4k60".into());
+        assert_eq!(
+            roblox_launcher_bat(HeaderMap::new(), Query(bad_quality))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let mut bad_place = HashMap::new();
+        bad_place.insert("placeId".into(), "109216%PATH%".into());
+        assert_eq!(
+            roblox_launcher_bat(HeaderMap::new(), Query(bad_place))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
 }

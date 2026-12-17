@@ -90,8 +90,40 @@ pub fn router() -> Router<AppState> {
 
 // ── C-Drama & Growth ─────────────────────────────────────────────────────────
 
-async fn system_resource_budget() -> Json<serde_json::Value> {
-    Json(serde_json::to_value(p9x_core::global_resource_budget().snapshot()).unwrap_or_default())
+async fn system_resource_budget(
+    Query(q): Query<HashMap<String, String>>,
+) -> Json<serde_json::Value> {
+    let mut snap = p9x_core::global_resource_budget().snapshot();
+    let stage_filter = q
+        .get("stage")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let runtime_filter = q
+        .get("runtime")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    if stage_filter.is_some() || runtime_filter.is_some() {
+        snap.recent.retain(|r| {
+            let stage_ok = stage_filter
+                .as_deref()
+                .is_none_or(|f| r.stage.as_str() == f);
+            let runtime_ok = runtime_filter
+                .as_deref()
+                .is_none_or(|f| r.runtime.as_str() == f);
+            stage_ok && runtime_ok
+        });
+        snap.by_stage_runtime.retain(|_, v| {
+            let stage_ok = stage_filter
+                .as_deref()
+                .is_none_or(|f| v.stage.as_str() == f);
+            let runtime_ok = runtime_filter
+                .as_deref()
+                .is_none_or(|f| v.runtime.as_str() == f);
+            stage_ok && runtime_ok
+        });
+    }
+    Json(serde_json::to_value(snap).unwrap_or_default())
 }
 
 async fn cdrama_dm_search(
@@ -113,47 +145,49 @@ async fn cdrama_list_series(State(state): State<AppState>) -> Json<serde_json::V
     Json(serde_json::json!({ "ok": true, "series": series, "ingesting": ingesting }))
 }
 
-type CdramaCommand = tokio::process::Command;
-
-fn cdrama_worker(state: &AppState) -> Result<CdramaCommand, P9xError> {
-    let script = state.paths.root.join("tiktok_cdrama_engine.py");
-    if !script.is_file() {
-        return Err(P9xError::FailedDependency("Motor C-Drama no disponible.".into()));
-    }
-    let venv = state.paths.root.join("venv/bin/python3");
-    let interpreter = if venv.is_file() { venv } else { "/usr/bin/python3".into() };
-    let mut command = CdramaCommand::new(interpreter);
-    command.kill_on_drop(true).arg(script).current_dir(&state.paths.root);
-    Ok(command)
-}
-
-async fn run_cdrama_worker(mut command: CdramaCommand, seconds: u64) -> Result<serde_json::Value, P9xError> {
-    let output = tokio::time::timeout(std::time::Duration::from_secs(seconds), command.output()).await
-        .map_err(|_| P9xError::ServiceUnavailable("El motor C-Drama excedió el tiempo permitido.".into()))?
-        .map_err(|_| P9xError::ServiceUnavailable("No se pudo iniciar el motor C-Drama.".into()))?;
-    let result: serde_json::Value = String::from_utf8_lossy(&output.stdout).lines().rev()
-        .find_map(|line| serde_json::from_str(line).ok())
-        .ok_or_else(|| P9xError::BadGateway("El motor C-Drama no devolvió un resultado válido.".into()))?;
-    if !output.status.success() || result["ok"] != true {
-        return Err(P9xError::BadGateway("El motor C-Drama no completó la operación.".into()));
-    }
-    Ok(result)
-}
-
-fn configure_cdrama_worker(command: &mut CdramaCommand, body: &serde_json::Value) -> Result<(), P9xError> {
-    for (key, flag, allowed) in [
-        ("mode", "--mode", &["story_arc", "epic_moments"][..]),
-        ("suspenseLevel", "--suspense-level", &["normal", "high", "extreme"][..]),
-        ("renderEngine", "--render-engine", &["hybrid_remotion", "ffmpeg_fast"][..]),
+fn parse_cdrama_render_options(body: &serde_json::Value) -> Result<p9x_content::CdramaRenderOptions, P9xError> {
+    let mut opts = p9x_content::CdramaRenderOptions {
+        burn_subs: body.get("burnSubs").and_then(|v| v.as_bool()),
+        ..Default::default()
+    };
+    for (key, allowed) in [
+        ("mode", &["story_arc", "epic_moments"][..]),
+        ("suspenseLevel", &["normal", "high", "extreme"][..]),
+        ("renderEngine", &["hybrid_remotion", "ffmpeg_fast"][..]),
     ] {
         if let Some(value) = body[key].as_str() {
             if !allowed.contains(&value) {
                 return Err(P9xError::BadRequest(format!("{key} inválido.")));
             }
-            command.arg(flag).arg(value);
+            match key {
+                "mode" => opts.mode = Some(value.to_string()),
+                "suspenseLevel" => opts.suspense_level = Some(value.to_string()),
+                "renderEngine" => opts.render_engine = Some(value.to_string()),
+                _ => {}
+            }
         }
     }
-    Ok(())
+    Ok(opts)
+}
+
+fn cdrama_render_to_json(r: p9x_content::CdramaRenderResult) -> serde_json::Value {
+    serde_json::json!({
+        "ok": r.ok,
+        "series_id": r.series_id,
+        "part": r.part,
+        "total_parts": r.total_parts,
+        "mode": r.mode,
+        "suspense_score": r.suspense_score,
+        "moment_type": r.moment_type,
+        "story_beat": r.story_beat,
+        "render_engine": r.render_engine,
+        "remotion_used": r.remotion_used,
+        "hook_text": r.hook_text,
+        "caption": r.caption,
+        "hashtags": r.hashtags,
+        "duration": r.duration_sec,
+        "video_path": r.video_path,
+    })
 }
 
 async fn cdrama_add_series(
@@ -165,26 +199,33 @@ async fn cdrama_add_series(
     {
         return Err(P9xError::BadRequest("Usa una URL de YouTube o Dailymotion.".into()).into());
     }
+    let opts = parse_cdrama_render_options(&body)?;
     let guard = state.cdrama_operation.clone().try_lock_owned()
         .map_err(|_| P9xError::Conflict("Ya hay una operación C-Drama en curso.".into()))?;
-    let mut command = cdrama_worker(&state)?;
     let title: String = body["title"].as_str().unwrap_or_default().chars().take(62).collect();
-    configure_cdrama_worker(&mut command, &body)?;
-    command.args(["--ingest-series", "--url", url.as_str(), "--clip-sec"])
-        .arg(body["clipSec"].as_u64().unwrap_or(66).clamp(35, 115).to_string())
-        .arg("--max-moments").arg(body["maxMoments"].as_u64().unwrap_or(12).clamp(3, 40).to_string())
-        .arg(format!("--title={title}"))
-        .arg(format!("--target-handle={}", p9x_core::clean_handle(body["targetHandle"].as_str().unwrap_or_default())));
+    let req = p9x_content::CdramaIngestRequest {
+        url: url.as_str().to_string(),
+        title: title.clone(),
+        target_handle: p9x_core::clean_handle(body["targetHandle"].as_str().unwrap_or_default()),
+        clip_sec: body["clipSec"].as_u64().unwrap_or(66).clamp(35, 115) as u32,
+        max_moments: body["maxMoments"].as_u64().unwrap_or(12).clamp(3, 40) as usize,
+        mode: opts.mode,
+        suspense_level: opts.suspense_level,
+        render_engine: opts.render_engine,
+    };
     let ingesting = serde_json::json!({
         "running": true, "url": url.as_str(), "title": title,
         "startedAt": chrono::Utc::now().to_rfc3339()
     });
     *state.cdrama_ingest.lock().unwrap() = ingesting.clone();
+    let cdrama = state.cdrama.clone();
+    let ingest_state = state.cdrama_ingest.clone();
     tokio::spawn(async move {
         let _guard = guard;
-        let result = run_cdrama_worker(command, 1_600).await;
-        *state.cdrama_ingest.lock().unwrap() = serde_json::json!({
-            "running": false, "lastError": result.err().map(|err| err.to_string()).unwrap_or_default()
+        let result = cdrama.ingest_series(req).await;
+        *ingest_state.lock().unwrap() = serde_json::json!({
+            "running": false,
+            "lastError": result.err().map(|err| err.to_string()).unwrap_or_default(),
         });
     });
     Ok((StatusCode::ACCEPTED, Json(serde_json::json!({ "success": true, "started": true, "ingesting": ingesting }))))
@@ -297,14 +338,15 @@ async fn cdrama_preview(
         return Err(P9xError::NotFound("Parte C-Drama no encontrada.".into()).into());
     }
     let part_uploaded = series.parts.iter().any(|part| part.part == selected && part.uploaded);
+    let opts = parse_cdrama_render_options(&body)?;
     let clip_id = short_id("preview");
     let filename = format!("{clip_id}.mp4");
     let path = state.growth.clips_dir.join(&filename);
-    let mut command = cdrama_worker(&state)?;
-    command.arg("--out").arg(&path).arg(format!("--series-id={id}")).arg("--preview");
-    configure_cdrama_worker(&mut command, &body)?;
-    command.arg("--part").arg(selected.to_string());
-    let result = run_cdrama_worker(command, 420).await;
+    let result = state
+        .cdrama
+        .render_part(&id, Some(selected), opts, &path)
+        .await
+        .map(cdrama_render_to_json);
     let target = state.store.snapshot().growth_targets.into_iter().find(|target|
         !series.target_handle.is_empty() && target.handle.eq_ignore_ascii_case(&series.target_handle));
     let clip = p9x_content::growth::GrowthClip {
@@ -746,11 +788,16 @@ async fn execute_growth_run(state: &AppState, target: &GrowthTarget, upload: boo
             let id = short_id("clip");
             let filename = format!("{id}.mp4");
             let path = state.growth.clips_dir.join(&filename);
-            let mut command = cdrama_worker(state)?;
             let content_mode = if mode == "epic_moments" { "epic_moments" } else { "story_arc" };
-            command.arg("--out").arg(&path).arg(format!("--series-id={}", series.id))
-                .args(["--preview", "--mode", content_mode, "--part"]).arg(series.next_part.to_string());
-            let result = run_cdrama_worker(command, 420).await;
+            let opts = p9x_content::CdramaRenderOptions {
+                mode: Some(content_mode.to_string()),
+                ..Default::default()
+            };
+            let result = state
+                .cdrama
+                .render_part(&series.id, Some(series.next_part), opts, &path)
+                .await
+                .map(cdrama_render_to_json);
             register_cdrama_clip(state, GrowthClip {
                 id, filename,
                 target_id: target.id.clone(), target_handle: target.handle.clone(),
@@ -1295,54 +1342,17 @@ async fn kids_analytics(
     let force_refresh = q
         .get("refresh")
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let max_videos = q
+        .get("maxVideos")
+        .or_else(|| q.get("max_videos"))
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(12)
+        .clamp(1, 50);
+
     let snap_val: serde_json::Value = if force_refresh {
         let _guard = state.yt_analytics_lock.lock().await;
-        let script = state.paths.root.join("youtube_analytics.py");
-        if !script.is_file() {
-            return Err(P9xError::FailedDependency(
-                "Falta youtube_analytics.py para refrescar analítica YouTube.".into(),
-            )
-            .into());
-        }
-        let venv = state.paths.root.join("venv/bin/python3");
-        let py_bin = if venv.is_file() {
-            venv
-        } else {
-            std::path::PathBuf::from("/usr/bin/python3")
-        };
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(60),
-            tokio::process::Command::new(py_bin)
-                .arg(&script)
-                .arg("--refresh")
-                .current_dir(&state.paths.root)
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .map_err(|_| P9xError::ServiceUnavailable("La analítica de YouTube excedió el tiempo permitido.".into()))?
-        .map_err(|e| P9xError::ServiceUnavailable(format!("No se pudo ejecutar youtube_analytics.py: {e}")))?;
-
-        if !output.status.success() {
-            let err_tail = String::from_utf8_lossy(&output.stderr)
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("youtube_analytics.py falló")
-                .to_string();
-            return Err(P9xError::BadGateway(err_tail).into());
-        }
-        let parsed: serde_json::Value = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .rev()
-            .find_map(|line| serde_json::from_str(line).ok())
-            .ok_or_else(|| {
-                P9xError::BadGateway("youtube_analytics.py devolvió una respuesta inválida.".into())
-            })?;
-        if let Ok(typed) = serde_json::from_value::<p9x_stream::YouTubeAnalyticsSnapshot>(parsed.clone()) {
-            let _ = state.yt_analytics.save_snapshot(typed);
-        }
-        parsed
+        let fresh = state.yt_analytics.get_or_refresh(true, max_videos).await?;
+        serde_json::to_value(fresh).unwrap_or_default()
     } else {
         match state.yt_analytics.load_cached() {
             Some(snap) => serde_json::to_value(snap).unwrap_or_default(),
@@ -1469,13 +1479,7 @@ async fn youtube_upload_clip(
         c["connected"] == true && c["oauthExpired"] != true && c["quotaBlocked"] != true
     });
     let mut oauth_err: Option<P9xError> = None;
-    if oauth_ready
-        && state
-            .kids_shorts
-            .base_dir
-            .join("scripts/youtube_publisher.py")
-            .is_file()
-    {
+    if oauth_ready {
         match state
             .kids_shorts
             .upload_external_mp4_via_oauth(
@@ -1656,4 +1660,63 @@ async fn fb_upload_clip(
         body["description"].as_str().unwrap_or(&clip.caption),
     ).await?;
     Ok(fb_reply(&state, "result", serde_json::json!(result)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p9x_core::{
+        FailureReason, IsolationMode, StageMetricRecord, StageOutcome, WorkerRuntime, WorkerStage,
+    };
+
+    #[tokio::test]
+    async fn system_resource_budget_serializes_stage_runtime_metrics_and_filters() {
+        let budget = p9x_core::global_resource_budget();
+        budget.record_metric(StageMetricRecord {
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            stage: WorkerStage::Discovery,
+            runtime: WorkerRuntime::Python,
+            job_name: "test.routes_content_budget".into(),
+            duration_ms: 150,
+            queue_wait_ms: 10,
+            time_to_first_output_ms: Some(25),
+            external_wait_ms: 40,
+            cpu_user_ms: Some(30),
+            cpu_sys_ms: Some(10),
+            peak_rss_kb: Some(12_345),
+            peak_pss_kb: Some(9_876),
+            temp_bytes: Some(2048),
+            media_duration_ms: Some(1500),
+            rtf: None,
+            exit_code: Some(0),
+            outcome: StageOutcome::Ok,
+            failure_reason: FailureReason::Completed,
+            isolation_mode: IsolationMode::ProcessGroup,
+            reason: None,
+        });
+
+        let Json(full) = system_resource_budget(Query(HashMap::new())).await;
+        assert!(full.get("config").is_some());
+        assert!(full.get("queue").is_some());
+        assert!(full.get("by_stage").is_some());
+        let sr = full
+            .pointer("/by_stage_runtime/discovery:python")
+            .expect("discovery:python aggregate serialized");
+        assert!(sr["p50_duration_ms"].as_u64().unwrap_or(0) >= 150);
+        assert!(sr["p95_duration_ms"].as_u64().unwrap_or(0) >= 150);
+        assert!(sr["total_external_wait_ms"].as_u64().unwrap_or(0) >= 40);
+        assert!(sr["total_local_compute_ms"].as_u64().unwrap_or(0) >= 110);
+
+        let mut params = HashMap::new();
+        params.insert("stage".into(), "discovery".into());
+        params.insert("runtime".into(), "python".into());
+        let Json(filtered) = system_resource_budget(Query(params)).await;
+        let recent = filtered["recent"].as_array().expect("recent array");
+        assert!(!recent.is_empty());
+        assert!(
+            recent
+                .iter()
+                .all(|r| r["stage"] == "discovery" && r["runtime"] == "python")
+        );
+    }
 }

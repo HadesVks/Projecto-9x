@@ -158,7 +158,7 @@ pub struct WindowScore {
     pub climax_sec: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SuspensePart {
     pub part: usize,
     pub start_sec: f64,

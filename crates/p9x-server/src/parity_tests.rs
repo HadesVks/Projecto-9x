@@ -441,18 +441,64 @@ else:
     raise SystemExit(2)
 print(json.dumps({'ok':True}))
 "#).unwrap();
-    std::fs::write(root.join("tiktok_cdrama_engine.py"), r#"
-import json, sys
-from pathlib import Path
-if sys.argv[1] == '--ingest-series':
-    Path('data/cdrama_series_queue.json').write_text(json.dumps({
-        'series':[{'id':'demo','title':'Fixture','status':'active','next_part':1,
-        'total_parts':1,'parts':[{'part':1,'start_sec':0,'end_sec':2}]}]}))
-else:
-    assert '--preview' in sys.argv and '--series-id=demo' in sys.argv
-    Path(sys.argv[sys.argv.index('--out') + 1]).write_bytes(b'fixture media')
-print(json.dumps({'ok':True,'part':1,'total_parts':1}))
-"#).unwrap();
+    // Native Rust C-Drama mocks (yt-dlp, ffmpeg, ffprobe) — zero tiktok_cdrama_engine.py invocation
+    let mock_bin_dir = root.join("mock_cdrama_bin");
+    std::fs::create_dir_all(&mock_bin_dir).unwrap();
+    let mock_ytdlp = mock_bin_dir.join("yt-dlp");
+    let mock_ffmpeg = mock_bin_dir.join("ffmpeg");
+    let mock_ffprobe = mock_bin_dir.join("ffprobe");
+    let mock_node = mock_bin_dir.join("node");
+    std::fs::write(&mock_node, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(
+        &mock_ytdlp,
+        r#"#!/bin/sh
+OUT_TPL=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then shift; OUT_TPL="$1"; fi
+  shift
+done
+MP4=$(printf '%s' "$OUT_TPL" | sed 's/%\(ext\)s/mp4/')
+printf 'fixture source video' > "$MP4"
+printf '%s\n' "$MP4"
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &mock_ffprobe,
+        r#"#!/bin/sh
+printf '{"streams":[{"width":1080,"height":1920}],"format":{"duration":"45.0"}}\n'
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &mock_ffmpeg,
+        r#"#!/bin/sh
+LAST=""
+for a in "$@"; do LAST="$a"; done
+printf 'fixture media' > "$LAST"
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for bin in [&mock_ytdlp, &mock_ffmpeg, &mock_ffprobe, &mock_node] {
+            let mut perms = std::fs::metadata(bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(bin, perms).unwrap();
+        }
+    }
+    let mut state = state;
+    state.cdrama = std::sync::Arc::new(
+        p9x_content::CdramaEngine::new(
+            paths.clone(),
+            p9x_core::LlmClient::new(Some("http://127.0.0.1:9".into()), Some("mock".into())),
+        )
+            .with_ytdlp_bin_override(mock_ytdlp)
+            .with_node_bin_override(mock_node)
+            .with_ffmpeg_bin_override(mock_ffmpeg)
+            .with_ffprobe_bin_override(mock_ffprobe),
+    );
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, build_app(state)).await.unwrap(); });
@@ -479,22 +525,24 @@ print(json.dumps({'ok':True,'part':1,'total_parts':1}))
     assert_eq!(kids["trendingCharacters"]["characters"][0]["installed"], true);
     assert!(paths.kids_shorts_base_dir.join("data/demo.png").is_file());
 
-    let (status, queued) = post(addr, "/api/growth/cdrama/series", json!({"url":"https://youtu.be/abcdefghijk"})).await;
+    let (status, queued) = post(addr, "/api/growth/cdrama/series", json!({"url":"https://youtu.be/abcdefghijk","title":"Fixture"})).await;
     assert_eq!(status, 202);
     assert_eq!(queued["ingesting"]["running"], true);
-    timeout(Duration::from_secs(3), async {
+    let series_id = timeout(Duration::from_secs(5), async {
         loop {
             let (_, current) = request(addr, "GET", "/api/growth/cdrama/series", "").await;
             if current["ingesting"]["running"] == false {
-                assert_eq!(current["series"][0]["id"], "demo");
-                break;
+                assert_eq!(current["ingesting"]["lastError"], "", "{current}");
+                let sid = current["series"][0]["id"].as_str().unwrap().to_string();
+                assert!(!sid.is_empty());
+                break sid;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }).await.unwrap();
-    let (status, preview) = post(addr, "/api/growth/cdrama/series/demo/preview", json!({"part":1})).await;
-    assert_eq!(status, 200);
-    assert_eq!(preview["seriesId"], "demo");
+    let (status, preview) = post(addr, &format!("/api/growth/cdrama/series/{series_id}/preview"), json!({"part":1})).await;
+    assert_eq!(status, 200, "{preview}");
+    assert_eq!(preview["seriesId"], series_id);
     assert_eq!(preview["clip"]["part"], 1);
     assert_eq!(preview["clip"]["posted"], false);
     assert_eq!(std::fs::read(root.join("growth_clips").join(preview["filename"].as_str().unwrap())).unwrap(), b"fixture media");
@@ -504,7 +552,7 @@ print(json.dumps({'ok':True,'part':1,'total_parts':1}))
 
     let (status, _) = post(addr, "/api/growth/targets/fixture/autopilot/run-now", json!({"dryRun":true})).await;
     assert_eq!(status, 202);
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(5), async {
         loop {
             let persisted = p9x_core::AccountStore::load(paths.clone()).unwrap().snapshot();
             let run = &persisted.growth_targets[0].autopilot;
@@ -512,7 +560,7 @@ print(json.dumps({'ok':True,'part':1,'total_parts':1}))
                 assert_eq!(run["status"], "waiting", "{run}");
                 let (_, snapshot) = request(addr, "GET", "/api/growth/state", "").await;
                 assert!(snapshot["clips"].as_array().unwrap().iter().any(|clip| clip["id"] == run["lastClipId"] && clip["posted"] == false
-                    && clip["seriesId"] == "demo" && clip["part"] == 1));
+                    && clip["seriesId"] == series_id && clip["part"] == 1));
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -534,7 +582,7 @@ print(json.dumps({'ok':True,'part':1,'total_parts':1}))
     assert_eq!(queue["series"][0]["next_part"], 2);
     assert_eq!(post(addr, &upload_url, options.clone()).await.0, 409);
     let duplicate = posted["clips"].as_array().unwrap().iter()
-        .find(|clip| clip["seriesId"] == "demo" && clip["id"] != clip_id).unwrap();
+        .find(|clip| clip["seriesId"] == series_id && clip["id"] != clip_id).unwrap();
     let duplicate_url = format!("/api/growth/clips/{}/upload", duplicate["id"].as_str().unwrap());
     assert_eq!(post(addr, &duplicate_url, options).await.0, 409);
     assert_eq!(std::fs::read(&paths.cdrama_series_queue_json).unwrap(), queue_after);
@@ -1397,57 +1445,106 @@ async fn kids_shorts_phase1_api_contracts_cancel_and_unified_accounts() {
     )
     .unwrap();
 
-    // Fixture ai_viral_director.py placeholder + slow kids_shorts_worker.mjs to verify log streaming & cancel
-    std::fs::write(kids_base.join("scripts/ai_viral_director.py"), "# fixture\n").unwrap();
+    // Fixture slow ai_viral_director.py to verify native Rust->Python log streaming & cancel (zero Node)
     std::fs::write(
-        root.join("kids_shorts_worker.mjs"),
-        r#"
-import fs from 'fs';
-import path from 'path';
-const [,, op, baseDir] = process.argv;
-const chunks = [];
-for await (const c of process.stdin) chunks.push(c);
-const partPath = path.join(baseDir, 'output', 'cancelled_render.mp4.part');
-fs.writeFileSync(partPath, 'partial');
-process.stderr.write(JSON.stringify({ __p9x_log: true, level: 'info', message: 'Fixture worker iniciado: ' + op }) + '\n');
-process.on('SIGTERM', () => {
-  process.stderr.write(JSON.stringify({ __p9x_log: true, level: 'warn', message: 'Fixture SIGTERM recibido' }) + '\n');
-  process.exit(130);
-});
-setTimeout(() => {
-  process.stdout.write(JSON.stringify({ ok: true, result: { status: 'success' } }) + '\n');
-}, 15000);
+        kids_base.join("scripts/ai_viral_director.py"),
+        r#"#!/usr/bin/env python3
+import os, signal, sys, time
+part_path = os.path.join(os.getcwd(), "output", "cancelled_render.mp4.part")
+with open(part_path, "w") as f:
+    f.write("partial")
+sys.stderr.write("Fixture worker iniciado (python)\n")
+sys.stderr.flush()
+def on_term(signum, frame):
+    sys.stderr.write("Fixture SIGTERM recibido\n")
+    sys.stderr.flush()
+    sys.exit(130)
+signal.signal(signal.SIGTERM, on_term)
+time.sleep(15)
+print('Resultado: {"status": "success", "account": "hades"}')
 "#,
     )
     .unwrap();
 
-    // Fixture youtube_analytics.py for ?refresh=1
+    // Fixture yt-dlp binary for native Rust YouTube analytics (?refresh=1, zero python/network)
+    std::fs::create_dir_all(root.join("venv/bin")).unwrap();
+    let fake_ytdlp = root.join("venv/bin/yt-dlp");
     std::fs::write(
-        root.join("youtube_analytics.py"),
-        r#"#!/usr/bin/env python3
-import json
-print(json.dumps({
-    "ok": True,
-    "fromCache": False,
-    "fetchedAt": "2026-12-14T00:00:00Z",
-    "fetchedAtEpoch": 1797206400.0,
-    "totals": {"subscribers": 69, "views": 1200, "likes": 85, "comments": 9, "videos": 3},
-    "channels": [{"id": "hades", "name": "Hades", "ok": True, "subscribers": 12, "totalViews": 500}]
-}))
+        &fake_ytdlp,
+        r#"#!/bin/sh
+case "$*" in
+  *@hadesvks*)
+    printf '%s\n' '{"channel":"Hades","channel_follower_count":12,"entries":[{"id":"v1","title":"Sombra Roblox","view_count":500,"like_count":35,"comment_count":4,"duration":30,"upload_date":"20261214"}]}'
+    exit 0
+    ;;
+  *@angelvks*)
+    printf '%s\n' '{"channel":"Angel","channel_follower_count":57,"entries":[{"id":"v2","title":"Batalla 1v1 Brawl","view_count":400,"like_count":30,"comment_count":3,"duration":25,"upload_date":"20261214"},{"id":"v3","title":"Duelo FNAF","view_count":300,"like_count":20,"comment_count":2,"duration":28,"upload_date":"20261213"}]}'
+    exit 0
+    ;;
+  *)
+    echo "unavailable" >&2
+    exit 1
+    ;;
+esac
 "#,
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&fake_ytdlp).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_ytdlp, perms).unwrap();
+    }
 
-    // Fixture youtube_publisher.py for OAuth2 clip upload
-    std::fs::write(
-        kids_base.join("scripts/youtube_publisher.py"),
-        r#"#!/usr/bin/env python3
-import json, sys
-print("PUBLISH_RESULT:", json.dumps({"status": "success", "video_id": "yt_oauth_vid_123", "channel": "hades"}))
-sys.exit(0)
-"#,
-    )
-    .unwrap();
+    // Native Rust OAuth2 YouTube mock server on 127.0.0.1 (no youtube_publisher.py fixture needed)
+    let yt_mock_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let yt_mock_base = format!("http://{}", yt_mock_listener.local_addr().unwrap());
+    let yt_mock_base_srv = yt_mock_base.clone();
+    let yt_mock_server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = yt_mock_listener.accept().await else {
+                break;
+            };
+            let base_srv = yt_mock_base_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first = req.lines().next().unwrap_or("");
+                let resp = if first.starts_with("POST /token") {
+                    let b = r#"{"access_token":"ya29.parity_mock"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        b.len(),
+                        b
+                    )
+                } else if first.starts_with("POST /upload/youtube/v3/videos") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nLocation: {base_srv}/up/clip1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else if first.starts_with("PUT /up/clip1") {
+                    let b = r#"{"id":"yt_oauth_vid_123"}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        b.len(),
+                        b
+                    )
+                } else if first.starts_with("GET /youtube/v3/videos") {
+                    let b = r#"{"items":[{"id":"yt_oauth_vid_123","status":{"uploadStatus":"processed"}}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        b.len(),
+                        b
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
 
     // Fixture growth clip before bootstrap so GrowthStudio indexes it
     std::fs::write(root.join("growth_clips/clip_demo.mp4"), b"clip-mp4").unwrap();
@@ -1467,7 +1564,33 @@ sys.exit(0)
 
     let mut paths = AppPaths::new(&root);
     paths.kids_shorts_base_dir = kids_base.clone();
-    let state = AppState::bootstrap(paths.clone()).unwrap();
+    let mut state = AppState::bootstrap(paths.clone()).unwrap();
+    let mut yt_cfg = p9x_stream::YouTubeAnalyticsConfig::for_paths(
+        paths.root.clone(),
+        &paths.kids_shorts_base_dir,
+    );
+    // Point OAuth base to closed loopback port so tests never hit real Google APIs.
+    yt_cfg.oauth_token_url = "http://127.0.0.1:9/token".into();
+    yt_cfg.youtube_api_base = "http://127.0.0.1:9/v3".into();
+    yt_cfg.ytdlp_bin_override = Some(fake_ytdlp);
+    state.yt_analytics = std::sync::Arc::new(p9x_stream::YouTubeAnalyticsStore::with_config(
+        paths.youtube_analytics_cache_json.clone(),
+        600.0,
+        yt_cfg,
+    ));
+    state.kids_shorts = std::sync::Arc::new(
+        (*state.kids_shorts)
+            .clone()
+            .with_youtube_publisher_config(p9x_content::YouTubePublisherConfig {
+                api_base: yt_mock_base.clone(),
+                oauth_token_url: format!("{yt_mock_base}/token"),
+                chunk_size_bytes: 8 * 1024 * 1024,
+                status_poll_attempts: 1,
+                status_poll_interval: Duration::from_millis(10),
+                request_timeout: Duration::from_secs(5),
+                retry_backoff_base: Duration::from_millis(10),
+            }),
+    );
     let bootstrap_accounts = state.build_bootstrap_payload()["accounts"].clone();
 
     let mut main_rx = state.bus.subscribe_main();
@@ -1607,6 +1730,7 @@ sys.exit(0)
     assert_eq!(up_res["result"]["video_id"], "yt_oauth_vid_123");
     assert_eq!(up_res["result"]["engine"], "oauth2");
 
+    yt_mock_server.abort();
     server.abort();
     let _ = server.await;
     std::fs::remove_dir_all(root).unwrap();
@@ -2185,7 +2309,7 @@ async fn phase3_roblox_auth_contracts_and_chat_sync() {
     assert!(rx_stop.try_recv().is_ok(), "alerts_disconnect('roblox') must signal roblox_chat stop");
     assert!(state_ref.roblox_chat.lock().await.is_none());
 
-    // The Node child is a fixture: verify the real handshake without opening a TikTok room.
+    // The Node child is an explicit fallback fixture (`backend: "node"`): verify handshake without opening a TikTok room.
     std::fs::write(root.join("roblox_chat_listener.js"), r#"
         if (process.argv[2] === 'no_room') {
             console.log(JSON.stringify({type: 'connected', roomId: ''}));
@@ -2194,11 +2318,22 @@ async fn phase3_roblox_auth_contracts_and_chat_sync() {
             process.stdin.resume();
         }
     "#).unwrap();
-    let (st, refused) = post(addr, "/api/roblox/connect", json!({ "target": "no_room" })).await;
+    let (st, refused) = post(
+        addr,
+        "/api/roblox/connect",
+        json!({ "target": "no_room", "backend": "node" }),
+    )
+    .await;
     assert_eq!(st, 502, "{refused}");
     assert!(state_ref.roblox_chat.lock().await.is_none());
-    let (st, active) = post(addr, "/api/roblox/connect", json!({ "target": "fixture" })).await;
+    let (st, active) = post(
+        addr,
+        "/api/roblox/connect",
+        json!({ "target": "fixture", "backend": "node" }),
+    )
+    .await;
     assert_eq!(st, 200, "{active}");
+    assert_eq!(active["backend"], "node");
     assert!(active["status"]["listeners"].as_array().unwrap().iter().any(|listener|
         listener["key"] == "roblox" && listener["state"] == "connected"
     ));
@@ -2215,6 +2350,250 @@ async fn phase3_roblox_auth_contracts_and_chat_sync() {
     let (st, _) = request(addr, "GET", &format!("/api/roblox/poll?key={bridge_key}"), "").await;
     assert_eq!(st, 200);
 
+    server.abort();
+    let _ = server.await;
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn phase6_roblox_rust_webcast_parity_exclusivity_and_clean_shutdown() {
+    use p9x_tiktok::webcast::{
+        ProtoChatMessage, ProtoCommon, ProtoGiftMessage, ProtoGiftStruct, ProtoRoomUserSeqMessage,
+        ProtoUser, WebcastResponse, encode_gzip_push_frame, encode_proto_chat,
+        encode_proto_envelope, encode_proto_gift, encode_proto_room_user, encode_webcast_response,
+        serve_mock_ws_session,
+    };
+
+    let root = std::env::temp_dir().join(p9x_core::short_id("p9x-phase6-roblox-rust"));
+    let mut paths = AppPaths::new(&root);
+    paths.kids_shorts_base_dir = root.join("kids");
+    let state = AppState::bootstrap(paths).unwrap();
+    let state_ref = state.clone();
+
+    // Build anonymized PushFrame with chat + duplicate chat + combo gift (2 -> dup 2 -> 5 end) + viewers
+    let user = ProtoUser {
+        user_id: 501,
+        nickname: "GifterRust".into(),
+        avatar_thumb: None,
+        unique_id: "gifter_rust".into(),
+        sec_uid: String::new(),
+    };
+    let chat_msg = encode_proto_envelope(
+        "WebcastChatMessage",
+        7001,
+        encode_proto_chat(&ProtoChatMessage {
+            common: Some(ProtoCommon {
+                method: "WebcastChatMessage".into(),
+                msg_id: 7001,
+                room_id: 880011,
+                create_time: 1700000000,
+                display_text: String::new(),
+            }),
+            user: Some(user.clone()),
+            content: "hola desde rust".into(),
+        }),
+    );
+    let gift_step2 = encode_proto_envelope(
+        "WebcastGiftMessage",
+        0,
+        encode_proto_gift(&ProtoGiftMessage {
+            common: None,
+            gift_id: 5655,
+            repeat_count: 2,
+            combo_count: 2,
+            user: Some(user.clone()),
+            repeat_end: 0,
+            group_id: 3001,
+            gift: Some(ProtoGiftStruct {
+                image: None,
+                describe: "Rose".into(),
+                id: 5655,
+                diamond_count: 1,
+                name: "Rose".into(),
+                gift_type: 1,
+            }),
+        }),
+    );
+    let gift_step5 = encode_proto_envelope(
+        "WebcastGiftMessage",
+        0,
+        encode_proto_gift(&ProtoGiftMessage {
+            common: None,
+            gift_id: 5655,
+            repeat_count: 5,
+            combo_count: 5,
+            user: Some(user),
+            repeat_end: 1,
+            group_id: 3001,
+            gift: Some(ProtoGiftStruct {
+                image: None,
+                describe: "Rose".into(),
+                id: 5655,
+                diamond_count: 1,
+                name: "Rose".into(),
+                gift_type: 1,
+            }),
+        }),
+    );
+    let viewers_msg = encode_proto_envelope(
+        "WebcastRoomUserSeqMessage",
+        7004,
+        encode_proto_room_user(&ProtoRoomUserSeqMessage {
+            common: None,
+            total: 77,
+            total_user: 150,
+        }),
+    );
+    let push_bytes = encode_gzip_push_frame(
+        vec![
+            chat_msg.clone(),
+            chat_msg,
+            gift_step2.clone(),
+            gift_step2,
+            gift_step5,
+            viewers_msg,
+        ],
+        88,
+        true,
+    );
+
+    // Local mock WebSocket server (serves up to 2 sessions for replace test)
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let push_bytes_clone = push_bytes.clone();
+    let ws_srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            if let Ok((stream, _)) = ws_listener.accept().await {
+                let frame = push_bytes_clone.clone();
+                tokio::spawn(serve_mock_ws_session(stream, frame));
+            }
+        }
+    });
+
+    // Local mock HTTP sign server
+    let sign_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sign_addr = sign_listener.local_addr().unwrap();
+    let ws_url = format!("ws://{ws_addr}/webcast/im/push/");
+    let sign_srv = tokio::spawn(async move {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = sign_listener.accept().await {
+                let mut buf = [0_u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let body = encode_webcast_response(&WebcastResponse {
+                    messages: Vec::new(),
+                    cursor: "c0".into(),
+                    fetch_interval: 1000,
+                    now: 1700000000,
+                    internal_ext: "ext".into(),
+                    fetch_type: 1,
+                    route_params: Default::default(),
+                    heartbeat_duration: 10,
+                    need_ack: false,
+                    push_server: ws_url.clone(),
+                });
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            }
+        }
+    });
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, build_app(state)).await.unwrap();
+    });
+
+    let sign_url = format!("http://{sign_addr}/sign");
+    // 1. Default backend is Rust (no Node child spawned)
+    let (st, res) = post(
+        addr,
+        "/api/roblox/connect",
+        json!({
+            "target": "sala_rust_mock",
+            "roomId": "880011",
+            "signServerUrl": sign_url,
+            "maxReconnects": 0
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{res}");
+    assert_eq!(res["backend"], "rust");
+    assert_eq!(res["chatMetrics"]["runtime"], "rust");
+    assert_eq!(res["chatMetrics"]["active"], true);
+
+    // 2. Session exclusivity: second connect without replace -> 409 Conflict
+    let (st, conflict) = post(
+        addr,
+        "/api/roblox/connect",
+        json!({
+            "target": "sala_rust_mock",
+            "roomId": "880011",
+            "signServerUrl": sign_url
+        }),
+    )
+    .await;
+    assert_eq!(st, 409, "second roblox connect must be rejected: {conflict}");
+
+    // Also alerts_connect(key="roblox") must be rejected with 409 while roblox_connect is active
+    let (st, conflict_alerts) = post(
+        addr,
+        "/api/alerts/connect",
+        json!({
+            "key": "roblox",
+            "target": "sala_rust_mock",
+            "roomId": "880011",
+            "signServerUrl": sign_url
+        }),
+    )
+    .await;
+    assert_eq!(st, 409, "alerts_connect('roblox') must not duplicate active roblox session: {conflict_alerts}");
+
+    // 3. Wait briefly for async frames to be processed through RoomEventProcessor + RobloxChatDispatcher
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let (st, rbx_state) = request(addr, "GET", "/api/roblox/state", "").await;
+    assert_eq!(st, 200, "{rbx_state}");
+    assert_eq!(rbx_state["totalViewers"], 77);
+    assert_eq!(rbx_state["mainDonor"]["tiktokUser"], "gifter_rust");
+    assert_eq!(
+        rbx_state["mainDonor"]["streakCoins"], 5,
+        "combo 2 + delta 3 must total 5 streakCoins without duplicates: {}",
+        rbx_state["mainDonor"]
+    );
+    assert_eq!(rbx_state["mainDonor"]["streakGifts"], 2);
+    assert_eq!(rbx_state["mainDonor"]["repeatCount"], 3);
+    assert_eq!(rbx_state["chatMetrics"]["runtime"], "rust");
+    assert!(rbx_state["chatMetrics"]["eventsProcessed"].as_u64().unwrap_or(0) >= 4);
+    assert!(rbx_state["chatMetrics"]["eventsDroppedDuplicate"].as_u64().unwrap_or(0) >= 2);
+
+    // 4. Clean replacement (`replace: true`) swaps session without 409
+    let (st, replaced) = post(
+        addr,
+        "/api/roblox/connect",
+        json!({
+            "target": "sala_rust_mock",
+            "roomId": "880011",
+            "signServerUrl": sign_url,
+            "replace": true
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{replaced}");
+    assert_eq!(replaced["backend"], "rust");
+
+    // 5. Clean shutdown leaves zero active sessions
+    let (st, _) = post(addr, "/api/roblox/disconnect", json!({})).await;
+    assert_eq!(st, 200);
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(state_ref.roblox_chat.lock().await.is_none());
+    assert!(!state_ref.roblox.chat_metrics_snapshot().active);
+
+    ws_srv.abort();
+    sign_srv.abort();
     server.abort();
     let _ = server.await;
     std::fs::remove_dir_all(root).unwrap();

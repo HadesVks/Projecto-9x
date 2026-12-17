@@ -77,7 +77,7 @@ impl LlmClient {
             "stream": false
         });
         crate::resource_budget::global_resource_budget()
-            .measure_stage(
+            .measure_external_stage(
                 crate::resource_budget::WorkerStage::Llm,
                 format!("llm.chat:{model_name}"),
                 async move {

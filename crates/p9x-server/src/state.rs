@@ -22,7 +22,7 @@ use p9x_stealth::{
 };
 use p9x_stream::{
     ChannelMonitor, DailymotionScraper, DanceFeedControl, StreamConfig, StreamManager,
-    StreamPlatformHooks, YouTubeAnalyticsStore, YouTubeDiscoveryService,
+    StreamPlatformHooks, YouTubeAnalyticsConfig, YouTubeAnalyticsStore, YouTubeDiscoveryService,
 };
 use p9x_stream::engine::{BoxFuture, ResolvedStreamTarget};
 use p9x_tiktok::TikTokManager;
@@ -1061,9 +1061,10 @@ impl AppState {
             bus.clone(),
         ));
         let dailymotion = DailymotionScraper::new();
-        let yt_analytics = Arc::new(YouTubeAnalyticsStore::new(
+        let yt_analytics = Arc::new(YouTubeAnalyticsStore::with_config(
             paths.youtube_analytics_cache_json.clone(),
-            3600.0,
+            600.0,
+            YouTubeAnalyticsConfig::for_paths(paths.root.clone(), &paths.kids_shorts_base_dir),
         ));
 
         let alerts = AlertEngine::new(store.clone(), bus.clone());

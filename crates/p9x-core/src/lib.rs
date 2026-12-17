@@ -37,12 +37,14 @@ pub use rapidapi_quota::{
     SignerAdmissionDenied, SignerOpStats, SignerOperation, SignerPriority,
 };
 pub use resource_budget::{
-    HeavyRenderPermit, IsolatedCommandResult, IsolatedCommandSpec, IsolationMode, ProcessTreeGuard,
-    RenderQueueSnapshot, ResourceBudgetConfig, ResourceBudgetManager, ResourceBudgetSnapshot,
-    StageAggregate, StageMetricRecord, StageOutcome, WorkerStage, apply_worker_thread_env,
-    build_isolated_command, detect_user_systemd_scope_available, global_resource_budget,
-    is_pid_alive, run_isolated_command, run_isolated_command_with_manager, sample_pgroup_rss_kb,
-    terminate_process_group,
+    FailureReason, HeavyRenderPermit, IsolatedCommandResult, IsolatedCommandSpec, IsolationMode,
+    ProcessGroupSample, ProcessGroupSampler, ProcessGroupSamplerState, ProcessGroupSummary,
+    ProcessTreeGuard, RenderQueueSnapshot, ResourceBudgetConfig, ResourceBudgetManager,
+    ResourceBudgetSnapshot, StageAggregate, StageMetricRecord, StageOutcome, StageRuntimeAggregate,
+    WorkerRuntime, WorkerStage, apply_worker_thread_env, build_isolated_command,
+    detect_user_systemd_scope_available, dir_size_bytes, global_resource_budget, is_pid_alive,
+    run_isolated_command, run_isolated_command_with_manager, sample_pgroup_resources,
+    sample_pgroup_rss_kb, terminate_process_group,
 };
 pub use safety_monitor::{AccountSafetyEntry, SafetyMonitor, SafetyStateFile};
 pub use toolchain::{
@@ -61,7 +63,11 @@ pub use vtuber_store::{
     VTUBER_CLIP_STATES, VTUBER_CORE_CLIP_STATES, VtuberProfile, VtuberStore,
     sanitize_vtuber_profile_id,
 };
-pub use windows_launcher::build_windows_launcher_bat;
+pub use windows_launcher::{
+    DEFAULT_LAUNCHER_HOST, DEFAULT_LAUNCHER_PLACE_ID, DEFAULT_LAUNCHER_PORT, LauncherQuality,
+    WindowsLauncherOptions, build_windows_launcher_bat, render_windows_launcher_bat,
+    validate_batch_host, validate_place_id,
+};
 
 #[cfg(test)]
 mod tests {

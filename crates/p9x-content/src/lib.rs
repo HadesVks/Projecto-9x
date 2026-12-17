@@ -17,8 +17,12 @@ pub mod remotion_ai_engine;
 pub mod remotion_bridge;
 pub mod story;
 pub mod suspense;
+pub mod youtube_publisher;
 
-pub use cdrama::{CdramaEngine, CdramaHistoryFile, CdramaQueueFile, CdramaRenderResult, CdramaSeries};
+pub use cdrama::{
+    CdramaEngine, CdramaHistoryFile, CdramaIngestRequest, CdramaQueueFile, CdramaRenderOptions,
+    CdramaRenderResult, CdramaSeries,
+};
 pub use clip_dub_sfx::{
     ClipDubSfxOptions, ClipDubSfxResult, DEFAULT_DUB_VOICE, SfxPack, TranscriptSegment,
     build_dub_mix_filtergraph, build_dynamic_ass, build_final_audio_mix_filtergraph,
@@ -42,6 +46,9 @@ pub use growth::{
 pub use kids_shorts::{
     KIDS_SHORTS_CHANNELS, KIDS_SHORTS_DEFAULT_BASE_DIR, KIDS_SHORTS_TEMPLATES, KidsShortsBridge,
     KidsShortsSettings, KidsVideoItem, ScheduleSlot, YouTubeZendriverHook, default_kids_schedule,
+};
+pub use youtube_publisher::{
+    YouTubePublishRequest, YouTubePublisherConfig, publish_video_resumable,
 };
 pub use p9x_core;
 pub use remotion_ai_engine::{

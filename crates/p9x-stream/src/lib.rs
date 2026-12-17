@@ -23,7 +23,9 @@ pub use engine::{
     resolve_dance_style, validate_tiktok_policy_compliance,
 };
 pub use youtube_analytics::{
-    YouTubeAnalyticsSnapshot, YouTubeAnalyticsStore, YouTubeAnalyticsTotals, YouTubeChannelMetrics,
+    YouTubeAnalyticsConfig, YouTubeAnalyticsSnapshot, YouTubeAnalyticsStore,
+    YouTubeAnalyticsTotals, YouTubeChannelMetrics, compute_and_save_auto_tune, detect_franchise,
+    detect_template,
 };
 pub use youtube_scraper::{
     ChannelProbeOutcome, DiscoveryResponse, YouTubeDiscoveryMetricsSnapshot,

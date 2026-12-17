@@ -97,7 +97,7 @@ impl TtsClient {
         let url = format!("{}/synthesize", self.base_url);
         let req_clone = req.clone();
         crate::resource_budget::global_resource_budget()
-            .measure_stage(
+            .measure_external_stage(
                 crate::resource_budget::WorkerStage::Tts,
                 "tts.synthesize",
                 async move {
@@ -123,7 +123,7 @@ impl TtsClient {
         out_path: &std::path::Path,
     ) -> P9xResult<TtsSynthesizeResult> {
         crate::resource_budget::global_resource_budget()
-            .measure_stage(
+            .measure_external_stage(
                 crate::resource_budget::WorkerStage::Tts,
                 "tts.synthesize_to_file",
                 self.synthesize_to_file_inner(req, out_path),

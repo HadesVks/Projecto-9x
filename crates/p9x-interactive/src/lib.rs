@@ -19,7 +19,8 @@ pub use alerts::{
 pub use p9x_core;
 pub use roblox::{
     AvatarRgbaResponse, DANCE_MUSIC_STYLES, DanceMusicStyle, EXPULSION_EFFECTS, GiftDonationInput,
-    LIKE_MILESTONE_STEP, RobloxBridge, RobloxBridgeConfig, RobloxDonorState, RobloxIdentity,
+    LIKE_MILESTONE_STEP, RobloxBridge, RobloxBridgeConfig, RobloxChatDispatcher,
+    RobloxChatMetricsSnapshot, RobloxChatSessionTelemetry, RobloxDonorState, RobloxIdentity,
     RobloxLinkEntry, RobloxVerifyResult, SkinRatingSummary, StatueOwner, TrackAudioMeta,
     convert_image_to_rgba64, normalize_camera_preset, normalize_chat_trigger_mode,
     normalize_music_style, normalize_roblox_sound_id, normalize_roblox_username,

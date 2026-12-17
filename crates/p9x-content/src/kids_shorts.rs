@@ -8,10 +8,11 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use chrono::{DateTime, Local, Timelike, Utc};
 use p9x_core::{
-    AccountSafe, AppPaths, EventBus, IsolationMode, P9xError, P9xResult, ProcessTreeGuard,
-    PublicationLedger, PublicationState, StageMetricRecord, StageOutcome, WorkerStage,
-    apply_worker_thread_env, atomic_write_json, global_resource_budget, local_date_key,
-    mask_secret, parse_cookies_input, resolve_node_bin, terminate_process_group,
+    AccountSafe, AppPaths, EventBus, FailureReason, IsolationMode, P9xError, P9xResult,
+    ProcessGroupSampler, ProcessTreeGuard, PublicationLedger, StageMetricRecord,
+    StageOutcome, WorkerRuntime, WorkerStage, apply_worker_thread_env, atomic_write_json,
+    global_resource_budget, local_date_key, mask_secret, parse_cookies_input, resolve_python_bin,
+    terminate_process_group,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -466,7 +468,7 @@ struct InnerKids {
 #[derive(Clone)]
 pub struct KidsShortsBridge {
     pub base_dir: PathBuf,
-    worker_path: PathBuf,
+    production_timeout: Option<Duration>,
     worker_gate: Arc<tokio::sync::Mutex<()>>,
     trending_gate: Arc<tokio::sync::Mutex<()>>,
     pub zendriver_data_dir: PathBuf,
@@ -476,6 +478,7 @@ pub struct KidsShortsBridge {
     pub oauth_file: PathBuf,
     pub settings_file: PathBuf,
     pub trending_file: PathBuf,
+    yt_publisher_config: crate::youtube_publisher::YouTubePublisherConfig,
     bus: EventBus,
     http: reqwest::Client,
     zendriver_hook: Option<Arc<dyn YouTubeZendriverHook>>,
@@ -509,7 +512,7 @@ impl KidsShortsBridge {
 
         Self {
             base_dir,
-            worker_path: paths.root.join("kids_shorts_worker.mjs"),
+            production_timeout: None,
             worker_gate: Arc::new(tokio::sync::Mutex::new(())),
             trending_gate: Arc::new(tokio::sync::Mutex::new(())),
             zendriver_data_dir: paths.data_dir.clone(),
@@ -519,6 +522,7 @@ impl KidsShortsBridge {
             oauth_file,
             settings_file,
             trending_file,
+            yt_publisher_config: crate::youtube_publisher::YouTubePublisherConfig::default(),
             bus,
             http,
             zendriver_hook,
@@ -542,6 +546,19 @@ impl KidsShortsBridge {
 
     pub fn with_log_sink(mut self, sink: KidsLogSink) -> Self {
         self.log_sink = Some(sink);
+        self
+    }
+
+    pub fn with_production_timeout(mut self, timeout: Duration) -> Self {
+        self.production_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_youtube_publisher_config(
+        mut self,
+        cfg: crate::youtube_publisher::YouTubePublisherConfig,
+    ) -> Self {
+        self.yt_publisher_config = cfg;
         self
     }
 
@@ -1879,31 +1896,172 @@ impl KidsShortsBridge {
         out
     }
 
-    async fn run_publishing_worker(
+    fn resolve_python_executable(&self) -> P9xResult<PathBuf> {
+        resolve_python_bin(&self.base_dir)
+    }
+
+    fn resolve_production_timeout(&self) -> Duration {
+        if let Some(t) = self.production_timeout {
+            return t;
+        }
+        if let Ok(raw) = std::env::var("P9X_SHORTS_TIMEOUT_MS")
+            && let Ok(ms) = raw.trim().parse::<u64>()
+            && ms >= 60_000
+        {
+            return Duration::from_millis(ms.min(1_800_000));
+        }
+        Duration::from_secs(600)
+    }
+
+    fn resolve_output_video_path(&self, filename: &str) -> P9xResult<(String, PathBuf)> {
+        let raw = filename.trim();
+        if raw.contains('/') || raw.contains('\\') || raw.contains("..") {
+            return Err(P9xError::BadRequest("Nombre de video inválido.".into()));
+        }
+        let safe = Path::new(raw)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| *s == raw && s.ends_with(".mp4"))
+            .ok_or_else(|| P9xError::BadRequest("Nombre de video inválido.".into()))?;
+        let mp4 = self.output_dir.join(safe);
+        if std::fs::symlink_metadata(&mp4).is_err() {
+            return Err(P9xError::NotFound(
+                "Archivo MP4 no encontrado en output/.".into(),
+            ));
+        }
+        let verified = p9x_core::util::ensure_existing_path_within(&self.output_dir, &mp4)?;
+        Ok((safe.to_string(), verified))
+    }
+
+    fn parse_director_result(stdout: &str) -> Option<serde_json::Value> {
+        if let Some(idx) = stdout.rfind("Resultado:") {
+            let tail = stdout[idx + "Resultado:".len()..].trim();
+            if !tail.is_empty() {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(tail)
+                    && val.is_object()
+                {
+                    return Some(val);
+                }
+                let mut stream =
+                    serde_json::Deserializer::from_str(tail).into_iter::<serde_json::Value>();
+                if let Some(Ok(val)) = stream.next()
+                    && val.is_object()
+                {
+                    return Some(val);
+                }
+            }
+        }
+        for line in stdout.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('{')
+                && trimmed.ends_with('}')
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
+                && (val.get("status").is_some() || val.get("ok").is_some())
+            {
+                return Some(val);
+            }
+        }
+        None
+    }
+
+    fn snapshot_output_mp4s(&self) -> HashSet<String> {
+        let Ok(entries) = std::fs::read_dir(&self.output_dir) else {
+            return HashSet::new();
+        };
+        entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.ends_with(".mp4") {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    async fn run_single_director_production(
         &self,
-        action: &str,
-        payload: serde_json::Value,
+        account: &str,
+        template: &str,
+        character: &str,
+        no_upload: bool,
     ) -> P9xResult<serde_json::Value> {
         use std::process::Stdio;
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::io::{AsyncBufReadExt, BufReader};
 
-        let is_heavy_produce = action == "produce";
-        let _heavy_permit = if is_heavy_produce {
-            Some(global_resource_budget().acquire_heavy_render().await?)
+        let safe_acc = if self.is_valid_channel(account) {
+            account.trim().to_ascii_lowercase()
         } else {
-            None
+            "hades".to_string()
         };
-        let queue_wait_ms = _heavy_permit.as_ref().map_or(0, |p| p.queue_wait_ms);
-        let started = Instant::now();
-        let node_bin = resolve_node_bin().unwrap_or_else(|_| PathBuf::from("node"));
+        let scripts_dir = self.base_dir.join("scripts");
+        let director_script = scripts_dir.join("ai_viral_director.py");
+        if !director_script.is_file() {
+            return Err(P9xError::ServiceUnavailable(
+                "Motor de Shorts no disponible (falta ai_viral_director.py).".into(),
+            ));
+        }
 
-        let mut cmd = tokio::process::Command::new(&node_bin);
-        cmd.arg(&self.worker_path)
-            .arg(action)
-            .arg(&self.base_dir)
-            .arg(&self.zendriver_data_dir)
+        let mut args = vec![
+            director_script.to_string_lossy().to_string(),
+            "--account".to_string(),
+            safe_acc.clone(),
+        ];
+        if !template.is_empty() && KIDS_SHORTS_TEMPLATES.iter().any(|t| t.id == template) {
+            args.push("--template".to_string());
+            args.push(template.to_string());
+        }
+        if !character.is_empty() && self.get_all_characters().iter().any(|c| c.id == character) {
+            args.push("--character".to_string());
+            args.push(character.to_string());
+        }
+        if no_upload {
+            args.push("--no-upload".to_string());
+        }
+
+        let _heavy_permit = global_resource_budget().acquire_heavy_render().await?;
+        let queue_wait_ms = _heavy_permit.queue_wait_ms;
+
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.cancel_requested {
+                return Err(P9xError::BadRequest(
+                    "Producción cancelada por el usuario.".into(),
+                ));
+            }
+            inner.current_job = Some(serde_json::json!({
+                "account": safe_acc,
+                "template": if template.is_empty() { "auto" } else { template },
+                "character": if character.is_empty() { "auto" } else { character },
+                "noUpload": no_upload,
+                "startedAt": Utc::now().to_rfc3339(),
+            }));
+        }
+        self.push_log(
+            "info",
+            &format!(
+                "Produciendo Short para '{safe_acc}' (plantilla={}, personaje={}{})...",
+                if template.is_empty() { "auto" } else { template },
+                if character.is_empty() { "auto" } else { character },
+                if no_upload { ", solo local" } else { "" }
+            ),
+        );
+        self.emit_state();
+
+        let pre_mp4s = self.snapshot_output_mp4s();
+        let python_bin = self.resolve_python_executable()?;
+        let started = Instant::now();
+        let first_output_ms = Arc::new(AtomicU64::new(u64::MAX));
+
+        let mut cmd = tokio::process::Command::new(&python_bin);
+        cmd.args(&args)
+            .current_dir(&self.base_dir)
+            .env("PYTHONPATH", &scripts_dir)
+            .env("PYTHONUNBUFFERED", "1")
             .env("P9X_MANAGED_PGROUP", "1")
-            .stdin(Stdio::piped())
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -1916,33 +2074,34 @@ impl KidsShortsBridge {
             cmd.process_group(0);
         }
 
-        let mut child = cmd.spawn()?;
+        let mut child = cmd.spawn().map_err(|e| {
+            P9xError::ServiceUnavailable(format!("No se pudo lanzar ai_viral_director.py: {e}"))
+        })?;
         let child_pid = child.id();
-        let mut pg_guard = ProcessTreeGuard::new(child_pid, None);
-        if is_heavy_produce {
-            pg_guard = pg_guard.with_cancel_metric(
+        let sampler = child_pid.map(ProcessGroupSampler::start);
+        let mut pg_guard = ProcessTreeGuard::new(child_pid, None)
+            .with_cancel_metric(
                 global_resource_budget().clone(),
                 WorkerStage::Render,
                 "kids_shorts.produce".into(),
                 started,
                 queue_wait_ms,
                 IsolationMode::ProcessGroup,
-            );
+            )
+            .with_cancel_runtime(WorkerRuntime::Python);
+        if let Some(ref s) = sampler {
+            pg_guard = pg_guard.with_cancel_sampler(s.state());
         }
         {
             let mut g = self.inner.lock().unwrap();
             g.active_worker_pid = child_pid;
         }
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&serde_json::to_vec(&payload)?).await;
-            let _ = stdin.shutdown().await;
-        }
-
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
-        let log_bridge = self.clone();
+        let err_bridge = self.clone();
+        let err_first = first_output_ms.clone();
         let stderr_task = tokio::spawn(async move {
             let mut tail: Vec<String> = Vec::new();
             if let Some(err_stream) = stderr {
@@ -1952,28 +2111,19 @@ impl KidsShortsBridge {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed)
-                        && parsed.get("__p9x_log").and_then(|v| v.as_bool()) == Some(true)
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    let _ = err_first.compare_exchange(
+                        u64::MAX,
+                        elapsed,
+                        Ordering::SeqCst,
+                        Ordering::Relaxed,
+                    );
+                    if !(trimmed.starts_with('{')
+                        || trimmed.starts_with('}')
+                        || trimmed.starts_with('"'))
                     {
-                        let lvl = parsed
-                            .get("level")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("info");
-                        let msg = parsed
-                            .get("message")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("");
-                        log_bridge.push_log(lvl, msg);
-                        if !msg.is_empty() {
-                            tail.push(msg.to_string());
-                            if tail.len() > 8 {
-                                tail.remove(0);
-                            }
-                        }
-                        continue;
+                        err_bridge.push_log(infer_log_level(trimmed, "info"), trimmed);
                     }
-                    let lvl = infer_log_level(trimmed, "info");
-                    log_bridge.push_log(lvl, trimmed);
                     tail.push(trimmed.to_string());
                     if tail.len() > 8 {
                         tail.remove(0);
@@ -1984,140 +2134,525 @@ impl KidsShortsBridge {
         });
 
         let out_bridge = self.clone();
+        let out_first = first_output_ms.clone();
         let stdout_task = tokio::spawn(async move {
-            let mut last_json: Option<serde_json::Value> = None;
-            let mut raw_lines: Vec<String> = Vec::new();
+            let mut full_stdout = String::new();
+            let mut tail: Vec<String> = Vec::new();
             if let Some(out_stream) = stdout {
                 let mut lines = BufReader::new(out_stream).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
+                    let elapsed = started.elapsed().as_millis() as u64;
+                    let _ = out_first.compare_exchange(
+                        u64::MAX,
+                        elapsed,
+                        Ordering::SeqCst,
+                        Ordering::Relaxed,
+                    );
+                    full_stdout.push_str(&line);
+                    full_stdout.push('\n');
+                    if full_stdout.len() > 400_000 {
+                        let cut = full_stdout.len().saturating_sub(200_000);
+                        let safe_cut = full_stdout
+                            .char_indices()
+                            .find(|(i, _)| *i >= cut)
+                            .map(|(i, _)| i)
+                            .unwrap_or(0);
+                        full_stdout.drain(..safe_cut);
                     }
-                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed)
-                        && val.get("ok").is_some()
-                    {
-                        last_json = Some(val);
-                    } else {
-                        out_bridge.push_log(infer_log_level(trimmed, "info"), trimmed);
-                        raw_lines.push(trimmed.to_string());
-                        if raw_lines.len() > 8 {
-                            raw_lines.remove(0);
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() {
+                        if !(trimmed.starts_with('{')
+                            || trimmed.starts_with('}')
+                            || trimmed.starts_with('"'))
+                        {
+                            out_bridge.push_log(infer_log_level(trimmed, "info"), trimmed);
+                        }
+                        tail.push(trimmed.to_string());
+                        if tail.len() > 8 {
+                            tail.remove(0);
                         }
                     }
                 }
             }
-            (last_json, raw_lines)
+            (full_stdout, tail)
         });
 
-        let timeout_secs = if is_heavy_produce { 1800 } else { 300 };
-        let status = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await
-        {
+        let timeout = self.resolve_production_timeout();
+        let timeout_secs = timeout.as_secs().max(1);
+        let status = match tokio::time::timeout(timeout, child.wait()).await {
             Ok(res) => res?,
             Err(_) => {
+                let sampled = sampler.map(ProcessGroupSampler::finish).unwrap_or_default();
                 pg_guard.terminate_now();
                 let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                if is_heavy_produce {
-                    global_resource_budget().record_metric(StageMetricRecord {
-                        timestamp: Utc::now().to_rfc3339(),
-                        stage: WorkerStage::Render,
-                        job_name: "kids_shorts.produce".into(),
-                        duration_ms: started.elapsed().as_millis() as u64,
-                        queue_wait_ms,
-                        peak_rss_kb: None,
-                        exit_code: None,
-                        outcome: StageOutcome::Timeout,
-                        isolation_mode: IsolationMode::ProcessGroup,
-                        reason: Some(format!("timeout_{timeout_secs}s")),
-                    });
-                }
+                let ttfo = first_output_ms.load(Ordering::SeqCst);
+                global_resource_budget().record_metric(StageMetricRecord {
+                    timestamp: Utc::now().to_rfc3339(),
+                    stage: WorkerStage::Render,
+                    runtime: WorkerRuntime::Python,
+                    job_name: "kids_shorts.produce".into(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    queue_wait_ms,
+                    time_to_first_output_ms: (ttfo != u64::MAX).then_some(ttfo),
+                    external_wait_ms: 0,
+                    cpu_user_ms: sampled.cpu_user_ms,
+                    cpu_sys_ms: sampled.cpu_sys_ms,
+                    peak_rss_kb: sampled.peak_rss_kb,
+                    peak_pss_kb: sampled.peak_pss_kb,
+                    temp_bytes: None,
+                    media_duration_ms: None,
+                    rtf: None,
+                    exit_code: None,
+                    outcome: StageOutcome::Timeout,
+                    failure_reason: FailureReason::Timeout,
+                    isolation_mode: IsolationMode::ProcessGroup,
+                    reason: Some(format!("timeout_{timeout_secs}s")),
+                });
                 {
                     let mut g = self.inner.lock().unwrap();
                     if g.active_worker_pid == child_pid {
                         g.active_worker_pid = None;
                     }
                 }
+                self.push_log(
+                    "error",
+                    &format!("Timeout de producción ({timeout_secs}s) alcanzado; grupo de procesos detenido."),
+                );
                 return Err(P9xError::ServiceUnavailable(format!(
-                    "kids_shorts worker ({action}) excedió el timeout de {timeout_secs}s"
+                    "Error en motor Kids Shorts (timeout {timeout_secs}s)"
                 )));
             }
         };
+
+        let sampled = sampler.map(ProcessGroupSampler::finish).unwrap_or_default();
         if let Some(pid) = child_pid {
-            // Ensure no descendant (python3/ffmpeg) remains alive in the worker's process group.
             terminate_process_group(pid, None);
         }
         pg_guard.disarm();
-        if is_heavy_produce {
-            global_resource_budget().record_metric(StageMetricRecord {
-                timestamp: Utc::now().to_rfc3339(),
-                stage: WorkerStage::Render,
-                job_name: "kids_shorts.produce".into(),
-                duration_ms: started.elapsed().as_millis() as u64,
-                queue_wait_ms,
-                peak_rss_kb: None,
-                exit_code: status.code(),
-                outcome: if status.success() {
-                    StageOutcome::Ok
-                } else {
-                    StageOutcome::Failed
-                },
-                isolation_mode: IsolationMode::ProcessGroup,
-                reason: if status.success() {
-                    None
-                } else {
-                    Some(format!("exit_{:?}", status.code()))
-                },
-            });
-        }
-        let stderr_tail = stderr_task.await.unwrap_or_default();
-        let (last_json, stdout_tail) = stdout_task.await.unwrap_or((None, Vec::new()));
 
-        {
+        let was_cancelled = {
             let mut g = self.inner.lock().unwrap();
             if g.active_worker_pid == child_pid {
                 g.active_worker_pid = None;
             }
+            g.cancel_requested
+        };
+
+        let ttfo = first_output_ms.load(Ordering::SeqCst);
+        let outcome = if was_cancelled {
+            StageOutcome::Cancelled
+        } else if status.success() {
+            StageOutcome::Ok
+        } else {
+            StageOutcome::Failed
+        };
+        let failure_reason = if was_cancelled {
+            FailureReason::Cancelled
+        } else if status.success() {
+            FailureReason::Completed
+        } else {
+            FailureReason::NonzeroExit
+        };
+        global_resource_budget().record_metric(StageMetricRecord {
+            timestamp: Utc::now().to_rfc3339(),
+            stage: WorkerStage::Render,
+            runtime: WorkerRuntime::Python,
+            job_name: "kids_shorts.produce".into(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            queue_wait_ms,
+            time_to_first_output_ms: (ttfo != u64::MAX).then_some(ttfo),
+            external_wait_ms: 0,
+            cpu_user_ms: sampled.cpu_user_ms,
+            cpu_sys_ms: sampled.cpu_sys_ms,
+            peak_rss_kb: sampled.peak_rss_kb,
+            peak_pss_kb: sampled.peak_pss_kb,
+            temp_bytes: None,
+            media_duration_ms: None,
+            rtf: None,
+            exit_code: status.code(),
+            outcome,
+            failure_reason,
+            isolation_mode: IsolationMode::ProcessGroup,
+            reason: if status.success() {
+                None
+            } else if was_cancelled {
+                Some("cancelled".into())
+            } else {
+                Some(format!("exit_{:?}", status.code()))
+            },
+        });
+
+        let stderr_tail = stderr_task.await.unwrap_or_default();
+        let (full_stdout, stdout_tail) = stdout_task.await.unwrap_or_default();
+
+        if was_cancelled {
+            return Err(P9xError::BadRequest(
+                "Producción cancelada por el usuario.".into(),
+            ));
         }
 
-        if let Some(response) = last_json {
-            if status.success() && response["ok"] == true {
-                return Ok(response["result"].clone());
+        let post_mp4s = self.snapshot_output_mp4s();
+        let mut new_mp4s: Vec<String> = post_mp4s.difference(&pre_mp4s).cloned().collect();
+        new_mp4s.sort();
+
+        if !status.success() {
+            let tail = if !stderr_tail.is_empty() {
+                stderr_tail.join(" | ")
+            } else {
+                stdout_tail.join(" | ")
+            };
+            if let Some(mp4_name) = new_mp4s.first() {
+                // Preserve rendered MP4 and mark uncertain/interrupted instead of discarding it.
+                let err_msg = format!(
+                    "Motor Kids Shorts terminó abruptamente (exit {:?}) tras generar {mp4_name}; MP4 preservado.",
+                    status.code()
+                );
+                self.push_log("warn", &err_msg);
+                return Ok(serde_json::json!({
+                    "status": "uncertain",
+                    "account": safe_acc,
+                    "filename": mp4_name,
+                    "preservedMp4": true,
+                    "error": if tail.is_empty() { err_msg } else { format!("{err_msg} ({tail})") },
+                }));
             }
-            let err_msg = response["error"]
+            let detail = if tail.is_empty() {
+                format!("exit {:?}", status.code())
+            } else {
+                tail.chars().take(260).collect()
+            };
+            return Err(P9xError::BadGateway(format!(
+                "Error en motor Kids Shorts (exit {:?}): {detail}",
+                status.code()
+            )));
+        }
+
+        if let Some(parsed) = Self::parse_director_result(&full_stdout) {
+            return Ok(parsed);
+        }
+
+        // Exit 0 without valid JSON payload: never emit a false success when output is ambiguous/truncated.
+        let preserved = new_mp4s.first().cloned();
+        let msg = if let Some(ref mp4_name) = preserved {
+            format!(
+                "Salida JSON ambigua o truncada de ai_viral_director.py tras generar {mp4_name}; MP4 preservado sin confirmar publicación."
+            )
+        } else {
+            "Salida JSON ambigua o truncada de ai_viral_director.py; resultado no confirmado.".into()
+        };
+        self.push_log("warn", &msg);
+        Ok(serde_json::json!({
+            "status": "uncertain",
+            "account": safe_acc,
+            "filename": preserved,
+            "preservedMp4": preserved.is_some(),
+            "error": msg,
+        }))
+    }
+
+    async fn run_production_queue(&self, payload: serde_json::Value) -> P9xResult<serde_json::Value> {
+        let req_acc = payload["account"]
+            .as_str()
+            .unwrap_or("rotate")
+            .trim()
+            .to_ascii_lowercase();
+        let template = payload["template"].as_str().unwrap_or("").trim().to_string();
+        let character = payload["character"]
+            .as_str()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let no_upload = match payload.get("noUpload").and_then(|v| v.as_bool()) {
+            Some(explicit) => explicit,
+            None => !self.inner.lock().unwrap().settings.auto_upload,
+        };
+
+        let queue: Vec<String> = match req_acc.as_str() {
+            "all" => KIDS_SHORTS_CHANNELS
+                .iter()
+                .map(|c| c.id.to_string())
+                .collect(),
+            "rotate" => vec![self.get_next_rotation_account(&self.parse_history_entries())],
+            other => vec![other.to_string()],
+        };
+
+        let mut last_result = serde_json::json!({
+            "status": "error",
+            "error": "Cola de producción vacía.",
+        });
+        let mut produced_count = 0usize;
+
+        for acc in &queue {
+            if self.inner.lock().unwrap().cancel_requested {
+                return Err(P9xError::BadRequest(
+                    "Producción cancelada por el usuario.".into(),
+                ));
+            }
+            let mut res = self
+                .run_single_director_production(acc, &template, &character, no_upload)
+                .await?;
+            if let Some(obj) = res.as_object_mut() {
+                obj.insert("finishedAt".into(), serde_json::json!(Utc::now().to_rfc3339()));
+            }
+            {
+                let mut inner = self.inner.lock().unwrap();
+                inner.last_result = Some(res.clone());
+            }
+            last_result = res;
+            produced_count += 1;
+            self.emit_state();
+        }
+
+        let final_status = last_result["status"].as_str().unwrap_or("");
+        if final_status == "uncertain" {
+            self.push_log(
+                "warn",
+                "Producción finalizada con resultado incierto; revisa el MP4 antes de republicar.",
+            );
+        } else {
+            self.push_log(
+                "ok",
+                &format!(
+                    "Producción finalizada ({produced_count} Short{}).",
+                    if produced_count == 1 { "" } else { "s" }
+                ),
+            );
+        }
+        Ok(last_result)
+    }
+
+    pub async fn upload_video(&self, payload: serde_json::Value) -> P9xResult<serde_json::Value> {
+        let filename = payload["filename"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| P9xError::BadRequest("Falta filename para subir video.".into()))?;
+        let (safe_name, abs_path) = self.resolve_output_video_path(filename)?;
+        let account = payload["account"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("hades");
+        let safe_acc = if self.is_valid_channel(account) {
+            account.to_ascii_lowercase()
+        } else {
+            "hades".to_string()
+        };
+        let title = payload["title"].as_str().unwrap_or("").trim();
+        let description = payload["description"].as_str().unwrap_or("").trim();
+        let pinned_comment = payload["pinnedComment"].as_str().unwrap_or("").trim();
+        let privacy = payload["privacy"].as_str().unwrap_or("public");
+        let tags: Vec<String> = match payload.get("tags") {
+            Some(serde_json::Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                .map(ToOwned::to_owned)
+                .collect(),
+            Some(serde_json::Value::String(s)) => s
+                .split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(ToOwned::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        let meta_path = self.output_dir.join(format!("{safe_name}.meta.json"));
+        let meta_opt = meta_path.is_file().then_some(meta_path.as_path());
+        let (sha, _) = PublicationLedger::sha256_file(&abs_path)?;
+        let idempotency_key = format!("yt:{safe_acc}:{}", &sha[..16]);
+
+        let result = self
+            .upload_external_mp4_via_oauth_internal(
+                &abs_path,
+                &safe_acc,
+                title,
+                description,
+                &tags,
+                privacy,
+                &idempotency_key,
+                if pinned_comment.is_empty() {
+                    None
+                } else {
+                    Some(pinned_comment)
+                },
+                meta_opt,
+            )
+            .await?;
+
+        // Update sidecar .meta.json atomically while preserving the MP4 on disk.
+        let mut cur_meta = std::fs::read_to_string(&meta_path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .filter(|v| v.is_object())
+            .unwrap_or_else(|| serde_json::json!({}));
+        if let Some(obj) = cur_meta.as_object_mut() {
+            if !title.is_empty() {
+                obj.insert(
+                    "title".into(),
+                    serde_json::json!(title.chars().take(100).collect::<String>()),
+                );
+            }
+            if !description.is_empty() {
+                obj.insert(
+                    "description".into(),
+                    serde_json::json!(description.chars().take(4000).collect::<String>()),
+                );
+            }
+            let st = result["status"].as_str().unwrap_or("error");
+            obj.insert("upload_status".into(), serde_json::json!(st));
+            if let Some(vid) = result["video_id"].as_str().filter(|s| !s.is_empty()) {
+                obj.insert("youtube_video_id".into(), serde_json::json!(vid));
+            }
+            obj.insert("uploaded_channel".into(), serde_json::json!(safe_acc));
+            obj.insert(
+                "uploaded_at".into(),
+                serde_json::json!(Utc::now().to_rfc3339()),
+            );
+            let _ = atomic_write_json(&meta_path, &cur_meta, None);
+        }
+
+        self.emit_state();
+        let status = result["status"].as_str().unwrap_or("error");
+        if status != "success" && status != "simulated" {
+            let err_msg = result["error"]
                 .as_str()
                 .filter(|s| !s.trim().is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| {
-                    let tail = if !stderr_tail.is_empty() {
-                        stderr_tail.join(" | ")
-                    } else {
-                        stdout_tail.join(" | ")
-                    };
-                    if tail.is_empty() {
-                        "La operación de Shorts falló.".to_owned()
-                    } else {
-                        tail
-                    }
-                });
-            return Err(P9xError::BadRequest(err_msg));
+                .unwrap_or("YouTube no completó la publicación.");
+            if status == "uncertain" {
+                return Err(P9xError::BadGateway(format!(
+                    "Publicación en estado incierto (MP4 preservado): {err_msg}"
+                )));
+            }
+            return Err(P9xError::BadRequest(err_msg.to_string()));
+        }
+        Ok(result)
+    }
+
+    pub async fn upload_pending_simulated(
+        &self,
+        payload: serde_json::Value,
+    ) -> P9xResult<serde_json::Value> {
+        let max_count = payload["maxCount"]
+            .as_u64()
+            .unwrap_or(6)
+            .clamp(1, 12) as usize;
+        let videos: Vec<KidsVideoItem> = self.list_output_videos().into_iter().take(40).collect();
+        let channel_map: HashMap<String, serde_json::Value> = self
+            .get_oauth_summary()
+            .into_iter()
+            .filter_map(|c| {
+                let id = c["id"].as_str()?.to_ascii_lowercase();
+                Some((id, c))
+            })
+            .collect();
+
+        let all_pending: Vec<KidsVideoItem> = videos
+            .into_iter()
+            .filter(|v| {
+                let st = v.status.to_ascii_lowercase();
+                matches!(
+                    st.as_str(),
+                    "simulated" | "oauth_expired" | "local_only" | "quota_exceeded"
+                ) || v.youtube_video_id.starts_with("simulated")
+                    || v.youtube_video_id.starts_with("oauth_expired")
+            })
+            .collect();
+
+        if all_pending.is_empty() {
+            return Ok(serde_json::json!({
+                "ok": true,
+                "uploaded": 0,
+                "failed": 0,
+                "skipped": 0,
+                "items": [],
+                "message": "No hay Shorts pendientes por subir.",
+            }));
         }
 
-        let tail = if !stderr_tail.is_empty() {
-            stderr_tail.join(" | ")
-        } else {
-            stdout_tail.join(" | ")
-        };
-        if tail.is_empty() {
-            Err(P9xError::Internal(
-                "El motor de Shorts no devolvió un resultado.".into(),
-            ))
-        } else {
-            Err(P9xError::BadRequest(tail))
+        let mut ready = Vec::new();
+        let mut skipped_items = Vec::new();
+        for v in all_pending {
+            let acc = if v.account.trim().is_empty() {
+                "hades".to_string()
+            } else {
+                v.account.to_ascii_lowercase()
+            };
+            if let Some(ch) = channel_map.get(&acc)
+                && ch["canUpload"].as_bool() == Some(false)
+            {
+                let err_msg = if ch["oauthExpired"].as_bool() == Some(true) {
+                    format!("Canal '{acc}' con OAuth expirado y sin cookies Zendriver.")
+                } else {
+                    format!("Canal '{acc}' sin OAuth ni cookies Zendriver.")
+                };
+                skipped_items.push(serde_json::json!({
+                    "filename": v.filename,
+                    "account": acc,
+                    "status": "skipped_auth",
+                    "error": err_msg,
+                }));
+            } else {
+                ready.push(v);
+            }
         }
+
+        let mut items = skipped_items.clone();
+        let mut uploaded = 0usize;
+        let mut failed = 0usize;
+        for v in ready.into_iter().take(max_count) {
+            let acc = if v.account.trim().is_empty() {
+                "hades".to_string()
+            } else {
+                v.account.clone()
+            };
+            match self
+                .upload_video(serde_json::json!({
+                    "filename": v.filename,
+                    "account": acc,
+                    "title": v.title,
+                }))
+                .await
+            {
+                Ok(res) => {
+                    let st = res["status"].as_str().unwrap_or("error");
+                    if st == "success" {
+                        uploaded += 1;
+                    } else {
+                        failed += 1;
+                    }
+                    items.push(serde_json::json!({
+                        "filename": v.filename,
+                        "account": acc,
+                        "status": st,
+                        "videoId": res["video_id"].as_str().unwrap_or(""),
+                        "error": res["error"].as_str().unwrap_or(""),
+                    }));
+                }
+                Err(err) => {
+                    failed += 1;
+                    items.push(serde_json::json!({
+                        "filename": v.filename,
+                        "account": acc,
+                        "status": "error",
+                        "error": err.to_string(),
+                    }));
+                }
+            }
+        }
+
+        self.emit_state();
+        Ok(serde_json::json!({
+            "ok": uploaded > 0 || (failed == 0 && skipped_items.is_empty()),
+            "uploaded": uploaded,
+            "failed": failed,
+            "skipped": skipped_items.len(),
+            "items": items,
+        }))
     }
 
     pub fn publishing_available(&self) -> bool {
-        self.worker_path.is_file() && self.base_dir.join("scripts/ai_viral_director.py").is_file()
+        self.base_dir.join("scripts/ai_viral_director.py").is_file()
     }
 
     pub fn start_production(&self, payload: serde_json::Value) -> P9xResult<serde_json::Value> {
@@ -2152,7 +2687,7 @@ impl KidsShortsBridge {
         let bridge = self.clone();
         tokio::spawn(async move {
             let _gate = gate;
-            let result = bridge.run_publishing_worker("produce", payload).await;
+            let result = bridge.run_production_queue(payload).await;
             let was_cancelled = {
                 let inner = bridge.inner.lock().unwrap();
                 inner.cancel_requested
@@ -2250,18 +2785,23 @@ impl KidsShortsBridge {
     }
 
     pub async fn publish_existing(&self, action: &str, payload: serde_json::Value) -> P9xResult<serde_json::Value> {
-        if !self.publishing_available() {
-            return Err(P9xError::ServiceUnavailable("Motor de Shorts no disponible.".into()));
-        }
         let _gate = self.worker_gate.try_lock()
             .map_err(|_| P9xError::Conflict("Ya hay una operación de Shorts en curso.".into()))?;
-        let result = self.run_publishing_worker(action, payload).await?;
+        let result = match action {
+            "upload" => self.upload_video(payload).await?,
+            "pending" => self.upload_pending_simulated(payload).await?,
+            other => {
+                return Err(P9xError::BadRequest(format!(
+                    "Operación de Shorts desconocida: '{other}'."
+                )));
+            }
+        };
         self.emit_state();
         Ok(result)
     }
 
-    /// Attempts to upload an external MP4 via `youtube_publisher.py` (OAuth2 Data API v3)
-    /// using the durable `PublicationLedger` for idempotency and recovery.
+    /// Attempts to upload an external MP4 directly in Rust via YouTube Data API v3
+    /// resumable OAuth2 upload, backed by the durable `PublicationLedger`.
     pub async fn upload_external_mp4_via_oauth(
         &self,
         video_path: &Path,
@@ -2296,173 +2836,64 @@ impl KidsShortsBridge {
         privacy: &str,
         idempotency_key: &str,
     ) -> P9xResult<serde_json::Value> {
+        self.upload_external_mp4_via_oauth_internal(
+            video_path,
+            account,
+            title,
+            description,
+            tags,
+            privacy,
+            idempotency_key,
+            None,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_external_mp4_via_oauth_internal(
+        &self,
+        video_path: &Path,
+        account: &str,
+        title: &str,
+        description: &str,
+        tags: &[String],
+        privacy: &str,
+        idempotency_key: &str,
+        pinned_comment: Option<&str>,
+        meta_file: Option<&Path>,
+    ) -> P9xResult<serde_json::Value> {
         let cid = account.trim().to_ascii_lowercase();
         if !self.is_valid_channel(&cid) {
             return Err(P9xError::BadRequest("Canal YouTube inválido.".into()));
         }
-        let scripts_dir = self.base_dir.join("scripts");
-        let pub_script = scripts_dir.join("youtube_publisher.py");
-        if !pub_script.is_file() {
-            return Err(P9xError::FailedDependency(
-                "No se encontró youtube_publisher.py para publicación OAuth2.".into(),
-            ));
-        }
-
-        let ledger = PublicationLedger::new(self.zendriver_data_dir.join("publication_ledger.json"));
-        let rec = ledger.ensure_rendered("youtube", &cid, idempotency_key, video_path, None, None)?;
-
-        // Idempotent fast-path: already confirmed with a real remote video_id
-        if rec.state == PublicationState::Confirmed
-            && let Some(ref vid) = rec.remote_id
-            && !vid.trim().is_empty()
-        {
-            return Ok(serde_json::json!({
-                "status": "success",
-                "state": "confirmed",
-                "video_id": vid,
-                "channel": cid,
-                "idempotent": true,
-            }));
-        }
-
-        let safe_privacy = match privacy {
-            "unlisted" | "private" => privacy,
-            _ => "public",
-        };
-        let yt_state_file = self.zendriver_data_dir.join("youtube_publish_state.json");
-        let mut args = vec![
-            pub_script.to_string_lossy().to_string(),
-            "--video".into(),
-            video_path.to_string_lossy().to_string(),
-            "--account".into(),
-            cid.clone(),
-            "--privacy".into(),
-            safe_privacy.into(),
-            "--idempotency-key".into(),
-            idempotency_key.to_string(),
-            "--state-file".into(),
-            yt_state_file.to_string_lossy().to_string(),
-        ];
-        if !title.trim().is_empty() {
-            args.push("--title".into());
-            args.push(title.chars().take(100).collect());
-        }
-        if !description.trim().is_empty() {
-            args.push("--description".into());
-            args.push(description.chars().take(4000).collect());
-        }
-        if !tags.is_empty() {
-            args.push("--tags".into());
-            args.push(tags.join(","));
-        }
-
-        if rec.state == PublicationState::Rendered {
-            ledger.mark_sent("youtube", &cid, idempotency_key, None, None, 0, false)?;
-        }
-
-        let output = match tokio::time::timeout(
-            Duration::from_secs(240),
-            tokio::process::Command::new("/usr/bin/python3")
-                .args(&args)
-                .current_dir(&self.base_dir)
-                .env("PYTHONPATH", &scripts_dir)
-                .kill_on_drop(true)
-                .output(),
+        let parsed = crate::youtube_publisher::publish_video_resumable(
+            &self.http,
+            &self.yt_publisher_config,
+            crate::youtube_publisher::YouTubePublishRequest {
+                video_path,
+                account_id: &cid,
+                title,
+                description,
+                tags,
+                privacy,
+                idempotency_key,
+                pinned_comment,
+                meta_file,
+                oauth_file: &self.oauth_file,
+                ledger_path: self.zendriver_data_dir.join("publication_ledger.json"),
+            },
         )
-        .await
-        {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => {
-                let _ = ledger.mark_uncertain(
-                    "youtube",
-                    &cid,
-                    idempotency_key,
-                    format!("No se pudo ejecutar youtube_publisher.py: {e}"),
-                    rec.upload_uri.clone(),
-                    rec.upload_session_id.clone(),
-                );
-                return Err(P9xError::ServiceUnavailable(format!(
-                    "No se pudo ejecutar youtube_publisher.py: {e}"
-                )));
-            }
-            Err(_) => {
-                let _ = ledger.mark_uncertain(
-                    "youtube",
-                    &cid,
-                    idempotency_key,
-                    "Timeout ejecutando youtube_publisher.py",
-                    rec.upload_uri.clone(),
-                    rec.upload_session_id.clone(),
-                );
-                return Err(P9xError::ServiceUnavailable(
-                    "La subida OAuth2 a YouTube excedió el tiempo permitido (estado incierto conservado).".into(),
-                ));
-            }
-        };
+        .await?;
 
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let Some(idx) = combined.rfind("PUBLISH_RESULT:") else {
-            let _ = ledger.mark_uncertain(
-                "youtube",
-                &cid,
-                idempotency_key,
-                "youtube_publisher.py terminó sin PUBLISH_RESULT",
-                rec.upload_uri.clone(),
-                rec.upload_session_id.clone(),
-            );
-            return Err(P9xError::BadGateway(
-                "youtube_publisher.py no devolvió PUBLISH_RESULT (estado incierto conservado).".into(),
-            ));
-        };
-        let json_line = combined[idx + "PUBLISH_RESULT:".len()..]
-            .trim()
-            .lines()
-            .next()
-            .unwrap_or_default();
-        let parsed: serde_json::Value = serde_json::from_str(json_line).map_err(|_| {
-            let _ = ledger.mark_uncertain(
-                "youtube",
-                &cid,
-                idempotency_key,
-                "PUBLISH_RESULT devolvió JSON inválido",
-                rec.upload_uri.clone(),
-                rec.upload_session_id.clone(),
-            );
-            P9xError::BadGateway("PUBLISH_RESULT devolvió JSON inválido.".into())
-        })?;
         let st = parsed["status"].as_str().unwrap_or("error");
         let vid = parsed["video_id"].as_str().unwrap_or("").trim();
-        let upload_uri = parsed["upload_uri"].as_str().map(ToString::to_string);
-        let provider_st = parsed["provider_status"].as_str().map(ToString::to_string);
-
-        match st {
-            "success" if !vid.is_empty() && !vid.starts_with("simulated_") && !vid.starts_with("oauth_expired_") => {
-                ledger.mark_confirmed("youtube", &cid, idempotency_key, vid.to_string(), provider_st)?;
-            }
-            "processing" => {
-                ledger.mark_processing(
-                    "youtube",
-                    &cid,
-                    idempotency_key,
-                    if vid.is_empty() { None } else { Some(vid.to_string()) },
-                    provider_st,
-                )?;
-            }
-            "uncertain" => {
-                let reason = parsed["error"].as_str().unwrap_or("Respuesta incierta de YouTube");
-                ledger.mark_uncertain("youtube", &cid, idempotency_key, reason, upload_uri, None)?;
-            }
-            "error" | "oauth_expired" | "quota_exceeded" => {
-                let reason = parsed["error"].as_str().unwrap_or(st);
-                ledger.mark_rejected("youtube", &cid, idempotency_key, reason)?;
-            }
-            _ => {}
+        if let Some(warn) = parsed["comment_warning"].as_str().filter(|s| !s.is_empty()) {
+            self.push_log(
+                "warn",
+                &format!("Comentario inicial no publicado en {vid} ({cid}): {warn}"),
+            );
         }
-
         let log_lvl = if st == "success" {
             "ok"
         } else if matches!(st, "simulated" | "processing" | "uncertain") {
@@ -2590,6 +3021,8 @@ impl KidsShortsBridge {
         self.trending_gate.try_lock().map_err(|_| P9xError::Conflict("Ya hay una operación de personajes en curso.".into()))
     }
 
+    /// Bounded external Python boundary for Pillow sprite validation/normalization
+    /// (`trending_characters.py`). Catalog JSON reads/caching stay in Rust.
     async fn run_trending_worker(&self, args: &[String], seconds: u64) -> P9xResult<serde_json::Value> {
         let scripts = self.base_dir.join("scripts");
         let script = scripts.join("trending_characters.py");
@@ -2597,11 +3030,108 @@ impl KidsShortsBridge {
             return Err(P9xError::FailedDependency("Falta el motor externo de tendencias de Shorts.".into()));
         }
         std::fs::create_dir_all(&self.data_dir)?;
-        let output = tokio::time::timeout(Duration::from_secs(seconds),
-            tokio::process::Command::new("/usr/bin/python3").kill_on_drop(true)
-                .arg(script).args(args).current_dir(&self.base_dir).env("PYTHONPATH", scripts).output()
-        ).await.map_err(|_| P9xError::ServiceUnavailable("El motor de tendencias excedió el tiempo permitido.".into()))?
-            .map_err(|_| P9xError::ServiceUnavailable("No se pudo iniciar Python para el motor de tendencias.".into()))?;
+        let python_bin = self.resolve_python_executable()?;
+        let started = Instant::now();
+        let mut cmd = tokio::process::Command::new(&python_bin);
+        cmd.arg(&script)
+            .args(args)
+            .current_dir(&self.base_dir)
+            .env("PYTHONPATH", &scripts)
+            .env("PYTHONUNBUFFERED", "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        apply_worker_thread_env(&mut cmd, global_resource_budget().config().worker_threads_limit);
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+
+        let child = cmd.spawn().map_err(|_| {
+            P9xError::ServiceUnavailable("No se pudo iniciar Python para el motor de tendencias.".into())
+        })?;
+        let child_pid = child.id();
+        let sampler = child_pid.map(ProcessGroupSampler::start);
+        let mut pg_guard = ProcessTreeGuard::new(child_pid, None);
+
+        let output = match tokio::time::timeout(Duration::from_secs(seconds), child.wait_with_output()).await {
+            Ok(Ok(out)) => {
+                let sampled = sampler.map(ProcessGroupSampler::finish).unwrap_or_default();
+                if let Some(pid) = child_pid {
+                    terminate_process_group(pid, None);
+                }
+                pg_guard.disarm();
+                global_resource_budget().record_metric(StageMetricRecord {
+                    timestamp: Utc::now().to_rfc3339(),
+                    stage: WorkerStage::Discovery,
+                    runtime: WorkerRuntime::Python,
+                    job_name: "kids_shorts.trending_characters".into(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    queue_wait_ms: 0,
+                    time_to_first_output_ms: None,
+                    external_wait_ms: 0,
+                    cpu_user_ms: sampled.cpu_user_ms,
+                    cpu_sys_ms: sampled.cpu_sys_ms,
+                    peak_rss_kb: sampled.peak_rss_kb,
+                    peak_pss_kb: sampled.peak_pss_kb,
+                    temp_bytes: None,
+                    media_duration_ms: None,
+                    rtf: None,
+                    exit_code: out.status.code(),
+                    outcome: if out.status.success() {
+                        StageOutcome::Ok
+                    } else {
+                        StageOutcome::Failed
+                    },
+                    failure_reason: if out.status.success() {
+                        FailureReason::Completed
+                    } else {
+                        FailureReason::NonzeroExit
+                    },
+                    isolation_mode: IsolationMode::ProcessGroup,
+                    reason: None,
+                });
+                out
+            }
+            Ok(Err(_)) => {
+                let _ = sampler.map(ProcessGroupSampler::finish);
+                pg_guard.terminate_now();
+                return Err(P9xError::ServiceUnavailable(
+                    "No se pudo iniciar Python para el motor de tendencias.".into(),
+                ));
+            }
+            Err(_) => {
+                let sampled = sampler.map(ProcessGroupSampler::finish).unwrap_or_default();
+                pg_guard.terminate_now();
+                global_resource_budget().record_metric(StageMetricRecord {
+                    timestamp: Utc::now().to_rfc3339(),
+                    stage: WorkerStage::Discovery,
+                    runtime: WorkerRuntime::Python,
+                    job_name: "kids_shorts.trending_characters".into(),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    queue_wait_ms: 0,
+                    time_to_first_output_ms: None,
+                    external_wait_ms: 0,
+                    cpu_user_ms: sampled.cpu_user_ms,
+                    cpu_sys_ms: sampled.cpu_sys_ms,
+                    peak_rss_kb: sampled.peak_rss_kb,
+                    peak_pss_kb: sampled.peak_pss_kb,
+                    temp_bytes: None,
+                    media_duration_ms: None,
+                    rtf: None,
+                    exit_code: None,
+                    outcome: StageOutcome::Timeout,
+                    failure_reason: FailureReason::Timeout,
+                    isolation_mode: IsolationMode::ProcessGroup,
+                    reason: Some(format!("timeout_{seconds}s")),
+                });
+                return Err(P9xError::ServiceUnavailable(
+                    "El motor de tendencias excedió el tiempo permitido.".into(),
+                ));
+            }
+        };
+
         if !output.status.success() {
             return Err(P9xError::BadGateway("El motor de tendencias terminó con error.".into()));
         }
@@ -3148,11 +3678,6 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        let pub_script = PathBuf::from("/home/hades/youtube_shorts_basura/scripts/youtube_publisher.py");
-        if !pub_script.is_file() {
-            return;
-        }
-
         let tmp = std::env::temp_dir().join(format!("p9x-yt-recover-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp).unwrap();
         let mp4 = tmp.join("short.mp4");
@@ -3173,7 +3698,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let state_file = tmp.join("youtube_publish_state.json");
+        let ledger_path = tmp.join("publication_ledger.json");
 
         let init_calls = Arc::new(AtomicUsize::new(0));
         let full_put_calls = Arc::new(AtomicUsize::new(0));
@@ -3222,9 +3747,8 @@ mod tests {
                         );
                         let _ = sock.write_all(raw.as_bytes()).await;
                     } else if first_line.starts_with("PUT /upload-session/sess-1") {
-                        if req.contains("Content-Range: bytes */") {
+                        if req.to_ascii_lowercase().contains("content-range: bytes */") {
                             prc.fetch_add(1, Ordering::SeqCst);
-                            // Server confirms the upload actually completed before the drop
                             let body = r#"{"id":"yt_rec_42"}"#;
                             let raw = format!(
                                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -3234,13 +3758,11 @@ mod tests {
                             let _ = sock.write_all(raw.as_bytes()).await;
                         } else {
                             fpc.fetch_add(1, Ordering::SeqCst);
-                            // Simulate connection drop after receiving the MP4
                             drop(sock);
                             return;
                         }
                     } else if first_line.starts_with("GET /youtube/v3/videos") {
                         let c = stc.fetch_add(1, Ordering::SeqCst);
-                        // 1st call: uploading/processing; 2nd call: processed (confirmed)
                         let body = if c == 0 {
                             r#"{"items":[{"id":"yt_rec_42","status":{"uploadStatus":"uploading","processingStatus":"processing"}}]}"#
                         } else {
@@ -3258,43 +3780,37 @@ mod tests {
             }
         });
 
+        let http = reqwest::Client::new();
+        let cfg = crate::youtube_publisher::YouTubePublisherConfig {
+            api_base: base_url.clone(),
+            oauth_token_url: format!("{base_url}/token"),
+            chunk_size_bytes: 8 * 1024 * 1024,
+            status_poll_attempts: 1,
+            status_poll_interval: Duration::from_millis(10),
+            request_timeout: Duration::from_secs(5),
+            retry_backoff_base: Duration::from_millis(10),
+        };
+
         let run_pub = || async {
-            let out = tokio::process::Command::new("/usr/bin/python3")
-                .args([
-                    pub_script.to_string_lossy().as_ref(),
-                    "--video",
-                    mp4.to_string_lossy().as_ref(),
-                    "--account",
-                    "hades",
-                    "--title",
-                    "Test Short #Shorts",
-                    "--idempotency-key",
-                    "yt-test-idem-1",
-                    "--state-file",
-                    state_file.to_string_lossy().as_ref(),
-                ])
-                .env("YT_CONFIG_DIR", &tmp)
-                .env("YT_CREDS_FILE", &creds_file)
-                .env("YT_STATE_FILE", &state_file)
-                .env("YT_API_BASE", &base_url)
-                .env("YT_OAUTH_TOKEN_URL", format!("{base_url}/token"))
-                .env("YT_STATUS_POLL_ATTEMPTS", "1")
-                .env("YT_STATUS_POLL_INTERVAL_SEC", "0.01")
-                .output()
-                .await
-                .expect("run youtube_publisher.py");
-            let combined = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let idx = combined.rfind("PUBLISH_RESULT:").expect("PUBLISH_RESULT missing");
-            let line = combined[idx + "PUBLISH_RESULT:".len()..]
-                .trim()
-                .lines()
-                .next()
-                .unwrap_or("{}");
-            serde_json::from_str::<serde_json::Value>(line).expect("valid PUBLISH_RESULT json")
+            crate::youtube_publisher::publish_video_resumable(
+                &http,
+                &cfg,
+                crate::youtube_publisher::YouTubePublishRequest {
+                    video_path: &mp4,
+                    account_id: "hades",
+                    title: "Test Short #Shorts",
+                    description: "",
+                    tags: &[],
+                    privacy: "public",
+                    idempotency_key: "yt-test-idem-1",
+                    pinned_comment: None,
+                    meta_file: None,
+                    oauth_file: &creds_file,
+                    ledger_path: ledger_path.clone(),
+                },
+            )
+            .await
+            .expect("native rust youtube publish")
         };
 
         // 1. First run: PUT drops connection -> `uncertain`, preserves upload_uri and MP4
@@ -3330,6 +3846,277 @@ mod tests {
         assert_eq!(full_put_calls.load(Ordering::SeqCst), 1);
 
         server.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn phase3_direct_python_produce_pending_publish_idempotency_and_zero_node() {
+        use std::sync::atomic::AtomicUsize;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = std::env::temp_dir().join(format!("p9x_ks_phase3_par_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("root");
+        let base = tmp.join("kids_base");
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(base.join("scripts")).unwrap();
+        std::fs::create_dir_all(base.join("config")).unwrap();
+        std::fs::create_dir_all(base.join("output")).unwrap();
+        std::fs::create_dir_all(base.join("data")).unwrap();
+
+        // The fixture has no external production or publishing scripts.
+        std::fs::write(
+            base.join("config/youtube_accounts.json"),
+            serde_json::json!({
+                "hades": {
+                    "channel_name": "Hades",
+                    "client_id": "cid",
+                    "client_secret": "sec",
+                    "refresh_token": "ref",
+                    "oauth_expired": false
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        std::fs::write(
+            base.join("scripts/ai_viral_director.py"),
+            r#"#!/usr/bin/env python3
+import json, os, sys
+print("[director] iniciando render...")
+mp4 = os.path.join(os.getcwd(), "output", "short_phase3_hades.mp4")
+with open(mp4, "wb") as f:
+    f.write(b"fake-mp4-bytes-phase3")
+with open(mp4 + ".meta.json", "w") as f:
+    json.dump({"title": "Short Phase3", "account": "hades", "upload_status": "simulated", "youtube_video_id": "simulated_1"}, f)
+print("Resultado:", json.dumps({"status": "success", "account": "hades", "filename": "short_phase3_hades.mp4"}))
+print("[director] cleanup ok")
+"#,
+        )
+        .unwrap();
+
+        let upload_calls = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let uc = upload_calls.clone();
+        let base_srv = base_url.clone();
+        let mock_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let uc = uc.clone();
+                let base_srv = base_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let resp = if first.starts_with("POST /token") {
+                        let b = r#"{"access_token":"ya29.p3"}"#;
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), b)
+                    } else if first.starts_with("POST /upload/youtube/v3/videos") {
+                        uc.fetch_add(1, Ordering::SeqCst);
+                        format!("HTTP/1.1 200 OK\r\nLocation: {base_srv}/up/p3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    } else if first.starts_with("PUT /up/p3") {
+                        let b = r#"{"id":"yt_p3_999"}"#;
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), b)
+                    } else if first.starts_with("GET /youtube/v3/videos") {
+                        let b = r#"{"items":[{"id":"yt_p3_999","status":{"uploadStatus":"processed"}}]}"#;
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), b)
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let mut paths = AppPaths::new(&root);
+        paths.kids_shorts_base_dir = base.clone();
+        let bridge = KidsShortsBridge::new(&paths, EventBus::new(16), None)
+            .with_youtube_publisher_config(crate::youtube_publisher::YouTubePublisherConfig {
+                api_base: base_url.clone(),
+                oauth_token_url: format!("{base_url}/token"),
+                chunk_size_bytes: 8 * 1024 * 1024,
+                status_poll_attempts: 1,
+                status_poll_interval: Duration::from_millis(10),
+                request_timeout: Duration::from_secs(5),
+                retry_backoff_base: Duration::from_millis(10),
+            });
+        assert!(bridge.publishing_available());
+
+        // 1. Produce directly via Python without Node
+        let _job = bridge
+            .start_production(serde_json::json!({ "account": "hades", "noUpload": true }))
+            .expect("start_production");
+        for _ in 0..50 {
+            if bridge.get_state_snapshot()["isProducing"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let snap = bridge.get_state_snapshot();
+        assert_eq!(snap["isProducing"], false);
+        assert_eq!(snap["lastResult"]["status"], "success");
+        assert_eq!(snap["lastResult"]["filename"], "short_phase3_hades.mp4");
+
+        // 2. Pending uploads simulated MP4 via native Rust OAuth2 publisher + ledger
+        let pend = bridge
+            .publish_existing("pending", serde_json::json!({ "maxCount": 4 }))
+            .await
+            .expect("pending upload");
+        assert_eq!(pend["ok"], true);
+        assert_eq!(pend["uploaded"], 1);
+        assert_eq!(pend["failed"], 0);
+        assert_eq!(pend["items"][0]["videoId"], "yt_p3_999");
+
+        // 3. Explicit upload of the same MP4 is idempotent (0 extra HTTP upload calls)
+        let dup = bridge
+            .publish_existing(
+                "upload",
+                serde_json::json!({ "filename": "short_phase3_hades.mp4", "account": "hades" }),
+            )
+            .await
+            .expect("idempotent upload");
+        assert_eq!(dup["status"], "success");
+        assert_eq!(dup["idempotent"], true);
+        assert_eq!(dup["video_id"], "yt_p3_999");
+
+        assert_eq!(upload_calls.load(Ordering::SeqCst), 1, "native OAuth upload should run once");
+
+        mock_srv.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn phase3_cancel_and_timeout_kill_grandchild_processes_with_zero_orphans() {
+        let tmp = std::env::temp_dir().join(format!("p9x_ks_phase3_kill_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("root");
+        let base = tmp.join("kids_base");
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(base.join("scripts")).unwrap();
+        std::fs::create_dir_all(base.join("output")).unwrap();
+        std::fs::create_dir_all(base.join("config")).unwrap();
+
+        let grandchild_pid_file = tmp.join("grandchild.pid");
+        std::fs::write(
+            base.join("scripts/ai_viral_director.py"),
+            format!(
+                r#"#!/usr/bin/env python3
+import subprocess, sys, time
+p = subprocess.Popen(["sleep", "30"])
+with open("{}", "w") as f:
+    f.write(str(p.pid))
+sys.stderr.write("grandchild spawned\n")
+sys.stderr.flush()
+time.sleep(30)
+"#,
+                grandchild_pid_file.display()
+            ),
+        )
+        .unwrap();
+
+        let mut paths = AppPaths::new(&root);
+        paths.kids_shorts_base_dir = base.clone();
+        let bridge = KidsShortsBridge::new(&paths, EventBus::new(16), None)
+            .with_production_timeout(Duration::from_secs(1));
+
+        // 1. Timeout kills both Python worker and sleep grandchild
+        let _ = bridge
+            .start_production(serde_json::json!({ "account": "hades", "noUpload": true }))
+            .expect("start timeout test");
+        for _ in 0..60 {
+            if bridge.get_state_snapshot()["isProducing"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert_eq!(bridge.get_state_snapshot()["lastResult"]["status"], "error");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if let Ok(pid_str) = std::fs::read_to_string(&grandchild_pid_file)
+            && let Ok(gpid) = pid_str.trim().parse::<u32>()
+        {
+            assert!(
+                !p9x_core::is_pid_alive(gpid),
+                "Grandchild pid {gpid} survived timeout!"
+            );
+        }
+
+        // 2. Explicit cancel_production kills both Python worker and sleep grandchild
+        let _ = std::fs::remove_file(&grandchild_pid_file);
+        let bridge_cancel = KidsShortsBridge::new(&paths, EventBus::new(16), None)
+            .with_production_timeout(Duration::from_secs(30));
+        let _ = bridge_cancel
+            .start_production(serde_json::json!({ "account": "hades", "noUpload": true }))
+            .expect("start cancel test");
+        for _ in 0..40 {
+            if grandchild_pid_file.is_file() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let gpid: u32 = std::fs::read_to_string(&grandchild_pid_file)
+            .expect("grandchild pid written")
+            .trim()
+            .parse()
+            .expect("valid pid");
+        let cancel_res = bridge_cancel.cancel_production().await.expect("cancel");
+        assert_eq!(cancel_res["cancelled"], true);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !p9x_core::is_pid_alive(gpid),
+            "Grandchild pid {gpid} survived cancel_production!"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn phase3_ambiguous_json_output_preserves_mp4_as_uncertain_without_false_success() {
+        let tmp = std::env::temp_dir().join(format!("p9x_ks_phase3_ambig_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("root");
+        let base = tmp.join("kids_base");
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        std::fs::create_dir_all(base.join("scripts")).unwrap();
+        std::fs::create_dir_all(base.join("output")).unwrap();
+        std::fs::create_dir_all(base.join("config")).unwrap();
+
+        std::fs::write(
+            base.join("scripts/ai_viral_director.py"),
+            r#"#!/usr/bin/env python3
+import os
+mp4 = os.path.join(os.getcwd(), "output", "short_preserved.mp4")
+with open(mp4, "wb") as f:
+    f.write(b"valid-rendered-mp4")
+print("Resultado: {\"status\": \"succe")
+"#,
+        )
+        .unwrap();
+
+        let mut paths = AppPaths::new(&root);
+        paths.kids_shorts_base_dir = base.clone();
+        let bridge = KidsShortsBridge::new(&paths, EventBus::new(16), None);
+        let _ = bridge
+            .start_production(serde_json::json!({ "account": "hades", "noUpload": true }))
+            .expect("start ambiguous test");
+        for _ in 0..50 {
+            if bridge.get_state_snapshot()["isProducing"] == false {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let snap = bridge.get_state_snapshot();
+        assert_eq!(snap["lastResult"]["status"], "uncertain");
+        assert_eq!(snap["lastResult"]["preservedMp4"], true);
+        assert_eq!(snap["lastResult"]["filename"], "short_preserved.mp4");
+        assert!(base.join("output/short_preserved.mp4").is_file());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

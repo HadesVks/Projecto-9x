@@ -1,4 +1,4 @@
-use crate::alerts::TikTokLiveEvent;
+use crate::alerts::{AlertEngine, TikTokLiveEvent};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use futures_util::{SinkExt, StreamExt};
@@ -10,10 +10,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::Notify;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::warn;
@@ -758,6 +758,261 @@ pub fn convert_image_to_rgba64(img_bytes: &[u8]) -> P9xResult<Vec<u8>> {
     Ok(fitted.to_rgba8().into_raw())
 }
 
+/// Observable telemetry snapshot for the exclusive Roblox TikTok chat/gift listener session.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RobloxChatMetricsSnapshot {
+    #[serde(default)]
+    pub runtime: String,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub room_id: String,
+    #[serde(default)]
+    pub events_processed: u64,
+    #[serde(default)]
+    pub events_dropped_duplicate: u64,
+    #[serde(default)]
+    pub events_dropped_stale_combo: u64,
+    #[serde(default)]
+    pub events_dropped_backpressure: u64,
+    #[serde(default)]
+    pub reconnects: u64,
+    #[serde(default)]
+    pub queue_depth: usize,
+    #[serde(default)]
+    pub queue_capacity: usize,
+    #[serde(default)]
+    pub avg_dispatch_latency_us: u64,
+    #[serde(default)]
+    pub max_dispatch_latency_us: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct RobloxChatSessionMeta {
+    runtime: String,
+    target: String,
+    room_id: String,
+    last_error: Option<String>,
+}
+
+/// Lock-free hot-path counters + metadata for the active Roblox chat session.
+pub struct RobloxChatSessionTelemetry {
+    active: AtomicBool,
+    events_processed: AtomicU64,
+    events_dropped_duplicate: AtomicU64,
+    events_dropped_stale_combo: AtomicU64,
+    events_dropped_backpressure: AtomicU64,
+    reconnects: AtomicU64,
+    queue_depth: AtomicUsize,
+    queue_capacity: AtomicUsize,
+    total_dispatch_latency_us: AtomicU64,
+    max_dispatch_latency_us: AtomicU64,
+    meta: Mutex<RobloxChatSessionMeta>,
+}
+
+impl Default for RobloxChatSessionTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RobloxChatSessionTelemetry {
+    pub fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            events_processed: AtomicU64::new(0),
+            events_dropped_duplicate: AtomicU64::new(0),
+            events_dropped_stale_combo: AtomicU64::new(0),
+            events_dropped_backpressure: AtomicU64::new(0),
+            reconnects: AtomicU64::new(0),
+            queue_depth: AtomicUsize::new(0),
+            queue_capacity: AtomicUsize::new(0),
+            total_dispatch_latency_us: AtomicU64::new(0),
+            max_dispatch_latency_us: AtomicU64::new(0),
+            meta: Mutex::new(RobloxChatSessionMeta {
+                runtime: "rust".to_string(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    pub fn begin_session(&self, runtime: &str, target: &str, room_id: &str, queue_capacity: usize) {
+        self.events_processed.store(0, Ordering::Relaxed);
+        self.events_dropped_duplicate.store(0, Ordering::Relaxed);
+        self.events_dropped_stale_combo.store(0, Ordering::Relaxed);
+        self.events_dropped_backpressure.store(0, Ordering::Relaxed);
+        self.reconnects.store(0, Ordering::Relaxed);
+        self.queue_depth.store(0, Ordering::Relaxed);
+        self.queue_capacity.store(queue_capacity, Ordering::Relaxed);
+        self.total_dispatch_latency_us.store(0, Ordering::Relaxed);
+        self.max_dispatch_latency_us.store(0, Ordering::Relaxed);
+        if let Ok(mut meta) = self.meta.lock() {
+            meta.runtime = runtime.to_string();
+            meta.target = target.to_string();
+            meta.room_id = room_id.to_string();
+            meta.last_error = None;
+        }
+        self.active.store(true, Ordering::Release);
+    }
+
+    pub fn end_session(&self, last_error: Option<String>) {
+        self.active.store(false, Ordering::Release);
+        self.queue_depth.store(0, Ordering::Relaxed);
+        if let Ok(mut meta) = self.meta.lock()
+            && let Some(err) = last_error
+        {
+            meta.last_error = Some(err);
+        }
+    }
+
+    pub fn record_enqueued(&self) {
+        self.queue_depth.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_dispatched(&self, latency_us: u64) {
+        let _ = self
+            .queue_depth
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(1))
+            });
+        self.events_processed.fetch_add(1, Ordering::Relaxed);
+        self.total_dispatch_latency_us
+            .fetch_add(latency_us, Ordering::Relaxed);
+        self.max_dispatch_latency_us
+            .fetch_max(latency_us, Ordering::Relaxed);
+    }
+
+    pub fn record_duplicate_drop(&self) {
+        self.events_dropped_duplicate.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_stale_combo_drop(&self) {
+        self.events_dropped_stale_combo
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_backpressure_drop(&self) {
+        self.events_dropped_backpressure
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_reconnect(&self) {
+        self.reconnects.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_error(&self, err: impl Into<String>) {
+        if let Ok(mut meta) = self.meta.lock() {
+            meta.last_error = Some(err.into());
+        }
+    }
+
+    pub fn snapshot(&self) -> RobloxChatMetricsSnapshot {
+        let processed = self.events_processed.load(Ordering::Relaxed);
+        let total_lat = self.total_dispatch_latency_us.load(Ordering::Relaxed);
+        let (runtime, target, room_id, last_error) = self
+            .meta
+            .lock()
+            .map(|m| {
+                (
+                    m.runtime.clone(),
+                    m.target.clone(),
+                    m.room_id.clone(),
+                    m.last_error.clone(),
+                )
+            })
+            .unwrap_or_else(|_| ("rust".to_string(), String::new(), String::new(), None));
+        RobloxChatMetricsSnapshot {
+            runtime,
+            active: self.active.load(Ordering::Acquire),
+            target,
+            room_id,
+            events_processed: processed,
+            events_dropped_duplicate: self.events_dropped_duplicate.load(Ordering::Relaxed),
+            events_dropped_stale_combo: self.events_dropped_stale_combo.load(Ordering::Relaxed),
+            events_dropped_backpressure: self.events_dropped_backpressure.load(Ordering::Relaxed),
+            reconnects: self.reconnects.load(Ordering::Relaxed),
+            queue_depth: self.queue_depth.load(Ordering::Relaxed),
+            queue_capacity: self.queue_capacity.load(Ordering::Relaxed),
+            avg_dispatch_latency_us: total_lat.checked_div(processed).unwrap_or(0),
+            max_dispatch_latency_us: self.max_dispatch_latency_us.load(Ordering::Relaxed),
+            last_error,
+        }
+    }
+}
+
+struct RobloxQueuedEvent {
+    event: TikTokLiveEvent,
+    msg_id: Option<String>,
+    enqueued_at: Instant,
+}
+
+/// Bounded-channel event dispatcher with non-blocking backpressure and clean task shutdown.
+pub struct RobloxChatDispatcher {
+    tx: mpsc::Sender<RobloxQueuedEvent>,
+    telemetry: Arc<RobloxChatSessionTelemetry>,
+    worker: JoinHandle<()>,
+}
+
+impl RobloxChatDispatcher {
+    pub fn spawn(
+        bridge: Arc<RobloxBridge>,
+        alerts: Option<Arc<AlertEngine>>,
+        telemetry: Arc<RobloxChatSessionTelemetry>,
+        queue_capacity: usize,
+    ) -> Self {
+        let cap = queue_capacity.clamp(8, 2048);
+        let (tx, mut rx) = mpsc::channel::<RobloxQueuedEvent>(cap);
+        let worker_telemetry = Arc::clone(&telemetry);
+        let worker = tokio::spawn(async move {
+            while let Some(item) = rx.recv().await {
+                if let Some(ref alert_engine) = alerts
+                    && item.event.event_type == "chat"
+                {
+                    alert_engine.ingest_tiktok_event(item.event.clone(), item.msg_id.as_deref());
+                }
+                bridge.handle_tiktok_event(&item.event);
+                let lat_us = item.enqueued_at.elapsed().as_micros() as u64;
+                worker_telemetry.record_dispatched(lat_us);
+            }
+        });
+        Self {
+            tx,
+            telemetry,
+            worker,
+        }
+    }
+
+    /// Non-blocking enqueue onto the bounded channel; drops and counts on saturation.
+    pub fn try_dispatch(&self, event: TikTokLiveEvent, msg_id: Option<String>) -> bool {
+        let queued = RobloxQueuedEvent {
+            event,
+            msg_id,
+            enqueued_at: Instant::now(),
+        };
+        match self.tx.try_send(queued) {
+            Ok(()) => {
+                self.telemetry.record_enqueued();
+                true
+            }
+            Err(_) => {
+                self.telemetry.record_backpressure_drop();
+                false
+            }
+        }
+    }
+
+    /// Close the channel and await clean drain/termination of the consumer task.
+    pub async fn shutdown(self) {
+        drop(self.tx);
+        let _ = self.worker.await;
+    }
+}
+
 /// Complete Roblox live bridge: lossless config/links stores, gift-to-action engine,
 /// VIP/chat queues, like milestones, long-polling endpoint, avatar RGBA cache, and Streamlabs WS.
 pub struct RobloxBridge {
@@ -769,6 +1024,7 @@ pub struct RobloxBridge {
     poll_notify: Notify,
     destroyed: AtomicBool,
     sl_stopped: AtomicBool,
+    chat_telemetry: Arc<RobloxChatSessionTelemetry>,
 }
 
 impl RobloxBridge {
@@ -819,7 +1075,16 @@ impl RobloxBridge {
             poll_notify: Notify::new(),
             destroyed: AtomicBool::new(false),
             sl_stopped: AtomicBool::new(false),
+            chat_telemetry: Arc::new(RobloxChatSessionTelemetry::new()),
         })
+    }
+
+    pub fn chat_telemetry(&self) -> Arc<RobloxChatSessionTelemetry> {
+        Arc::clone(&self.chat_telemetry)
+    }
+
+    pub fn chat_metrics_snapshot(&self) -> RobloxChatMetricsSnapshot {
+        self.chat_telemetry.snapshot()
     }
 
     /// Start background 1.2s chat/VIP queue ticker and optional Streamlabs Socket connection.
@@ -3005,6 +3270,75 @@ mod tests {
         let f = bridge.switch_main_from_chat("userF", "UserF", "", "Flamingo");
         assert!(f.is_none());
         assert_eq!(bridge.get_state_snapshot()["chatQueueCount"], 2);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn roblox_chat_dispatcher_applies_bounded_backpressure_and_shuts_down_cleanly() {
+        let tmp = std::env::temp_dir().join(format!(
+            "p9x-roblox-bp-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&tmp);
+        let bridge = RobloxBridge::load(
+            tmp.join("config.json"),
+            tmp.join("links.json"),
+            EventBus::new(32),
+        );
+        let telemetry = bridge.chat_telemetry();
+        telemetry.begin_session("rust", "burst_room", "998877", 8);
+        let dispatcher = RobloxChatDispatcher::spawn(
+            Arc::clone(&bridge),
+            None,
+            Arc::clone(&telemetry),
+            8,
+        );
+
+        // Synchronous burst of 120 events into an 8-slot bounded channel triggers observable backpressure.
+        let mut accepted = 0u64;
+        let mut dropped = 0u64;
+        for i in 0..120u64 {
+            let ev = TikTokLiveEvent {
+                stream_id: "roblox".into(),
+                target: "burst_room".into(),
+                event_type: if i % 5 == 0 { "gift".into() } else { "like".into() },
+                user: format!("viewer_{}", i % 7),
+                nickname: format!("Viewer {}", i % 7),
+                avatar_url: String::new(),
+                following_count: 0,
+                follower_count: 0,
+                count: 3,
+                text: String::new(),
+                gift_id: "5655".into(),
+                gift_name: "Rose".into(),
+                coins: 1,
+                repeat_count: 1,
+                source: "tiktok_webcast".into(),
+            };
+            if dispatcher.try_dispatch(ev, Some(format!("m-{i}"))) {
+                accepted += 1;
+            } else {
+                dropped += 1;
+            }
+        }
+
+        dispatcher.shutdown().await;
+        telemetry.end_session(None);
+
+        let snap = telemetry.snapshot();
+        assert_eq!(snap.runtime, "rust");
+        assert!(!snap.active);
+        assert_eq!(snap.queue_capacity, 8);
+        assert_eq!(snap.queue_depth, 0, "shutdown must drain queue cleanly");
+        assert_eq!(snap.events_processed, accepted);
+        assert_eq!(snap.events_dropped_backpressure, dropped);
+        assert_eq!(snap.events_processed + snap.events_dropped_backpressure, 120);
+        assert!(snap.events_processed > 0);
+        assert!(
+            snap.events_dropped_backpressure > 0,
+            "burst of 120 into 8-slot channel must exercise backpressure"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

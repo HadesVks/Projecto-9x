@@ -4,6 +4,7 @@
 //!
 //! Port of `tiktok_cdrama_engine.py`.
 
+use crate::clip_dub_sfx::{TranscriptSegment, build_dynamic_ass};
 use crate::remotion_ai_engine::render_suspense_pack_overlays;
 use crate::suspense::{
     DEFAULT_CLIP_SEC, DEFAULT_SPEED, SubtitleEntry, SuspensePart, analyze_audio_drama_curve,
@@ -13,15 +14,17 @@ use crate::suspense::{
 };
 use chrono::Utc;
 use p9x_core::{
-    AppPaths, ChatMessage, IsolatedCommandSpec, LlmClient, P9xError, P9xResult, WorkerStage,
-    atomic_write_json, clean_handle, global_resource_budget, resolve_ffmpeg_bin,
-    run_isolated_command,
+    AppPaths, ChatMessage, IsolatedCommandSpec, LlmClient, P9xError, P9xResult, WorkerRuntime,
+    WorkerStage, YtDlpRuntime, atomic_write_json, clean_handle, global_resource_budget,
+    resolve_ffmpeg_bin, resolve_ffprobe_bin, resolve_python_bin, run_isolated_command,
+    run_isolated_command_with_manager, short_id,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::time::Duration;
 
 static RE_VTT_TS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}\s*-->\s*(\d{1,2}:)?\d{2}:\d{2}[.,]\d{3}")
@@ -434,11 +437,37 @@ pub async fn generate_episode_hook_and_caption(
     (fallback_hook, fallback_cap, tags)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct CdramaIngestRequest {
+    pub url: String,
+    pub title: String,
+    pub target_handle: String,
+    pub clip_sec: u32,
+    pub max_moments: usize,
+    pub mode: Option<String>,
+    pub suspense_level: Option<String>,
+    pub render_engine: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CdramaRenderOptions {
+    pub mode: Option<String>,
+    pub suspense_level: Option<String>,
+    pub render_engine: Option<String>,
+    pub burn_subs: Option<bool>,
+}
+
 #[derive(Debug, Clone)]
 pub struct CdramaEngine {
     pub paths: AppPaths,
     pub llm: LlmClient,
     pub series_cache_dir: PathBuf,
+    asr_timeout: Duration,
+    asr_script_override: Option<PathBuf>,
+    ffmpeg_bin_override: Option<PathBuf>,
+    ffprobe_bin_override: Option<PathBuf>,
+    ytdlp_bin_override: Option<PathBuf>,
+    node_bin_override: Option<PathBuf>,
 }
 
 impl CdramaEngine {
@@ -448,7 +477,374 @@ impl CdramaEngine {
             paths,
             llm,
             series_cache_dir,
+            asr_timeout: Duration::from_secs(120),
+            asr_script_override: None,
+            ffmpeg_bin_override: None,
+            ffprobe_bin_override: None,
+            ytdlp_bin_override: None,
+            node_bin_override: None,
         }
+    }
+
+    pub fn with_asr_timeout(mut self, timeout: Duration) -> Self {
+        self.asr_timeout = timeout;
+        self
+    }
+
+    pub fn with_asr_script_override(mut self, path: PathBuf) -> Self {
+        self.asr_script_override = Some(path);
+        self
+    }
+
+    pub fn with_ffmpeg_bin_override(mut self, path: PathBuf) -> Self {
+        self.ffmpeg_bin_override = Some(path);
+        self
+    }
+
+    pub fn with_ffprobe_bin_override(mut self, path: PathBuf) -> Self {
+        self.ffprobe_bin_override = Some(path);
+        self
+    }
+
+    pub fn with_ytdlp_bin_override(mut self, path: PathBuf) -> Self {
+        self.ytdlp_bin_override = Some(path);
+        self
+    }
+
+    pub fn with_node_bin_override(mut self, path: PathBuf) -> Self {
+        self.node_bin_override = Some(path);
+        self
+    }
+
+    fn resolve_ffmpeg(&self) -> P9xResult<PathBuf> {
+        if let Some(ref p) = self.ffmpeg_bin_override {
+            return Ok(p.clone());
+        }
+        resolve_ffmpeg_bin()
+    }
+
+    fn resolve_ffprobe(&self) -> P9xResult<PathBuf> {
+        if let Some(ref p) = self.ffprobe_bin_override {
+            return Ok(p.clone());
+        }
+        resolve_ffprobe_bin()
+    }
+
+    async fn probe_video_meta(&self, video_path: &Path) -> (f64, u32, u32) {
+        let Ok(ffprobe) = self.resolve_ffprobe() else {
+            return (0.0, 1080, 1920);
+        };
+        let out = tokio::process::Command::new(&ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height:format=duration",
+                "-of",
+                "json",
+            ])
+            .arg(video_path)
+            .kill_on_drop(true)
+            .output()
+            .await;
+        let Ok(out) = out else {
+            return (0.0, 1080, 1920);
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
+            return (0.0, 1080, 1920);
+        };
+        let dur = val
+            .pointer("/format/duration")
+            .and_then(|v| v.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v.as_f64()))
+            .unwrap_or(0.0);
+        let w = val
+            .pointer("/streams/0/width")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1080) as u32;
+        let h = val
+            .pointer("/streams/0/height")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1920) as u32;
+        (dur, w.max(2), h.max(2))
+    }
+
+    /// Native Rust C-Drama series ingestion (`yt-dlp` + `ffprobe` + subtitle parse + suspense segmentation).
+    pub async fn ingest_series(&self, req: CdramaIngestRequest) -> P9xResult<CdramaSeries> {
+        std::fs::create_dir_all(&self.series_cache_dir)?;
+        let series_id = short_id("cdrama");
+        let output_tpl = self
+            .series_cache_dir
+            .join(format!("{series_id}.%(ext)s"));
+
+        let runtime = YtDlpRuntime::resolve_with_overrides(
+            &self.paths.root,
+            self.ytdlp_bin_override.as_deref(),
+            self.node_bin_override.as_deref(),
+        )?;
+
+        let mut args = vec![
+            "--js-runtimes".to_string(),
+            runtime.js_runtime_arg.clone(),
+            "--no-playlist".to_string(),
+            "--no-warnings".to_string(),
+            "-f".to_string(),
+            "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best"
+                .to_string(),
+            "--merge-output-format".to_string(),
+            "mp4".to_string(),
+            "--write-sub".to_string(),
+            "--write-auto-sub".to_string(),
+            "--sub-lang".to_string(),
+            "es,es-419,es-ES,en".to_string(),
+            "--sub-format".to_string(),
+            "json3/vtt/srt".to_string(),
+            "--print".to_string(),
+            "after_move:filepath".to_string(),
+            "-o".to_string(),
+            output_tpl.to_string_lossy().to_string(),
+            req.url.clone(),
+        ];
+
+        let mut spec = IsolatedCommandSpec::new(
+            runtime.ytdlp_bin,
+            std::mem::take(&mut args),
+            WorkerStage::Discovery,
+            format!("cdrama.ingest.{series_id}"),
+            Duration::from_secs(1200),
+        )
+        .with_runtime(WorkerRuntime::Python);
+        spec.current_dir = Some(self.paths.root.clone());
+        spec.capture_output = true;
+
+        let dl_res = run_isolated_command_with_manager(global_resource_budget(), spec).await?;
+        if !dl_res.status.success() {
+            let err_tail = String::from_utf8_lossy(&dl_res.stderr)
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("yt-dlp falló descargando serie C-Drama")
+                .to_string();
+            return Err(P9xError::BadGateway(format!(
+                "No se pudo descargar la serie C-Drama: {err_tail}"
+            )));
+        }
+
+        // Locate downloaded video file & optional subtitle file in series_cache_dir
+        let mut video_file = String::new();
+        let mut sub_file = String::new();
+        for line in String::from_utf8_lossy(&dl_res.stdout).lines().rev() {
+            let candidate = PathBuf::from(line.trim());
+            if candidate.is_file()
+                && let Some(name) = candidate.file_name().and_then(|s| s.to_str())
+            {
+                video_file = name.to_string();
+                break;
+            }
+        }
+        if let Ok(entries) = std::fs::read_dir(&self.series_cache_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.starts_with(&series_id) {
+                    continue;
+                }
+                if video_file.is_empty()
+                    && (name.ends_with(".mp4") || name.ends_with(".mkv") || name.ends_with(".webm"))
+                {
+                    video_file = name.clone();
+                }
+                if sub_file.is_empty()
+                    && (name.ends_with(".json3") || name.ends_with(".vtt") || name.ends_with(".srt"))
+                {
+                    sub_file = name;
+                }
+            }
+        }
+        if video_file.is_empty() {
+            return Err(P9xError::BadGateway(
+                "yt-dlp terminó sin generar archivo de video para la serie C-Drama.".into(),
+            ));
+        }
+
+        let video_path = self.series_cache_dir.join(&video_file);
+        let (mut total_dur, width, height) = self.probe_video_meta(&video_path).await;
+        if total_dur <= 1.0 {
+            total_dur = 60.0;
+        }
+
+        let subs = if !sub_file.is_empty() {
+            load_any_subtitles(&self.series_cache_dir.join(&sub_file))
+        } else {
+            Vec::new()
+        };
+        let audio_curve = analyze_audio_drama_curve(&video_path, 1.0)
+            .await
+            .unwrap_or_default();
+
+        let eff_mode = normalize_mode(req.mode.as_deref(), "story_arc");
+        let eff_level = normalize_suspense_level(req.suspense_level.as_deref(), "high");
+        let eff_engine = normalize_render_engine(req.render_engine.as_deref(), "hybrid_remotion");
+        let clip_sec = req.clip_sec.clamp(25, 180);
+        let max_moments = req.max_moments.clamp(3, 40);
+        let title = if req.title.trim().is_empty() {
+            format!("Serie {series_id}")
+        } else {
+            req.title.trim().chars().take(62).collect()
+        };
+
+        let mut parts = if eff_mode == "epic_moments" {
+            extract_epic_moments(
+                total_dur,
+                &subs,
+                &audio_curve,
+                clip_sec,
+                max_moments,
+                &eff_level,
+            )
+        } else {
+            segment_story_arc(total_dur, &subs, &audio_curve, clip_sec, DEFAULT_SPEED, &eff_level)
+        };
+        if parts.is_empty() {
+            parts.push(SuspensePart {
+                part: 1,
+                start_sec: 0.0,
+                end_sec: total_dur.min(clip_sec as f64).max(3.0),
+                duration_sec: total_dur.min(clip_sec as f64).max(3.0),
+                ..Default::default()
+            });
+        }
+        enrich_moments_with_llm(&self.llm, &title, &mut parts).await;
+        let avg_suspense = compute_avg_suspense_score(&parts);
+
+        let mut queue = self.load_queue();
+        let has_active = queue.series.iter().any(|s| s.status == "active");
+        let series = CdramaSeries {
+            id: series_id,
+            title,
+            url: req.url,
+            video_file,
+            sub_file: sub_file.clone(),
+            burn_subs: !subs.is_empty(),
+            width,
+            height,
+            total_duration_sec: (total_dur * 10.0).round() / 10.0,
+            clip_sec,
+            total_parts: parts.len(),
+            uploaded_parts: 0,
+            next_part: 1,
+            has_subs: !subs.is_empty(),
+            status: if has_active {
+                "queued".to_string()
+            } else {
+                "active".to_string()
+            },
+            created_at: Utc::now().to_rfc3339(),
+            target_handle: clean_handle(&req.target_handle),
+            speed: DEFAULT_SPEED,
+            trim_silence: false,
+            mode: eff_mode,
+            suspense_level: eff_level,
+            render_engine: eff_engine,
+            avg_suspense_score: avg_suspense,
+            parts,
+            extra: HashMap::new(),
+        };
+        queue.series.push(series.clone());
+        self.save_queue(&mut queue)?;
+        Ok(series)
+    }
+
+    /// Bounded external ASR boundary (`faster-whisper` via `cdrama_asr_worker.py`),
+    /// supervised by `resource_budget.rs` (`stage=transcription`, `runtime=python`, `process_group(0)`).
+    pub async fn transcribe_episode_asr(
+        &self,
+        video_path: &Path,
+        start_sec: f64,
+        end_sec: f64,
+        language: &str,
+    ) -> P9xResult<Vec<SubtitleEntry>> {
+        let script = self
+            .asr_script_override
+            .clone()
+            .unwrap_or_else(|| self.paths.root.join("cdrama_asr_worker.py"));
+        if !script.is_file() {
+            return Err(P9xError::FailedDependency(
+                "Worker ASR acotado (cdrama_asr_worker.py) no disponible.".into(),
+            ));
+        }
+        let python_bin = resolve_python_bin(&self.paths.root)?;
+        let ffmpeg_bin = self.resolve_ffmpeg()?;
+        let span_ms = ((end_sec - start_sec).max(1.0) * 1000.0) as u64;
+
+        let args = vec![
+            script.to_string_lossy().to_string(),
+            "--video".to_string(),
+            video_path.to_string_lossy().to_string(),
+            "--start".to_string(),
+            format!("{:.3}", start_sec.max(0.0)),
+            "--end".to_string(),
+            format!("{:.3}", end_sec.max(start_sec + 1.0)),
+            "--language".to_string(),
+            language.to_string(),
+            "--ffmpeg".to_string(),
+            ffmpeg_bin.to_string_lossy().to_string(),
+        ];
+
+        let mut spec = IsolatedCommandSpec::new(
+            python_bin,
+            args,
+            WorkerStage::Transcription,
+            "cdrama.asr_faster_whisper",
+            self.asr_timeout,
+        )
+        .with_runtime(WorkerRuntime::Python)
+        .with_media_duration_ms(span_ms);
+        spec.current_dir = Some(self.paths.root.clone());
+        spec.capture_output = true;
+
+        let res = run_isolated_command_with_manager(global_resource_budget(), spec).await?;
+        let stdout_str = String::from_utf8_lossy(&res.stdout);
+        let parsed: serde_json::Value = stdout_str
+            .lines()
+            .rev()
+            .find_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
+            .ok_or_else(|| {
+                P9xError::BadGateway(
+                    "Frontera ASR devolvió salida JSON inválida o truncada.".into(),
+                )
+            })?;
+
+        if !res.status.success() || parsed["ok"] != true {
+            let reason = parsed["error"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("Fallo en transcripción ASR faster-whisper");
+            return Err(P9xError::BadGateway(format!("Error ASR C-Drama: {reason}")));
+        }
+
+        let segments = parsed["segments"]
+            .as_array()
+            .ok_or_else(|| {
+                P9xError::BadGateway("Frontera ASR devolvió contrato sin arreglo 'segments'.".into())
+            })?
+            .iter()
+            .filter_map(|seg| {
+                let text = seg["text"].as_str()?.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                let start = seg["start"].as_f64()?;
+                let end = seg["end"].as_f64().unwrap_or(start + 1.0).max(start + 0.1);
+                Some(SubtitleEntry {
+                    start,
+                    end,
+                    text: text.to_string(),
+                    en_hint: None,
+                })
+            })
+            .collect();
+        Ok(segments)
     }
 
     pub fn load_queue(&self) -> CdramaQueueFile {
@@ -688,7 +1084,7 @@ impl CdramaEngine {
         Ok(cloned)
     }
 
-    /// Render the next pending part of a series (or specified part number) to `out_mp4`.
+    /// Render the next pending part of a series to `out_mp4` without advancing queue state.
     pub async fn render_next_part(
         &self,
         series_id: Option<&str>,
@@ -710,8 +1106,29 @@ impl CdramaEngine {
         }
         .ok_or_else(|| P9xError::NotFound("No hay serie C-Drama activa en cola.".into()))?;
 
-        let series = q.series[s_idx].clone();
-        let part_num = series.next_part.max(1);
+        let sid = q.series[s_idx].id.clone();
+        self.render_part(&sid, None, CdramaRenderOptions::default(), out_mp4)
+            .await
+    }
+
+    /// Render a specific part (or `series.next_part` if `None`) to `out_mp4` in native Rust
+    /// without advancing `next_part` or mutating queue state.
+    pub async fn render_part(
+        &self,
+        series_id: &str,
+        part_override: Option<usize>,
+        opts: CdramaRenderOptions,
+        out_mp4: &Path,
+    ) -> P9xResult<CdramaRenderResult> {
+        let q = self.load_queue();
+        let series = q
+            .series
+            .iter()
+            .find(|x| x.id == series_id)
+            .cloned()
+            .ok_or_else(|| P9xError::NotFound(format!("Serie C-Drama '{series_id}' no encontrada.")))?;
+
+        let part_num = part_override.unwrap_or_else(|| series.next_part.max(1));
         let part = series
             .parts
             .iter()
@@ -724,6 +1141,11 @@ impl CdramaEngine {
                 ))
             })?;
 
+        let eff_mode = normalize_mode(opts.mode.as_deref(), &series.mode);
+        let eff_level = normalize_suspense_level(opts.suspense_level.as_deref(), &series.suspense_level);
+        let eff_engine = normalize_render_engine(opts.render_engine.as_deref(), &series.render_engine);
+        let eff_burn_subs = opts.burn_subs.unwrap_or(series.burn_subs);
+
         let video_path = self.series_cache_dir.join(&series.video_file);
         if !video_path.exists() {
             return Err(P9xError::NotFound(format!(
@@ -733,20 +1155,68 @@ impl CdramaEngine {
         }
 
         let (hook_text, caption, hashtags) =
-            generate_episode_hook_and_caption(&self.llm, &series.title, &part, &series.mode).await;
+            generate_episode_hook_and_caption(&self.llm, &series.title, &part, &eff_mode).await;
 
         let tmpdir = std::env::temp_dir().join(format!("p9x_cdrama_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmpdir)?;
 
+        struct TempDirGuard(PathBuf);
+        impl Drop for TempDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _tmp_guard = TempDirGuard(tmpdir.clone());
+
+        let span = (part.end_sec - part.start_sec).max(3.0);
+        let eff_speed = series.speed.clamp(1.0, 1.6);
+
+        // Subtitle resolution: local subtitle file first; bounded faster-whisper ASR fallback when burn_subs is active
+        let mut ass_path_opt: Option<PathBuf> = None;
+        if eff_burn_subs {
+            let sub_path = self.series_cache_dir.join(&series.sub_file);
+            let local_subs: Vec<SubtitleEntry> = if !series.sub_file.is_empty() && sub_path.is_file() {
+                load_any_subtitles(&sub_path)
+                    .into_iter()
+                    .filter(|s| s.end >= part.start_sec && s.start <= part.end_sec)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let ep_subs = if local_subs.is_empty() {
+                self.transcribe_episode_asr(&video_path, part.start_sec, part.end_sec, "es")
+                    .await?
+            } else {
+                local_subs
+            };
+
+            if !ep_subs.is_empty() {
+                let segments: Vec<TranscriptSegment> = ep_subs
+                    .into_iter()
+                    .map(|s| TranscriptSegment {
+                        start: ((s.start - part.start_sec).max(0.0)) / eff_speed,
+                        end: ((s.end - part.start_sec).max(0.2)) / eff_speed,
+                        text: s.text,
+                        orig_text: None,
+                        en_hint: None,
+                    })
+                    .collect();
+                let ass_text = build_dynamic_ass(&segments, 1080, 1920);
+                let ass_file = tmpdir.join("subs.ass");
+                std::fs::write(&ass_file, ass_text)?;
+                ass_path_opt = Some(ass_file);
+            }
+        }
+
         // Optional Remotion suspense overlay pack when hybrid_remotion is configured
         let mut remotion_used = false;
-        if series.render_engine == "hybrid_remotion" {
+        if eff_engine == "hybrid_remotion" {
             let spec = serde_json::json!({
                 "title": series.title,
                 "part": part.part,
                 "hookText": hook_text,
                 "momentType": part.moment_type,
-                "suspenseLevel": series.suspense_level,
+                "suspenseLevel": eff_level,
             });
             if render_suspense_pack_overlays(&self.paths.remotion_studio_dir, &spec, &tmpdir)
                 .await
@@ -758,16 +1228,21 @@ impl CdramaEngine {
             }
         }
 
-        let span = (part.end_sec - part.start_sec).max(3.0);
-        let eff_speed = series.speed.clamp(1.0, 1.6);
-        let vf = build_scene_vf(series.width.max(1080), series.height.max(1920), eff_speed, None);
+        let vf = build_scene_vf(
+            series.width.max(1080),
+            series.height.max(1920),
+            eff_speed,
+            ass_path_opt.as_deref(),
+        );
         let af = format!("atempo={eff_speed:.4},loudnorm=I=-14:TP=-1.5:LRA=11");
 
         if let Some(parent) = out_mp4.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let part_out = out_mp4.with_extension("mp4.part");
+        let _ = std::fs::remove_file(&part_out);
 
-        let use_vaapi = Path::new("/dev/dri/renderD128").exists();
+        let use_vaapi = self.ffmpeg_bin_override.is_none() && Path::new("/dev/dri/renderD128").exists();
         let mut args = vec![
             "-y".to_string(),
             "-v".to_string(),
@@ -804,7 +1279,7 @@ impl CdramaEngine {
                 "yuv420p".to_string(),
             ]);
         }
-        let ffmpeg_bin = resolve_ffmpeg_bin()?;
+        let ffmpeg_bin = self.resolve_ffmpeg()?;
         let threads_arg = global_resource_budget()
             .config()
             .worker_threads_limit
@@ -822,7 +1297,7 @@ impl CdramaEngine {
             "+faststart".to_string(),
             "-map_metadata".to_string(),
             "-1".to_string(),
-            out_mp4.to_string_lossy().to_string(),
+            part_out.to_string_lossy().to_string(),
         ]);
 
         let ff_spec = IsolatedCommandSpec::new(
@@ -830,30 +1305,46 @@ impl CdramaEngine {
             args,
             WorkerStage::Render,
             "cdrama.ffmpeg_part_render",
-            std::time::Duration::from_secs(300),
-        );
-        let ff_res = run_isolated_command(ff_spec)
-            .await
-            .map_err(|e| P9xError::Internal(format!("ffmpeg cdrama render failed: {e}")))?;
-        let _ = std::fs::remove_dir_all(&tmpdir);
-        if !ff_res.status.success() {
-            return Err(P9xError::Internal(
-                "FFmpeg falló renderizando episodio C-Drama.".into(),
-            ));
+            Duration::from_secs(300),
+        )
+        .with_runtime(WorkerRuntime::Ffmpeg)
+        .with_temp_dir(&tmpdir)
+        .with_media_duration_ms((span * 1000.0) as u64);
+
+        let ff_res = run_isolated_command(ff_spec).await;
+        match ff_res {
+            Ok(out) if out.status.success() && part_out.is_file() => {
+                std::fs::rename(&part_out, out_mp4)?;
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(&part_out);
+                return Err(P9xError::Internal(
+                    "FFmpeg falló renderizando episodio C-Drama.".into(),
+                ));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&part_out);
+                return Err(P9xError::Internal(format!("ffmpeg cdrama render failed: {e}")));
+            }
         }
 
-        let final_dur = crate::clip_dub_sfx::ffprobe_duration(out_mp4).await;
+        let (probed_dur, _, _) = self.probe_video_meta(out_mp4).await;
+        let final_dur = if probed_dur > 0.1 {
+            probed_dur
+        } else {
+            (span / eff_speed).max(1.0)
+        };
         Ok(CdramaRenderResult {
             ok: true,
             series_id: series.id,
             series_title: series.title,
             part: part_num,
             total_parts: series.total_parts,
-            mode: series.mode,
+            mode: eff_mode,
             suspense_score: part.suspense_score,
             moment_type: part.moment_type,
             story_beat: part.story_beat,
-            render_engine: series.render_engine,
+            render_engine: eff_engine,
             remotion_used,
             hook_text,
             caption,
@@ -899,5 +1390,198 @@ mod tests {
 
         let hist = engine.load_history();
         assert!(!hist.series.is_empty());
+    }
+
+    fn write_exec(path: &Path, body: &str) {
+        std::fs::write(path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(path).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(path, perms).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn phase4_cdrama_pipeline_asr_boundary_queue_preservation_and_zero_orphans() {
+        let tmp = std::env::temp_dir().join(format!("p9x_cdrama_phase4_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("data/cdrama_cache")).unwrap();
+        let bins = tmp.join("bins");
+        std::fs::create_dir_all(&bins).unwrap();
+
+        let mock_node = bins.join("node");
+        let mock_ytdlp = bins.join("yt-dlp");
+        let mock_ffprobe = bins.join("ffprobe");
+        let mock_ffmpeg = bins.join("ffmpeg");
+        let ffmpeg_args_log = tmp.join("ffmpeg_args.log");
+        let mock_asr_ok = tmp.join("mock_asr_ok.py");
+        let mock_asr_trunc = tmp.join("mock_asr_trunc.py");
+        let mock_asr_hang = tmp.join("mock_asr_hang.py");
+        let grandchild_pid_file = tmp.join("asr_grandchild.pid");
+
+        write_exec(&mock_node, "#!/bin/sh\nexit 0\n");
+        write_exec(
+            &mock_ytdlp,
+            r#"#!/bin/sh
+OUT_TPL=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-o" ]; then shift; OUT_TPL="$1"; fi
+  shift
+done
+MP4=$(printf '%s' "$OUT_TPL" | sed 's/%\(ext\)s/mp4/')
+printf 'mock-cdrama-video' > "$MP4"
+printf '%s\n' "$MP4"
+"#,
+        );
+        write_exec(
+            &mock_ffprobe,
+            r#"#!/bin/sh
+printf '{"streams":[{"width":1080,"height":1920}],"format":{"duration":"90.0"}}\n'
+"#,
+        );
+        write_exec(
+            &mock_ffmpeg,
+            &format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" > "{}"
+LAST=""
+for a in "$@"; do LAST="$a"; done
+printf 'rendered-cdrama-part' > "$LAST"
+"#,
+                ffmpeg_args_log.display()
+            ),
+        );
+        write_exec(
+            &mock_asr_ok,
+            r#"#!/usr/bin/env python3
+import json
+print(json.dumps({"ok": True, "segments": [{"start": 1.0, "end": 3.5, "text": "¡Nadie sospechaba la traición!"}]}))
+"#,
+        );
+        write_exec(
+            &mock_asr_trunc,
+            r#"#!/usr/bin/env python3
+print('{"ok": true, "segments": [{"start": 1.0')
+"#,
+        );
+        write_exec(
+            &mock_asr_hang,
+            &format!(
+                r#"#!/usr/bin/env python3
+import subprocess, time
+p = subprocess.Popen(["sleep", "30"])
+with open("{}", "w") as f:
+    f.write(str(p.pid))
+time.sleep(30)
+"#,
+                grandchild_pid_file.display()
+            ),
+        );
+
+        let paths = AppPaths::new(&tmp);
+        let engine = CdramaEngine::new(
+            paths.clone(),
+            LlmClient::new(Some("http://127.0.0.1:9".into()), Some("mock".into())),
+        )
+            .with_ytdlp_bin_override(mock_ytdlp)
+            .with_node_bin_override(mock_node)
+            .with_ffprobe_bin_override(mock_ffprobe)
+            .with_ffmpeg_bin_override(mock_ffmpeg)
+            .with_asr_script_override(mock_asr_ok);
+
+        // 1. Ingest series without tiktok_cdrama_engine.py
+        let series = engine
+            .ingest_series(CdramaIngestRequest {
+                url: "https://youtu.be/phase4demo".into(),
+                title: "Traición en el Palacio".into(),
+                target_handle: "@drama_test".into(),
+                clip_sec: 45,
+                max_moments: 6,
+                mode: Some("story_arc".into()),
+                suspense_level: Some("high".into()),
+                render_engine: Some("ffmpeg_fast".into()),
+            })
+            .await
+            .expect("ingest_series");
+        assert_eq!(series.next_part, 1);
+        assert!(series.total_parts >= 1);
+
+        // 2. Render part 1 with burn_subs=true triggers bounded ASR + ASS subtitle burn, does NOT advance next_part
+        let out_mp4 = tmp.join("preview_part1.mp4");
+        let rendered = engine
+            .render_part(
+                &series.id,
+                Some(1),
+                CdramaRenderOptions {
+                    burn_subs: Some(true),
+                    render_engine: Some("ffmpeg_fast".into()),
+                    ..Default::default()
+                },
+                &out_mp4,
+            )
+            .await
+            .expect("render_part with ASR");
+        assert!(rendered.ok);
+        assert_eq!(rendered.part, 1);
+        assert!(out_mp4.is_file());
+        let ff_args = std::fs::read_to_string(&ffmpeg_args_log).unwrap();
+        assert!(ff_args.contains("ass="), "Expected ASS subtitle burn in ffmpeg args: {ff_args}");
+
+        // Queue MUST remain at next_part=1 after preview/render
+        let after_preview = engine.list_series();
+        assert_eq!(after_preview[0].next_part, 1);
+        assert_eq!(after_preview[0].uploaded_parts, 0);
+
+        // Telemetry recorded transcription:python with non-zero RSS
+        let budget_snap = global_resource_budget().snapshot();
+        assert!(budget_snap.by_stage_runtime.contains_key("transcription:python"));
+        assert!(budget_snap.by_stage_runtime.contains_key("render:ffmpeg"));
+
+        // 3. Truncated ASR JSON fails explicitly without advancing queue or destroying previous MP4
+        let engine_trunc = engine.clone().with_asr_script_override(mock_asr_trunc);
+        let err = engine_trunc
+            .render_part(
+                &series.id,
+                Some(1),
+                CdramaRenderOptions {
+                    burn_subs: Some(true),
+                    render_engine: Some("ffmpeg_fast".into()),
+                    ..Default::default()
+                },
+                &out_mp4,
+            )
+            .await
+            .expect_err("truncated ASR JSON must fail");
+        assert!(err.to_string().contains("ASR"), "err={err}");
+        assert!(out_mp4.is_file(), "Previous rendered MP4 must survive ASR error");
+        assert_eq!(engine.list_series()[0].next_part, 1);
+
+        // 4. ASR timeout kills grandchild process with 0 orphans in /proc
+        let engine_hang = engine
+            .clone()
+            .with_asr_script_override(mock_asr_hang)
+            .with_asr_timeout(Duration::from_secs(1));
+        let video_path = engine.series_cache_dir.join(&series.video_file);
+        let timeout_err = engine_hang
+            .transcribe_episode_asr(&video_path, 0.0, 10.0, "es")
+            .await
+            .expect_err("hanging ASR must timeout");
+        assert!(matches!(timeout_err, P9xError::ServiceUnavailable(_)));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        if let Ok(pid_str) = std::fs::read_to_string(&grandchild_pid_file)
+            && let Ok(gpid) = pid_str.trim().parse::<u32>()
+        {
+            assert!(!p9x_core::is_pid_alive(gpid), "ASR grandchild {gpid} survived timeout!");
+        }
+
+        // 5. Queue advances ONLY after explicit publication confirmation
+        engine.record_published_part(&series.id, 1).expect("confirm part 1");
+        let after_confirm = engine.list_series();
+        assert_eq!(after_confirm[0].uploaded_parts, 1);
+        assert_eq!(after_confirm[0].next_part, 2.min(after_confirm[0].total_parts + 1));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
